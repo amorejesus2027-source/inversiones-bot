@@ -73,11 +73,11 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # La lista preferida solo determina el orden; si alguno está cerrado, se
 # sustituye por otro OTC abierto. La cuenta permanece en PRACTICE.
 PARES_PREFERIDOS_OTC = [
-    "EURUSD-OTC",
     "GBPUSD-OTC",
-    "USDJPY-OTC",
-    "AUDUSD-OTC",
-    "EURJPY-OTC",
+    "EURUSD-OTC",
+    "GBPJPY-OTC",
+    "EURCHF-OTC",
+    "EURGBP-OTC",
 ]
 MAX_PARES_OTC = 5
 PARES = list(PARES_PREFERIDOS_OTC)  # Para estadísticas y mensajes de configuración.
@@ -901,7 +901,10 @@ def get_open_turbo_assets(server_minute=None):
                 or info.get("active_name")
             )
             if isinstance(name, str) and name.strip():
-                opened.add(name.strip().upper())
+                normalized = name.strip().upper()
+                if normalized.startswith("FRONT."):
+                    normalized = normalized[len("FRONT."):]
+                opened.add(normalized)
 
         if not opened:
             raise RuntimeError(
@@ -928,15 +931,20 @@ def get_five_available_otc_pairs():
         return []
 
     opened_otc = {
-        str(pair).upper() for pair in opened
-        if str(pair).upper().endswith("-OTC")
+        str(pair).strip().upper().removeprefix("FRONT.")
+        for pair in opened
+        if str(pair).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     }
-    ordered = [pair for pair in PARES_PREFERIDOS_OTC if pair in opened_otc]
-    ordered.extend(sorted(opened_otc.difference(ordered)))
-    selected = ordered[:MAX_PARES_OTC]
+    # Lista cerrada solicitada por el usuario: no reemplazar por otros OTC.
+    selected = [pair for pair in PARES_PREFERIDOS_OTC if pair in opened_otc]
+    missing = [pair for pair in PARES_PREFERIDOS_OTC if pair not in opened_otc]
+    if missing:
+        logging.warning(
+            "PARES OTC SOLICITADOS NO CONFIRMADOS COMO ABIERTOS: %s", missing
+        )
     logging.info(
-        "PARES OTC DISPONIBLES | encontrados=%s | seleccionados=%s",
-        len(opened_otc), selected
+        "PARES OTC SOLICITADOS | abiertos_confirmados=%s/5 | seleccionados=%s",
+        len(selected), selected
     )
     return selected
 
@@ -1107,7 +1115,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: cinco pares OTC disponibles, M1, umbral base %.1f%%, aprendizaje sombra + simulación, PRACTICE, "
+        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, umbral base %.1f%%, aprendizaje sombra + simulación, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         MIN_FORCE, EXPIRATION
     )
@@ -1130,7 +1138,7 @@ def run():
                 # Selecciona cinco OTC que estén abiertos en TURBO en este ciclo.
                 pares_ciclo = get_five_available_otc_pairs()
                 if not pares_ciclo:
-                    logging.warning("No hay cinco (o ningún) par OTC disponible para analizar ahora.")
+                    logging.warning("Ninguno de los cinco pares solicitados está confirmado abierto; se omite este ciclo.")
 
                 # Analiza los pares OTC disponibles sin reutilizar pares cerrados.
                 for par in pares_ciclo:
