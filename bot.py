@@ -26,7 +26,7 @@ PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 # Preserve the original trading configuration.
-BASE_AMOUNT = 1200
+BASE_AMOUNT = 3.33
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -255,7 +255,8 @@ def connect():
 def get_df(par):
     candles = iq.get_candles(par, TIMEFRAME, 50, time.time())
     df = pd.DataFrame(candles)
-    df.rename(columns={"max": "high", "min": "low"}, inplace=True)
+    # Renombrado compatible con versiones actuales de Pandas.
+    df = df.rename(columns={"max": "high", "min": "low"})
     return df
 
 
