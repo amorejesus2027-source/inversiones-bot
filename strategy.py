@@ -61,7 +61,7 @@ def detectar_resistencias(df, ventana=SR_WINDOW):
     return niveles
 
 
-def _analizar(df):
+def _analizar(df, min_force_pct=None):
     result = {
         "force_pct": 0.0,
         "rsi": None,
@@ -72,6 +72,7 @@ def _analizar(df):
         "reasons": [],
         "signal": None,
     }
+    threshold = MIN_FORCE_PCT if min_force_pct is None else float(min_force_pct)
     required = {"open", "high", "low", "close"}
     if df is None or len(df) < MIN_CANDLES or not required.issubset(df.columns):
         result["reasons"].append(f"Se requieren al menos {MIN_CANDLES} velas y columnas OHLC.")
@@ -122,8 +123,8 @@ def _analizar(df):
         "at_resistance": bool(at_resistance),
     })
 
-    if force_pct < MIN_FORCE_PCT:
-        result["reasons"].append(f"Fuerza {force_pct:.2f}% inferior al mínimo {MIN_FORCE_PCT:.1f}%.")
+    if force_pct < threshold:
+        result["reasons"].append(f"Fuerza {force_pct:.2f}% inferior al mínimo {threshold:.1f}%.")
         return result
     if candle_range <= 0:
         result["reasons"].append("La última vela tiene rango cero.")
@@ -155,13 +156,17 @@ def _analizar(df):
     return result
 
 
-def get_reversal_diagnostics(df):
+def get_reversal_diagnostics(df, min_force_pct=None):
     """Diagnóstico consumido por bot.py cuando no existe señal."""
-    result = _analizar(df)
+    result = _analizar(df, min_force_pct=min_force_pct)
     result.pop("signal", None)
     return result
 
 
-def get_reversal_signal(df):
-    """Devuelve (dirección, fuerza_real_pct, estrategia) o None."""
-    return _analizar(df)["signal"]
+def get_reversal_signal(df, min_force_pct=None):
+    """Devuelve (dirección, fuerza_real_pct, estrategia) o None.
+
+    min_force_pct permite evaluar umbrales experimentales sin alterar el valor
+    predeterminado de la estrategia original (70%).
+    """
+    return _analizar(df, min_force_pct=min_force_pct)["signal"]
