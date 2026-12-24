@@ -40,7 +40,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 180
+BASE_AMOUNT = 120
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -72,8 +72,6 @@ db_conn = None
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
-OPEN_TIME_CACHE = None
-OPEN_TIME_CACHE_MINUTE = None
 
 
 def telegram_worker():
@@ -654,17 +652,13 @@ def get_df(par, server_time):
 
 
 
-def get_open_turbo_assets(server_minute):
-    """Obtiene los activos realmente abiertos para TURBO (expiración M1).
+def get_open_turbo_assets(server_minute=None):
+    """Consulta EN VIVO los activos TURBO abiertos; no reutiliza caché.
 
-    La API distingue forex (cotización) de turbo/binary (contratos).
-    Para iq.buy(..., expiration=1) se exige que el activo figure abierto
-    en turbo. Si no se puede verificar el estado, se bloquea la compra.
+    La disponibilidad puede cambiar durante el minuto. Por eso esta función
+    se invoca justo antes de cada intento de compra. Si la consulta falla,
+    devuelve None (estado desconocido) y se bloquea la compra por seguridad.
     """
-    global OPEN_TIME_CACHE, OPEN_TIME_CACHE_MINUTE
-    if OPEN_TIME_CACHE is not None and OPEN_TIME_CACHE_MINUTE == server_minute:
-        return OPEN_TIME_CACHE
-
     try:
         all_open = iq.get_all_open_time()
         if not isinstance(all_open, dict):
@@ -673,21 +667,15 @@ def get_open_turbo_assets(server_minute):
         if not isinstance(turbo, dict):
             raise RuntimeError("La respuesta de IQ Option no contiene el estado TURBO.")
 
-        opened = set()
-        for pair, info in turbo.items():
-            if isinstance(info, dict) and info.get("open") is True:
-                opened.add(pair)
-
-        OPEN_TIME_CACHE = opened
-        OPEN_TIME_CACHE_MINUTE = server_minute
-        logging.info("Activos TURBO abiertos para M1: %s", sorted(opened))
+        opened = {
+            pair for pair, info in turbo.items()
+            if isinstance(info, dict) and info.get("open") is True
+        }
+        logging.info("Disponibilidad TURBO consultada en vivo: %s", sorted(opened))
         return opened
     except Exception:
-        logging.exception("No se pudo verificar qué activos TURBO están abiertos.")
-        # Fail closed: nunca comprar cuando la disponibilidad es desconocida.
-        OPEN_TIME_CACHE = set()
-        OPEN_TIME_CACHE_MINUTE = server_minute
-        return OPEN_TIME_CACHE
+        logging.exception("No se pudo verificar en vivo la disponibilidad TURBO.")
+        return None
 
 
 def candle_metrics(row):
@@ -808,7 +796,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
             f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
         )
-        return
+        return False
 
     if estado:
         logging.info(
@@ -827,6 +815,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             f"Estrategia: {tipo}\n"
             f"ID: {id_op}"
         )
+        return True
     else:
         logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
         rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
@@ -840,10 +829,11 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             f"Fuerza: {float(fuerza):.2f}%\n"
             f"Motivo devuelto: {rejection_reason[:250]}"
         )
+        return False
 
 
 def run():
-    """Analiza M1, filtra activos TURBO abiertos y evita señales repetidas."""
+    """Analiza M1, verifica TURBO justo antes de comprar y evita señales repetidas."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
 
     start_telegram()
@@ -852,7 +842,7 @@ def run():
 
     tg(
         "🔄 Bot listo. Mercado normal (NO OTC). Análisis M1; fuerza mínima 70%. "
-        "Cuenta PRACTICE. Solo compra pares abiertos en TURBO para expiración de 1 minuto."
+        "Cuenta PRACTICE. Verifica en vivo pares TURBO para expiración de 1 minuto antes de cada compra."
     )
 
     while True:
@@ -865,7 +855,6 @@ def run():
             # Esperar a que cierre la vela anterior y analizar una sola vez por minuto.
             if segundos >= ANALYSIS_START and vela != ULTIMA_VELA_ANALIZADA:
                 ULTIMA_VELA_ANALIZADA = vela
-                opened_assets = get_open_turbo_assets(vela)
                 candidates = []
 
                 for par in PARES:
@@ -897,28 +886,16 @@ def run():
 
                         save_signal(par, df, direccion_senal, fuerza_real, tipo)
 
-                        if par not in opened_assets:
-                            logging.info(
-                                "%s tiene señal %s (%.1f%%), pero no está abierto en TURBO M1; se omite.",
-                                par, direccion_senal.upper(), float(fuerza_real)
-                            )
-                            tg(
-                                "⏭️ PAR NO DISPONIBLE PARA M1\n"
-                                f"Par: {par}\nSeñal: {direccion_senal.upper()}\n"
-                                f"Fuerza: {float(fuerza_real):.1f}%\n"
-                                "IQ Option no lo marca abierto en TURBO; no se envió la compra."
-                            )
-                            continue
-
+                        # La disponibilidad se comprobará otra vez justo antes de comprar.
+                        # No se filtra aquí con una lista vieja del inicio del minuto.
                         candidates.append((par, direccion_senal, fuerza_real, tipo, df, key))
 
                     except Exception:
                         logging.exception("Error analizando el par %s.", par)
                         tg(f"⚠️ ERROR DE ANÁLISIS\nPar: {par}\nRevisa Deploy Logs de Railway.")
 
-                # La señal sigue siendo válida solo durante el minuto en que se detectó.
-                # Se elimina el límite arbitrario de 12 segundos; no se usa una señal
-                # del minuto anterior para abrir una operación tardía.
+                # La señal solo puede ejecutarse durante el minuto en que se detectó.
+                # Antes de CADA compra se consulta de nuevo el estado TURBO en IQ Option.
                 executed = False
                 for candidate in candidates:
                     par, direccion_senal, fuerza, tipo, df, key = candidate
@@ -931,13 +908,42 @@ def run():
                         )
                         break
 
-                    # Marcar antes de enviar para evitar doble compra por repetición del ciclo.
+                    # Bloqueo local antes de cualquier intento: evita duplicados.
+                    if key in PROCESSED_SIGNAL_KEYS:
+                        continue
                     PROCESSED_SIGNAL_KEYS.add(key)
+
+                    # Consulta fresca, inmediatamente antes de iq.buy().
+                    opened_now = get_open_turbo_assets(current_time // 60)
+                    if opened_now is None:
+                        tg(
+                            "⚠️ DISPONIBILIDAD NO CONFIRMADA\n"
+                            f"Par: {par}\nNo se compró porque IQ Option no respondió "
+                            "el estado TURBO."
+                        )
+                        continue
+                    if par not in opened_now:
+                        logging.info("%s no está abierto en TURBO al momento de comprar.", par)
+                        tg(
+                            "⏭️ PAR NO DISPONIBLE PARA M1\n"
+                            f"Par: {par}\nSeñal: {direccion_senal.upper()}\n"
+                            f"Fuerza: {float(fuerza):.1f}%\n"
+                            "Se consultó nuevamente y no figura abierto en TURBO. "
+                            "Se continúa con el siguiente par."
+                        )
+                        continue
+
+                    # Comprobar de nuevo que la señal no haya vencido durante la consulta.
+                    current_time = int(iq.get_server_timestamp())
+                    if current_time // 60 != vela:
+                        tg("⌛ SEÑAL VENCIDA\nLa verificación de disponibilidad terminó después del minuto de señal.")
+                        break
+
                     direccion = direccion_senal.lower()  # Sin inversión.
                     SEÑAL = candidate
                     ULTIMA_VELA = vela
                     logging.info(
-                        "ENTRADA M1 | %s | %s | fuerza=%.1f%% | TURBO abierto",
+                        "ENTRADA M1 | %s | %s | fuerza=%.1f%% | TURBO confirmado en vivo",
                         par, direccion.upper(), float(fuerza)
                     )
                     tg(
@@ -945,14 +951,16 @@ def run():
                         f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
                         f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
                         f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
-                        "Activo verificado: TURBO abierto\nExpiración: 1 minuto.\n"
+                        "Activo verificado en vivo: TURBO abierto\nExpiración: 1 minuto.\n"
                         "⏳ Enviando orden."
                     )
-                    ejecutar(par, direccion, direccion_senal, fuerza, tipo)
-                    executed = True
+                    accepted = ejecutar(par, direccion, direccion_senal, fuerza, tipo)
                     SEÑAL = None
-                    # Una sola orden por ciclo para no abrir varias operaciones simultáneas.
-                    break
+                    if accepted:
+                        executed = True
+                        break
+                    # Si el broker rechaza este activo, se prueba el siguiente candidato
+                    # del mismo ciclo; nunca se reintenta ciegamente la misma señal.
 
                 if not executed and not candidates:
                     logging.info("Ciclo M1 terminado: no hubo señales en pares TURBO abiertos.")
