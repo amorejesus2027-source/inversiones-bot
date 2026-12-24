@@ -46,7 +46,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 500
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
