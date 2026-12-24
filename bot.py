@@ -49,12 +49,14 @@ MIN_FORCE = 70.0
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 12
 
+# Pares de divisas del mercado normal (no OTC).
+# La cuenta permanece en PRACTICE; esto no activa dinero real.
 PARES = [
-    "EURUSD-OTC",
-    "AUDCAD-OTC",
-    "USDJPY-OTC",
-    "EURJPY-OTC",
-    "GBPJPY-OTC",
+    "EURUSD",
+    "EURGBP",
+    "EURJPY",
+    "GBPUSD",
+    "USDJPY",
 ]
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
@@ -221,6 +223,7 @@ def start_telegram():
         "Cuenta: PRACTICE\n"
         f"Pares: {', '.join(PARES)}\n"
         "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
+        "Mercado: divisas normal (NO OTC).\n"
         "Se enviarán análisis M1, velas cerradas, señales y operaciones."
     )
 
@@ -601,7 +604,7 @@ def run():
     connect()
     init_database()
 
-    tg("🔄 Bot listo. Análisis de velas M1 cerradas; fuerza mínima 70%.")
+    tg("🔄 Bot listo. Mercado normal (NO OTC). Análisis de velas M1 cerradas; fuerza mínima 70%. Cuenta PRACTICE.")
 
     while True:
         try:
