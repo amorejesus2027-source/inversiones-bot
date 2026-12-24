@@ -4,7 +4,7 @@ import logging
 import queue
 import threading
 from decimal import Decimal
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -312,7 +312,7 @@ def telegram_worker():
 def tg(message):
     """Telegram muestra únicamente señales válidas y entradas aceptadas."""
     text_message = str(message)
-    allowed_prefixes = ("🟢 SEÑAL VÁLIDA\n", "✅ ENTRADA EJECUTADA\n")
+    allowed_prefixes = ("✅ ENTRADA EJECUTADA\n",)
     if not text_message.startswith(allowed_prefixes):
         # Los análisis, avisos, rechazos y resúmenes no se envían a Telegram.
         return False
@@ -545,7 +545,7 @@ def save_candles(pair, df):
         mongo_docs = [
             {"pair": r[0], "candle_from": r[1], "candle_to": r[2],
              "open": r[3], "high": r[4], "low": r[5], "close": r[6],
-             "volume": r[7], "timeframe": "M1", "saved_at": datetime.utcnow()}
+             "volume": r[7], "timeframe": "M1", "saved_at": datetime.now(timezone.utc)}
             for r in rows
         ]
         def write_candles(col):
@@ -576,7 +576,7 @@ def save_signal(pair, df, direction, force, strategy_name):
     epoch = candle_epoch(df.iloc[-1]) if df is not None and not df.empty else None
     signal_doc = {"pair": pair, "candle_from": epoch, "direction": direction.upper(),
                   "execution_direction": direction.lower(), "force": float(force),
-                  "strategy": strategy_name, "created_at": datetime.utcnow()}
+                  "strategy": strategy_name, "created_at": datetime.now(timezone.utc)}
     mongo_write("signals", lambda col: col.update_one(
         {"pair": pair, "candle_from": epoch, "direction": direction.upper(), "strategy": strategy_name},
         {"$set": signal_doc}, upsert=True), "señal")
@@ -607,7 +607,7 @@ def save_trade(
         "expiration_minutes": EXPIRATION, "force": float(force),
         "strategy": strategy_name, "status": "accepted" if accepted else "rejected",
         "reject_reason": str(reject_reason)[:500] if reject_reason else None,
-        "created_at": datetime.utcnow(),
+        "created_at": datetime.now(timezone.utc),
     }
     def write_trade(col):
         if trade_doc["order_id"] is not None:
@@ -1040,7 +1040,7 @@ def run():
 
     logging.info(
         "Bot listo: mercado normal, M1, fuerza mínima %.1f%%, PRACTICE, "
-        "TURBO verificado en vivo y expiración %s minuto.",
+        "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         MIN_FORCE, EXPIRATION
     )
 
@@ -1157,15 +1157,6 @@ def run():
                         direccion = direccion_senal.lower()  # Sin inversión.
                         SEÑAL = (par, direccion_senal, fuerza_real, tipo, df, key)
                         ULTIMA_VELA = vela
-
-                        tg(
-                            "🟢 SEÑAL VÁLIDA\n"
-                            f"Par: {par}\n"
-                            f"Dirección: {direccion_senal.upper()}\n"
-                            f"Fuerza: {fuerza_real:.1f}%\n"
-                            f"Estrategia: {tipo}\n"
-                            "Activo TURBO confirmado; expiración: 1 minuto."
-                        )
 
                         logging.info(
                             "Enviando orden M1 | %s | %s | fuerza=%.1f%%",
