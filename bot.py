@@ -1,11 +1,17 @@
 import time
 import os
 import logging
+import queue
+import threading
 from decimal import Decimal
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+import requests
 from iqoptionapi.stable_api import IQ_Option
 
+# Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal
 
 # PostgreSQL is optional: a database outage must not stop the trading loop.
@@ -16,6 +22,7 @@ except ImportError:
     psycopg2 = None
     execute_values = None
 
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s"
@@ -25,8 +32,15 @@ EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-# Preserve the original trading configuration.
-BASE_AMOUNT = 3.33
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+TELEGRAM_API = (
+    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    if TELEGRAM_TOKEN else None
+)
+
+# Preserve the trading configuration received from the user.
+BASE_AMOUNT = 120
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -41,10 +55,103 @@ PARES = [
     "GBPJPY-OTC",
 ]
 
+# Telegram runs in a separate thread so sending reports never blocks M1 analysis.
+TG_QUEUE = queue.Queue(maxsize=500)
+TG_MIN_INTERVAL = max(1.1, float(os.getenv("TG_MIN_INTERVAL", "1.2")))
+TG_STOP = threading.Event()
+
 iq = None
 SEÑAL = None
 ULTIMA_VELA = None
+ULTIMA_VELA_ANALIZADA = None
 db_conn = None
+
+
+def telegram_worker():
+    """Send queued Telegram messages with pacing and retry handling."""
+    if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
+        logging.warning(
+            "Telegram no configurado: faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID."
+        )
+        return
+
+    session = requests.Session()
+    while not TG_STOP.is_set():
+        try:
+            message = TG_QUEUE.get(timeout=1)
+        except queue.Empty:
+            continue
+
+        try:
+            for attempt in range(3):
+                try:
+                    response = session.post(
+                        TELEGRAM_API,
+                        json={
+                            "chat_id": TELEGRAM_CHAT_ID,
+                            "text": message,
+                            "disable_web_page_preview": True,
+                        },
+                        timeout=15,
+                    )
+
+                    if response.status_code == 429:
+                        try:
+                            wait_seconds = float(
+                                response.json().get("parameters", {}).get("retry_after", 3)
+                            )
+                        except (ValueError, TypeError):
+                            wait_seconds = 3
+                        time.sleep(min(max(wait_seconds, 1), 30))
+                        continue
+
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not payload.get("ok"):
+                        raise RuntimeError("Telegram respondió ok=false.")
+                    break
+
+                except Exception:
+                    if attempt == 2:
+                        logging.exception("No se pudo enviar un mensaje a Telegram.")
+                    else:
+                        time.sleep(2 * (attempt + 1))
+        finally:
+            TG_QUEUE.task_done()
+            time.sleep(TG_MIN_INTERVAL)
+
+
+def tg(message):
+    """Queue a Telegram message without waiting for the network."""
+    if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
+        logging.warning("Mensaje Telegram omitido: faltan variables de Telegram.")
+        return False
+    try:
+        TG_QUEUE.put_nowait(str(message))
+        return True
+    except queue.Full:
+        logging.error("Cola de Telegram llena; se descartó un mensaje.")
+        return False
+
+
+def start_telegram():
+    threading.Thread(
+        target=telegram_worker,
+        name="telegram-worker",
+        daemon=True,
+    ).start()
+
+    if TELEGRAM_API and TELEGRAM_CHAT_ID:
+        tg(
+            "🤖 BOT IQ OPTION M1 INICIADO\n"
+            "Cuenta: PRACTICE\n"
+            f"Pares: {', '.join(PARES)}\n"
+            "Telegram recibirá análisis M1, velas cerradas, señales y operaciones."
+        )
+    else:
+        logging.warning(
+            "Configura TELEGRAM_TOKEN y TELEGRAM_CHAT_ID en Railway > Variables."
+        )
 
 
 def db_connect():
@@ -248,24 +355,115 @@ def connect():
     if iq.check_connect():
         iq.change_balance("PRACTICE")
         logging.info("Conectado a IQ Option en cuenta PRACTICE.")
+        tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
     else:
         raise ConnectionError("No se pudo conectar a IQ Option.")
 
 
-def get_df(par):
-    candles = iq.get_candles(par, TIMEFRAME, 50, time.time())
+def get_df(par, server_time):
+    """Fetch candles and keep only fully closed M1 candles."""
+    candles = iq.get_candles(par, TIMEFRAME, 50, server_time)
     df = pd.DataFrame(candles)
-    # Renombrado compatible con versiones actuales de Pandas.
-    df = df.rename(columns={"max": "high", "min": "low"})
-    return df
+    if df.empty:
+        return df
+
+    df.rename(columns={"max": "high", "min": "low"}, inplace=True)
+    if "from" in df.columns:
+        starts = pd.to_numeric(df["from"], errors="coerce")
+        df = df.loc[starts + TIMEFRAME <= int(server_time)].copy()
+    elif "to" in df.columns:
+        ends = pd.to_numeric(df["to"], errors="coerce")
+        df = df.loc[ends <= int(server_time)].copy()
+
+    return df.sort_values("from").reset_index(drop=True) if "from" in df.columns else df
+
+
+def candle_metrics(row):
+    o = float(row["open"])
+    h = float(row["high"])
+    low = float(row["low"])
+    c = float(row["close"])
+    candle_range = max(0.0, h - low)
+    candle_body = abs(c - o)
+    upper_wick = max(0.0, h - max(o, c))
+    lower_wick = max(0.0, min(o, c) - low)
+    color = "🟢 ALCISTA" if c > o else ("🔴 BAJISTA" if c < o else "⚪ DOJI")
+    body_pct = (candle_body / candle_range * 100) if candle_range else 0.0
+    return {
+        "open": o, "high": h, "low": low, "close": c,
+        "range": candle_range, "body": candle_body,
+        "upper": upper_wick, "lower": lower_wick,
+        "color": color, "body_pct": body_pct,
+    }
+
+
+def candle_time(row):
+    epoch = candle_epoch(row)
+    if epoch is None:
+        return "hora no disponible"
+    try:
+        return datetime.fromtimestamp(epoch, ZoneInfo("America/Bogota")).strftime("%H:%M:%S")
+    except Exception:
+        return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
+
+
+def send_pair_analysis(pair, df, resultado):
+    """Send one compact report per pair and per M1 scan."""
+    if df is None or df.empty:
+        tg(f"📊 ANÁLISIS M1 | {pair}\nNo se recibieron velas cerradas de IQ Option.")
+        return
+
+    last = df.iloc[-1]
+    m = candle_metrics(last)
+    recent = df.tail(5)
+    sequence = " ".join(
+        "🟢" if float(r["close"]) > float(r["open"])
+        else ("🔴" if float(r["close"]) < float(r["open"]) else "⚪")
+        for _, r in recent.iterrows()
+    )
+
+    if resultado:
+        direction, force, strategy_name = resultado
+        signal_text = (
+            f"🚨 SEÑAL DETECTADA: {direction.upper()}\n"
+            f"Estrategia: {strategy_name}\n"
+            f"Fuerza: {float(force):.2f}%"
+        )
+        if float(force) < MIN_FORCE:
+            signal_text += f"\nEstado: no cumple el mínimo configurado ({MIN_FORCE}%)."
+    else:
+        signal_text = (
+            f"Sin señal válida (fuerza mínima requerida: {MIN_FORCE}%)."
+        )
+
+    message = (
+        f"📊 ANÁLISIS M1 | {pair}\n"
+        f"Vela cerrada: {candle_time(last)} (hora Colombia)\n"
+        f"Color: {m['color']}\n"
+        f"Secuencia últimas 5: {sequence}\n"
+        f"Open: {m['open']:.8f}\n"
+        f"High: {m['high']:.8f}\n"
+        f"Low: {m['low']:.8f}\n"
+        f"Close: {m['close']:.8f}\n"
+        f"Rango: {m['range']:.8f}\n"
+        f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\n"
+        f"Mecha superior: {m['upper']:.8f}\n"
+        f"Mecha inferior: {m['lower']:.8f}\n\n"
+        f"{signal_text}"
+    )
+    tg(message)
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     try:
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
-    except Exception:
+    except Exception as exc:
         logging.exception("Error enviando orden a IQ Option.")
         save_trade(None, par, signal_direction, direccion, fuerza, tipo, False)
+        tg(
+            f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
+            f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
+        )
         return
 
     if estado:
@@ -274,41 +472,82 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             direccion.upper(), par, id_op
         )
         save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        tg(
+            "🧪 ORDEN ACEPTADA\n"
+            f"Par: {par}\n"
+            f"Dirección ejecutada: {direccion.upper()}\n"
+            f"Señal original: {signal_direction.upper()}\n"
+            f"Importe: {BASE_AMOUNT}\n"
+            f"Expiración: {EXPIRATION} minuto\n"
+            f"Fuerza: {float(fuerza):.2f}%\n"
+            f"Estrategia: {tipo}\n"
+            f"ID: {id_op}"
+        )
     else:
         logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
         save_trade(None, par, signal_direction, direccion, fuerza, tipo, False)
+        tg(
+            f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
+            f"Dirección solicitada: {direccion.upper()}\n"
+            f"Fuerza: {float(fuerza):.2f}%"
+        )
 
 
 def run():
-    global SEÑAL, ULTIMA_VELA
+    global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
 
+    start_telegram()
     connect()
     init_database()
 
+    tg("🔄 Bot listo. Comenzando análisis de pares en velas M1 cerradas.")
+
     while True:
         try:
-            server_time = iq.get_server_timestamp()
+            server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
             vela = int(server_time // 60)
 
-            if 55 <= segundos <= 58:
+            # Analyze once during the final seconds of each M1 candle.
+            # This avoids repeating the same five reports dozens of times.
+            if 55 <= segundos <= 59 and vela != ULTIMA_VELA_ANALIZADA:
+                ULTIMA_VELA_ANALIZADA = vela
                 mejor = None
 
                 for par in PARES:
-                    df = get_df(par)
-                    save_candles(par, df)
+                    try:
+                        df = get_df(par, server_time)
+                        if df is None or df.empty:
+                            send_pair_analysis(par, df, None)
+                            logging.warning("%s: no hay velas M1 cerradas.", par)
+                            continue
 
-                    resultado = get_reversal_signal(df)
-                    if resultado:
-                        direccion, fuerza, tipo = resultado
-                        if fuerza >= MIN_FORCE:
-                            mejor = (par, direccion, fuerza, tipo, df)
+                        save_candles(par, df)
+                        resultado = get_reversal_signal(df)
+                        send_pair_analysis(par, df, resultado)
+
+                        if resultado:
+                            direccion, fuerza, tipo = resultado
+                            if float(fuerza) >= MIN_FORCE:
+                                # Preserve original behavior: last qualifying pair wins.
+                                mejor = (par, direccion, fuerza, tipo, df)
+                    except Exception:
+                        logging.exception("Error analizando el par %s.", par)
+                        tg(f"⚠️ ERROR DE ANÁLISIS\nPar: {par}\nRevisa Deploy Logs de Railway.")
 
                 if mejor:
                     SEÑAL = mejor
                     par, direccion, fuerza, tipo, df = mejor
                     save_signal(par, df, direccion, fuerza, tipo)
-                    logging.info("Señal detectada: %s", mejor[:4])
+                    logging.info("Señal seleccionada: %s", mejor[:4])
+                    tg(
+                        "🎯 SEÑAL SELECCIONADA PARA EVALUAR ENTRADA\n"
+                        f"Par: {par}\nDirección de señal: {direccion.upper()}\n"
+                        f"Fuerza: {float(fuerza):.2f}%\nEstrategia: {tipo}"
+                    )
+                else:
+                    SEÑAL = None
+                    logging.info("Análisis M1 terminado: no hubo señales que cumplan.")
 
             if (
                 SEÑAL
@@ -333,16 +572,19 @@ def run():
 
         except Exception:
             logging.exception("Error en el ciclo principal.")
+            tg("⚠️ Error en el ciclo principal. Revisa los Deploy Logs de Railway.")
             time.sleep(2)
             try:
                 connect()
             except Exception:
                 logging.exception("No se pudo restablecer IQ Option.")
+                tg("❌ No se pudo reconectar a IQ Option. Se intentará nuevamente.")
                 time.sleep(5)
 
 
 if __name__ == "__main__":
     if not EMAIL or not PASSWORD:
         logging.error("Faltan IQ_EMAIL o IQ_PASSWORD.")
+        tg("❌ No se puede iniciar: faltan IQ_EMAIL o IQ_PASSWORD en Railway.")
     else:
         run()
