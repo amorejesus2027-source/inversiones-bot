@@ -66,10 +66,11 @@ ENTRY_END = 2
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
-# Cinco pares normales confirmados por el usuario. No se sustituyen por OTC.
-PARES_PREFERIDOS = ["EURUSD", "EURGBP", "EURJPY", "GBPUSD", "USDJPY"]
-MAX_PARES = 5
-PARES = list(PARES_PREFERIDOS)  # Para estadísticas y mensajes de configuración.
+# Universo dinámico: todos los activos que IQ Option confirme abiertos en TURBO.
+# La disponibilidad cambia durante el día; se vuelve a consultar en cada ciclo M1.
+PARES_PREFERIDOS = []
+MAX_PARES = 0  # 0 = sin límite: analizar todos los pares disponibles.
+PARES = []  # Se actualiza con los activos abiertos detectados.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
 TG_QUEUE = queue.Queue(maxsize=500)
@@ -1011,19 +1012,27 @@ def get_open_turbo_assets(server_minute=None):
         return None
 
 
-def get_five_available_pairs():
-    """Devuelve solo los cinco pares normales solicitados que estén abiertos."""
+def get_all_available_pairs():
+    """Devuelve TODOS los activos identificados como abiertos en TURBO.
+
+    No limita la lista a cinco símbolos. Si IQ Option no entrega una lista
+    verificable, devuelve [] y no se intenta comprar a ciegas.
+    """
+    global PARES
     opened = get_open_turbo_assets()
     if opened is None:
         logging.error("No se pudo confirmar disponibilidad TURBO; se omite este ciclo.")
         return []
-    normalized = {str(x).strip().upper().removeprefix("FRONT.") for x in opened}
-    selected = [pair for pair in PARES_PREFERIDOS if pair in normalized]
-    missing = [pair for pair in PARES_PREFERIDOS if pair not in normalized]
-    if missing:
-        logging.warning("PARES NORMALES NO CONFIRMADOS COMO ABIERTOS: %s", missing)
-    logging.info("PARES SOLICITADOS | abiertos_confirmados=%s/5 | seleccionados=%s", len(selected), selected)
-    return selected
+    normalized = sorted({
+        str(x).strip().upper().removeprefix("FRONT.")
+        for x in opened if str(x).strip()
+    })
+    PARES = normalized
+    logging.info(
+        "UNIVERSO TURBO | pares_abiertos_confirmados=%s | pares=%s",
+        len(normalized), normalized
+    )
+    return normalized
 
 
 def candle_metrics(row):
@@ -1207,12 +1216,12 @@ def run():
                 ULTIMA_VELA_ANALIZADA = vela
                 executed = False
 
-                # Selecciona cinco pares solicitados que estén abiertos en TURBO en este ciclo.
-                pares_ciclo = get_five_available_pairs()
+                # Selecciona TODOS los activos que estén abiertos en TURBO en este ciclo.
+                pares_ciclo = get_all_available_pairs()
                 if not pares_ciclo:
-                    logging.warning("Ninguno de los cinco pares solicitados está confirmado abierto; se omite este ciclo.")
+                    logging.warning("No hay pares TURBO cuya disponibilidad se haya podido confirmar; se omite este ciclo.")
 
-                # Analiza los pares disponibles sin reutilizar pares cerrados.
+                # Analiza todos los pares disponibles sin reutilizar pares cerrados.
                 for par in pares_ciclo:
                     try:
                         pair_server_time = int(iq.get_server_timestamp())
