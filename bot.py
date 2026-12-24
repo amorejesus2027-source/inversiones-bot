@@ -58,7 +58,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 189
+BASE_AMOUNT = 333
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -66,18 +66,10 @@ ENTRY_END = 2
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
-# El bot selecciona cinco pares OTC que IQ Option reporte abiertos en TURBO.
-# La lista preferida solo determina el orden; si alguno está cerrado, se
-# sustituye por otro OTC abierto. La cuenta permanece en PRACTICE.
-PARES_PREFERIDOS_OTC = [
-    "GBPUSD-OTC",
-    "EURUSD-OTC",
-    "GBPJPY-OTC",
-    "EURCHF-OTC",
-    "EURGBP-OTC",
-]
-MAX_PARES_OTC = 5
-PARES = list(PARES_PREFERIDOS_OTC)  # Para estadísticas y mensajes de configuración.
+# Cinco pares normales confirmados por el usuario. No se sustituyen por OTC.
+PARES_PREFERIDOS = ["EURUSD", "EURGBP", "EURJPY", "GBPUSD", "USDJPY"]
+MAX_PARES = 5
+PARES = list(PARES_PREFERIDOS)  # Para estadísticas y mensajes de configuración.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
 TG_QUEUE = queue.Queue(maxsize=500)
@@ -382,7 +374,7 @@ def start_telegram():
         "Cuenta: PRACTICE\n"
         f"Pares: {', '.join(PARES)}\n"
         "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
-        "Mercado: OTC | cinco pares disponibles.\n"
+        "Mercado: pares normales | cinco pares configurados.\n"
         "Telegram mostrará únicamente señales válidas y entradas ejecutadas."
     )
 
@@ -852,9 +844,8 @@ def get_df(par, server_time):
 def get_open_turbo_assets(server_minute=None):
     """Obtiene activos TURBO desde init_v2 sin invocar get_all_open_time/Digital.
 
-    Devuelve un set de nombres OTC verificados como habilitados; None indica
-    que la respuesta no permitió confirmar disponibilidad y por seguridad no
-    se intenta comprar.
+    Devuelve nombres de activos TURBO habilitados; None indica que no se pudo
+    confirmar disponibilidad y por seguridad no se intenta comprar.
     """
     try:
         if not hasattr(iq, "get_all_init_v2"):
@@ -927,29 +918,18 @@ def get_open_turbo_assets(server_minute=None):
         return None
 
 
-def get_five_available_otc_pairs():
-    """Devuelve hasta cinco pares OTC abiertos en TURBO según el estado en vivo."""
+def get_five_available_pairs():
+    """Devuelve solo los cinco pares normales solicitados que estén abiertos."""
     opened = get_open_turbo_assets()
     if opened is None:
-        logging.error("No se pudo conocer la disponibilidad OTC; se omite este ciclo.")
+        logging.error("No se pudo confirmar disponibilidad TURBO; se omite este ciclo.")
         return []
-
-    opened_otc = {
-        str(pair).strip().upper().removeprefix("FRONT.")
-        for pair in opened
-        if str(pair).strip().upper().removeprefix("FRONT.").endswith("-OTC")
-    }
-    # Lista cerrada solicitada por el usuario: no reemplazar por otros OTC.
-    selected = [pair for pair in PARES_PREFERIDOS_OTC if pair in opened_otc]
-    missing = [pair for pair in PARES_PREFERIDOS_OTC if pair not in opened_otc]
+    normalized = {str(x).strip().upper().removeprefix("FRONT.") for x in opened}
+    selected = [pair for pair in PARES_PREFERIDOS if pair in normalized]
+    missing = [pair for pair in PARES_PREFERIDOS if pair not in normalized]
     if missing:
-        logging.warning(
-            "PARES OTC SOLICITADOS NO CONFIRMADOS COMO ABIERTOS: %s", missing
-        )
-    logging.info(
-        "PARES OTC SOLICITADOS | abiertos_confirmados=%s/5 | seleccionados=%s",
-        len(selected), selected
-    )
+        logging.warning("PARES NORMALES NO CONFIRMADOS COMO ABIERTOS: %s", missing)
+    logging.info("PARES SOLICITADOS | abiertos_confirmados=%s/5 | seleccionados=%s", len(selected), selected)
     return selected
 
 
@@ -1113,7 +1093,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, estrategia por estructura OHLC, continuidad/reversión y filtro de zonas, PRACTICE, "
+        "Bot listo: EURUSD, EURGBP, EURJPY, GBPUSD y USDJPY; M1, estrategia por estructura OHLC, continuidad/reversión y filtro de zonas, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         EXPIRATION
     )
@@ -1133,12 +1113,12 @@ def run():
                 ULTIMA_VELA_ANALIZADA = vela
                 executed = False
 
-                # Selecciona cinco OTC que estén abiertos en TURBO en este ciclo.
-                pares_ciclo = get_five_available_otc_pairs()
+                # Selecciona cinco pares solicitados que estén abiertos en TURBO en este ciclo.
+                pares_ciclo = get_five_available_pairs()
                 if not pares_ciclo:
                     logging.warning("Ninguno de los cinco pares solicitados está confirmado abierto; se omite este ciclo.")
 
-                # Analiza los pares OTC disponibles sin reutilizar pares cerrados.
+                # Analiza los pares disponibles sin reutilizar pares cerrados.
                 for par in pares_ciclo:
                     try:
                         pair_server_time = int(iq.get_server_timestamp())
