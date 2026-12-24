@@ -59,7 +59,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 180
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -198,6 +198,13 @@ def mongo_connect():
         mongo_db.signals.create_index([("pair", 1), ("candle_from", 1), ("direction", 1), ("strategy", 1)], unique=True)
         mongo_db.trades.create_index([("order_id", 1)], unique=True,
                                     partialFilterExpression={"order_id": {"$type": "string"}})
+        mongo_db.learning_simulations.create_index(
+            [("pair", 1), ("candle_from", 1), ("threshold", 1), ("direction", 1)],
+            unique=True, name="uniq_shadow_candidate"
+        )
+        mongo_db.learning_simulations.create_index(
+            [("status", 1), ("threshold", 1)], name="shadow_status_threshold"
+        )
         logging.info("MongoDB conectado y verificado mediante ping. Base=%s", MONGO_DB_NAME)
         return True
     except Exception:
@@ -1180,6 +1187,17 @@ def run():
                                     logging.exception("No se pudo guardar simulación sombra para %s.", par)
                             if resolved_count:
                                 logging.info("APRENDIZAJE | %s simulaciones virtuales resueltas para %s.", resolved_count, par)
+                            try:
+                                learning_report = recommend_threshold(mongo_db)
+                                logging.info(
+                                    "APRENDIZAJE SOMBRA | par=%s | umbral_original=%.1f%% | "
+                                    "propuesta=%.1f%% | muestras=%s | validado=%s | motivo=%s",
+                                    par, MIN_FORCE, float(learning_report.get("threshold", MIN_FORCE)),
+                                    learning_report.get("samples", 0), learning_report.get("ready", False),
+                                    learning_report.get("reason", "sin datos")
+                                )
+                            except Exception:
+                                logging.exception("No se pudo generar el informe estadístico para %s.", par)
 
                         active_threshold = MIN_FORCE
                         if mongo_db is not None and ADAPTIVE_LIVE_ENABLED:
