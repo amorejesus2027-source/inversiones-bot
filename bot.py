@@ -58,7 +58,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 333
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -90,6 +90,9 @@ mongo_db = None
 MONGO_LAST_ATTEMPT = 0.0
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
+LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
+RESULT_CHECK_INTERVAL = 3.0
+LAST_RESULT_CHECK = 0.0
 
 
 def redis_connect():
@@ -639,6 +642,96 @@ def save_trade(
     )
 
 
+def get_pair_win_rate(pair):
+    """Win rate from settled real orders for one pair; None until sample is sufficient."""
+    wins = losses = 0
+    if mongo_db is not None:
+        try:
+            rows = list(mongo_db.trades.aggregate([
+                {"$match": {"pair": pair, "status": "accepted", "outcome": {"$in": ["win", "loss"]}}},
+                {"$group": {"_id": "$outcome", "count": {"$sum": 1}}},
+            ]))
+            counts = {r["_id"]: int(r["count"]) for r in rows}
+            wins, losses = counts.get("win", 0), counts.get("loss", 0)
+        except Exception:
+            logging.exception("No se pudo consultar el aprendizaje MongoDB para %s.", pair)
+            return None
+    elif db_connect():
+        try:
+            with db_conn.cursor() as cur:
+                cur.execute("""SELECT COUNT(*) FILTER (WHERE outcome='win'),
+                                      COUNT(*) FILTER (WHERE outcome='loss')
+                               FROM trade_history WHERE pair=%s AND status='accepted'""", (pair,))
+                wins, losses = cur.fetchone()
+        except Exception:
+            logging.exception("No se pudo consultar el aprendizaje PostgreSQL para %s.", pair)
+            return None
+    else:
+        logging.warning("Aprendizaje bloqueado: no hay base de datos disponible para %s.", pair)
+        return None
+
+    total = int(wins or 0) + int(losses or 0)
+    if total < LEARNING_MIN_TRADES:
+        logging.info("APRENDIZAJE %s: muestra insuficiente %s/%s operaciones resueltas.", pair, total, LEARNING_MIN_TRADES)
+        return None
+    rate = round((int(wins) / total) * 100)
+    logging.info("APRENDIZAJE %s | ganadas=%s perdidas=%s | tasa=%s%% | muestra=%s", pair, wins, losses, rate, total)
+    return rate
+
+
+def settle_pending_trades():
+    """Poll accepted 1-minute orders and persist their final win/loss result."""
+    global LAST_RESULT_CHECK
+    now = time.time()
+    if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
+        return
+    LAST_RESULT_CHECK = now
+    if iq is None:
+        return
+
+    pending = []
+    if mongo_db is not None:
+        try:
+            pending = list(mongo_db.trades.find({"status": "accepted", "outcome": {"$exists": False}}).limit(100))
+        except Exception:
+            logging.exception("No se pudieron leer operaciones pendientes en MongoDB.")
+            return
+    elif db_connect():
+        try:
+            with db_conn.cursor() as cur:
+                cur.execute("SELECT iq_order_id, pair, created_at FROM trade_history WHERE status='accepted' AND outcome IS NULL ORDER BY created_at LIMIT 100")
+                pending = [{"order_id": r[0], "pair": r[1], "created_at": r[2]} for r in cur.fetchall()]
+        except Exception:
+            logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
+            return
+
+    for trade in pending:
+        order_id = trade.get("order_id") or trade.get("iq_order_id")
+        if order_id is None:
+            continue
+        created = trade.get("created_at")
+        try:
+            if created is not None:
+                age = (datetime.now(timezone.utc) - (created if created.tzinfo else created.replace(tzinfo=timezone.utc))).total_seconds()
+                if age < (EXPIRATION * 60 + 5):
+                    continue
+            profit = iq.check_win_v4(int(order_id))
+            if profit is None:
+                continue
+            profit = float(profit)
+            outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
+            closed_at = datetime.now(timezone.utc)
+            if mongo_db is not None:
+                mongo_db.trades.update_one({"order_id": str(order_id)}, {"$set": {
+                    "outcome": outcome, "result_profit": profit, "closed_at": closed_at,
+                }})
+            if db_connect():
+                db_execute("UPDATE trade_history SET outcome=%s, result_profit=%s, closed_at=%s WHERE iq_order_id=%s", (outcome, profit, closed_at, str(order_id)))
+            logging.info("OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s", order_id, trade.get("pair"), outcome, profit)
+        except Exception:
+            logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
+
+
 def get_daily_statistics(report_date):
     """Return operational statistics for a date in the Bogota timezone."""
     if not db_connect():
@@ -1059,7 +1152,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             f"Señal original: {signal_direction.upper()}\n"
             f"Importe: {BASE_AMOUNT}\n"
             f"Expiración: {EXPIRATION} minuto\n"
-            f"Confirmaciones del patrón: {float(fuerza):.0f}/5\n"
+            f"Cuerpo de vela: {float(fuerza):.0f}%\n"
             f"Estrategia: {tipo}\n"
             f"ID: {id_op}"
         )
@@ -1074,7 +1167,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
         tg(
             f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
             f"Dirección solicitada: {direccion.upper()}\n"
-            f"Confirmaciones del patrón: {float(fuerza):.0f}/5\n"
+            f"Cuerpo de vela: {float(fuerza):.0f}%\n"
             f"Motivo devuelto: {rejection_reason[:250]}"
         )
         return False
@@ -1093,7 +1186,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: EURUSD, EURGBP, EURJPY, GBPUSD y USDJPY; M1, estrategia por estructura OHLC, continuidad/reversión y filtro de zonas, PRACTICE, "
+        "Bot listo: EURUSD, EURGBP, EURJPY, GBPUSD y USDJPY; M1, estrategia por cuerpo de vela igual a la tasa histórica de aciertos del par, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         EXPIRATION
     )
@@ -1101,6 +1194,7 @@ def run():
     while True:
         try:
             maybe_send_daily_statistics()
+            settle_pending_trades()
             if REDIS_URL and redis_client is None:
                 redis_connect()
             if MONGO_URL and mongo_db is None:
@@ -1145,9 +1239,10 @@ def run():
                             par, len(df), last_epoch
                         )
 
-                        resultado = get_reversal_signal(df)
+                        pair_win_rate = get_pair_win_rate(par)
+                        diagnostico = get_reversal_diagnostics(df, pair_win_rate=pair_win_rate) or {}
+                        resultado = get_reversal_signal(df, pair_win_rate=pair_win_rate)
                         if not resultado:
-                            diagnostico = get_reversal_diagnostics(df) or {}
                             razones = diagnostico.get("reasons", [])
                             logging.info(
                                 "SIN SEÑAL | %s | patrón sin confirmación | color_ultima=%s | "
@@ -1160,9 +1255,9 @@ def run():
                             continue
 
                         direccion_senal, fuerza_real, tipo = resultado
-                        fuerza_real = float(fuerza_real)  # puntuación descriptiva 1-5; no es porcentaje.
+                        fuerza_real = float(fuerza_real)  # porcentaje del cuerpo; debe coincidir con la tasa histórica del par.
                         logging.info(
-                            "SEÑAL VÁLIDA DETECTADA | %s | %s | confirmaciones=%s/5 | estrategia=%s",
+                            "SEÑAL VÁLIDA DETECTADA | %s | %s | cuerpo=%s%% | estrategia=%s",
                             par, direccion_senal.upper(), fuerza_real, tipo
                         )
                         candle_from = candle_epoch(df.iloc[-1])
@@ -1210,7 +1305,7 @@ def run():
                         ULTIMA_VELA = vela
 
                         logging.info(
-                            "Enviando orden M1 | %s | %s | confirmaciones=%s/5",
+                            "Enviando orden M1 | %s | %s | cuerpo=%s%%",
                             par, direccion.upper(), fuerza_real
                         )
                         accepted = ejecutar(
