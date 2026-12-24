@@ -5,3 +5,4 @@ numpy
 requests
 websocket-client==0.56
 redis>=5,<7
+pymongo>=4.6,<5
