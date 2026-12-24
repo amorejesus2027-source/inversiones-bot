@@ -1,5 +1,8 @@
 import pandas as pd
 
+# Fuerza mínima real del cuerpo respecto al rango total de la vela.
+MIN_BODY_FORCE = 0.70
+
 
 def body(c):
     return abs(float(c["close"]) - float(c["open"]))
@@ -78,8 +81,8 @@ def _calcular(df):
     rsi = float(c["rsi"]) if pd.notna(c["rsi"]) else float("nan")
 
     reasons = []
-    if force < 0.98:
-        reasons.append(f"Fuerza del cuerpo {force * 100:.1f}% inferior al mínimo original de 98%.")
+    if force < MIN_BODY_FORCE:
+        reasons.append(f"Fuerza del cuerpo {force * 100:.1f}% inferior al mínimo configurado de {MIN_BODY_FORCE * 100:.0f}%.")
     if not up and not down:
         reasons.append("Las EMA 5, 13 y 21 no están alineadas en una misma dirección.")
     if not at_support and not at_resistance:
@@ -104,20 +107,22 @@ def _calcular(df):
         "reasons": reasons or ["Las condiciones no formaron una señal válida."],
     }
 
-    # Condiciones de señal originales: se mantienen intactas.
-    if force >= 0.98 and at_resistance and pd.notna(rsi) and rsi > 65 and is_bull:
-        return ("put", 100, "REVERSIÓN AUTOMÁTICA"), diag
-    if force >= 0.98 and at_support and pd.notna(rsi) and rsi < 35 and is_bear:
-        return ("call", 100, "REVERSIÓN AUTOMÁTICA"), diag
-    if force >= 0.98 and up and is_bull and not at_resistance:
-        return ("call", 98, "TENDENCIA LIMPIA"), diag
-    if force >= 0.98 and down and is_bear and not at_support:
-        return ("put", 98, "TENDENCIA LIMPIA"), diag
+    # Se conservan EMA, RSI, soporte/resistencia y dirección de vela.
+    # Solo cambia el umbral de fuerza: ahora exige al menos 70% del rango.
+    actual_force_pct = round(force * 100, 1)
+    if force >= MIN_BODY_FORCE and at_resistance and pd.notna(rsi) and rsi > 65 and is_bull:
+        return ("put", actual_force_pct, "REVERSIÓN AUTOMÁTICA"), diag
+    if force >= MIN_BODY_FORCE and at_support and pd.notna(rsi) and rsi < 35 and is_bear:
+        return ("call", actual_force_pct, "REVERSIÓN AUTOMÁTICA"), diag
+    if force >= MIN_BODY_FORCE and up and is_bull and not at_resistance:
+        return ("call", actual_force_pct, "TENDENCIA LIMPIA"), diag
+    if force >= MIN_BODY_FORCE and down and is_bear and not at_support:
+        return ("put", actual_force_pct, "TENDENCIA LIMPIA"), diag
     return None, diag
 
 
 def get_reversal_signal(df):
-    """Devuelve la señal original (o None), sin alterar sus filtros."""
+    """Devuelve dirección, fuerza real del cuerpo (%) y nombre de estrategia."""
     signal, _ = _calcular(df)
     return signal
 
