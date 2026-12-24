@@ -69,7 +69,8 @@ SEÑAL = None
 ULTIMA_VELA = None
 ULTIMA_VELA_ANALIZADA = None
 db_conn = None
-ORDER_ATTEMPTS = set()  # (par, candle_from): prevents duplicate submits in this worker
+STATS_LAST_CHECK_MINUTE = None
+STATS_LAST_REPORTED_DATE = None
 
 
 def telegram_worker():
@@ -327,30 +328,37 @@ def init_database():
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """,
-        """
-        CREATE TABLE IF NOT EXISTS order_attempts (
-            id BIGSERIAL PRIMARY KEY,
-            pair TEXT NOT NULL,
-            candle_from BIGINT NOT NULL,
-            signal_direction TEXT NOT NULL,
-            execution_direction TEXT NOT NULL,
-            force DOUBLE PRECISION NOT NULL,
-            amount NUMERIC(18, 4) NOT NULL,
-            expiration_minutes INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            iq_order_id TEXT,
-            broker_response TEXT,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            UNIQUE (pair, candle_from)
-        )
-        """,
     ]
     for statement in statements:
         if not db_execute(statement):
             logging.error("No se pudo inicializar el esquema PostgreSQL.")
             return
-    logging.info("Tablas PostgreSQL listas.")
+
+    # Migraciones compatibles con tablas existentes: no borran el historial.
+    migrations = [
+        "ALTER TABLE signal_history ADD COLUMN IF NOT EXISTS execution_direction TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS result_profit NUMERIC(18, 4)",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS outcome TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS reject_reason TEXT",
+    ]
+    for statement in migrations:
+        if not db_execute(statement):
+            logging.error("No se pudo actualizar el esquema de estadísticas PostgreSQL.")
+            return
+
+    index_statements = [
+        "CREATE INDEX IF NOT EXISTS idx_signal_history_created_at ON signal_history (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_signal_history_pair_created ON signal_history (pair, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_trade_history_created_at ON trade_history (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_trade_history_pair_status ON trade_history (pair, status)",
+    ]
+    for statement in index_statements:
+        if not db_execute(statement):
+            logging.error("No se pudo crear un índice de estadísticas PostgreSQL.")
+            return
+
+    logging.info("Tablas PostgreSQL y estructura de estadísticas listas.")
 
 
 def candle_epoch(row):
@@ -409,21 +417,29 @@ def save_signal(pair, df, direction, force, strategy_name):
     db_execute(
         """
         INSERT INTO signal_history
-            (pair, candle_from, signal_direction, force, strategy)
-        VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (pair, candle_from, signal_direction, strategy) DO NOTHING
+            (pair, candle_from, signal_direction, execution_direction, force, strategy)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (pair, candle_from, signal_direction, strategy) DO UPDATE
+            SET execution_direction = EXCLUDED.execution_direction
         """,
-        (pair, epoch, direction, float(force), strategy_name),
+        (
+            pair, epoch, direction,
+            "put" if direction.lower() == "call" else "call",
+            float(force), strategy_name
+        ),
     )
 
 
-def save_trade(order_id, pair, signal_direction, execution_direction, force, strategy_name, status):
+def save_trade(
+    order_id, pair, signal_direction, execution_direction,
+    force, strategy_name, accepted, reject_reason=None
+):
     db_execute(
         """
         INSERT INTO trade_history
             (iq_order_id, pair, signal_direction, execution_direction,
-             amount, expiration_minutes, force, strategy, status)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+             amount, expiration_minutes, force, strategy, status, reject_reason)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (iq_order_id) DO NOTHING
         """,
         (
@@ -435,80 +451,172 @@ def save_trade(order_id, pair, signal_direction, execution_direction, force, str
             EXPIRATION,
             float(force),
             strategy_name,
-            str(status),
+            "accepted" if accepted else "rejected",
+            str(reject_reason)[:500] if reject_reason else None,
         ),
     )
 
 
-def reserve_order_attempt(pair, candle_from, signal_direction, execution_direction, force):
-    """Reserve one order per pair/candle before calling the broker.
+def get_daily_statistics(report_date):
+    """Return operational statistics for a date in the Bogota timezone."""
+    if not db_connect():
+        return None
 
-    When PostgreSQL is configured, reservation must be persisted first. This
-    prevents a Railway restart from resubmitting the same candle's signal.
-    """
-    key = (str(pair), int(candle_from))
-    if key in ORDER_ATTEMPTS:
-        return False, "Esta vela ya intentó enviar una orden en este proceso."
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT pair, COUNT(*) AS signals,
+                       ROUND(AVG(force)::numeric, 2) AS avg_force
+                FROM signal_history
+                WHERE (to_timestamp(candle_from) AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY pair ORDER BY pair
+                """,
+                (report_date,),
+            )
+            signal_rows = cur.fetchall()
 
-    if DATABASE_URL:
-        if not db_connect():
-            return False, "PostgreSQL no está disponible; se bloqueó la orden para evitar duplicados."
+            cur.execute(
+                """
+                SELECT pair,
+                       COUNT(*) AS attempts,
+                       COUNT(*) FILTER (WHERE status = 'accepted') AS accepted,
+                       COUNT(*) FILTER (WHERE status = 'rejected') AS rejected,
+                       COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                       COUNT(*) FILTER (WHERE outcome = 'win') AS wins,
+                       COUNT(*) FILTER (WHERE outcome = 'loss') AS losses,
+                       COUNT(*) FILTER (WHERE outcome = 'draw') AS draws,
+                       COALESCE(SUM(amount) FILTER (WHERE status = 'accepted'), 0) AS invested,
+                       COALESCE(SUM(result_profit), 0) AS net_profit
+                FROM trade_history
+                WHERE (created_at AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY pair ORDER BY pair
+                """,
+                (report_date,),
+            )
+            trade_rows = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT COALESCE(NULLIF(reject_reason, ''), 'Motivo no informado') AS reason,
+                       COUNT(*) AS occurrences
+                FROM trade_history
+                WHERE status = 'rejected'
+                  AND (created_at AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY 1
+                ORDER BY occurrences DESC, reason
+                LIMIT 5
+                """,
+                (report_date,),
+            )
+            reject_rows = cur.fetchall()
+
+        return {"signals": signal_rows, "trades": trade_rows, "rejects": reject_rows}
+    except Exception:
+        logging.exception("No se pudieron consultar las estadísticas diarias.")
         try:
-            with db_conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO order_attempts
-                        (pair, candle_from, signal_direction, execution_direction,
-                         force, amount, expiration_minutes, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'submitting')
-                    ON CONFLICT (pair, candle_from) DO NOTHING
-                    RETURNING id
-                    """,
-                    (pair, int(candle_from), signal_direction, execution_direction,
-                     float(force), Decimal(str(BASE_AMOUNT)), EXPIRATION),
-                )
-                row = cur.fetchone()
-            db_conn.commit()
-            if not row:
-                ORDER_ATTEMPTS.add(key)
-                return False, "Ya existe un intento registrado para este par y esta vela."
-        except Exception as exc:
-            logging.exception("No se pudo reservar la orden en PostgreSQL.")
-            try:
-                db_conn.rollback()
-            except Exception:
-                pass
-            return False, f"No se pudo guardar la reserva en PostgreSQL: {exc}"
-
-    ORDER_ATTEMPTS.add(key)
-    return True, None
+            db_conn.rollback()
+        except Exception:
+            pass
+        return None
 
 
-def finish_order_attempt(pair, candle_from, status, order_id=None, detail=None):
-    """Persist the broker's final response without resubmitting the order."""
-    if not DATABASE_URL:
+def send_daily_statistics(report_date):
+    """Send a Telegram report with signals and order execution metrics."""
+    stats = get_daily_statistics(report_date)
+    if stats is None:
+        logging.warning("Informe estadístico omitido: PostgreSQL no disponible.")
+        return False
+
+    signal_map = {
+        row[0]: {"count": int(row[1]), "avg_force": row[2]}
+        for row in stats["signals"]
+    }
+    trade_map = {
+        row[0]: {
+            "attempts": int(row[1]), "accepted": int(row[2]),
+            "rejected": int(row[3]), "pending": int(row[4]),
+            "wins": int(row[5]), "losses": int(row[6]), "draws": int(row[7]),
+            "invested": row[8], "net": row[9],
+        }
+        for row in stats["trades"]
+    }
+
+    all_pairs = sorted(set(signal_map) | set(trade_map) | set(PARES))
+    total_signals = sum(v["count"] for v in signal_map.values())
+    total_attempts = sum(v["attempts"] for v in trade_map.values())
+    total_accepted = sum(v["accepted"] for v in trade_map.values())
+    total_rejected = sum(v["rejected"] for v in trade_map.values())
+    total_pending = sum(v["pending"] for v in trade_map.values())
+    total_wins = sum(v["wins"] for v in trade_map.values())
+    total_losses = sum(v["losses"] for v in trade_map.values())
+    total_draws = sum(v["draws"] for v in trade_map.values())
+    total_resolved = total_wins + total_losses + total_draws
+    total_invested = sum((v["invested"] for v in trade_map.values()), Decimal("0"))
+    total_net = sum((v["net"] for v in trade_map.values()), Decimal("0"))
+
+    lines = [
+        f"📈 ESTADÍSTICAS DIARIAS | {report_date.strftime('%d/%m/%Y')}",
+        "Mercado normal · M1 · Cuenta PRACTICE",
+        f"Señales registradas: {total_signals}",
+        f"Intentos de orden: {total_attempts}",
+        f"Órdenes aceptadas: {total_accepted}",
+        f"Órdenes rechazadas: {total_rejected}",
+        f"Órdenes pendientes: {total_pending}",
+        f"Tasa de aceptación: {(100 * total_accepted / total_attempts):.1f}%" if total_attempts else "Tasa de aceptación: sin operaciones",
+        f"Operaciones con resultado registrado: {total_resolved}",
+    ]
+
+    if total_resolved:
+        lines.append(f"Acierto sobre operaciones resueltas: {(100 * total_wins / total_resolved):.1f}%")
+        lines.append(f"Ganadas: {total_wins} | Perdidas: {total_losses} | Empates: {total_draws}")
+        lines.append(f"Resultado neto registrado: {total_net}")
+    else:
+        lines.append("Acierto/beneficio: aún no disponible; falta registrar el cierre financiero de cada operación.")
+
+    lines.append(f"Importe total de órdenes aceptadas: {total_invested}")
+    if stats["rejects"]:
+        lines.extend(["", "⚠️ MOTIVOS DE RECHAZO MÁS FRECUENTES"])
+        for reason, occurrences in stats["rejects"]:
+            lines.append(f"{occurrences} × {str(reason)[:180]}")
+
+    lines.extend(["", "📊 DESGLOSE POR PAR"])
+
+    for pair in all_pairs:
+        sig = signal_map.get(pair, {"count": 0, "avg_force": None})
+        tr = trade_map.get(pair, {
+            "attempts": 0, "accepted": 0, "rejected": 0, "pending": 0,
+            "wins": 0, "losses": 0, "draws": 0,
+            "invested": 0, "net": 0,
+        })
+        avg_force = f"{float(sig['avg_force']):.1f}%" if sig["avg_force"] is not None else "N/D"
+        lines.append(
+            f"{pair}: señales {sig['count']} | fuerza media {avg_force} | "
+            f"aceptadas {tr['accepted']} | rechazadas {tr['rejected']}"
+        )
+
+    lines.append("")
+    lines.append("Nota: las métricas de ganancia y acierto solo se mostrarán cuando se registre el resultado final de cada orden.")
+    message = "\n".join(lines)
+    logging.info("Informe estadístico diario preparado para %s.", report_date)
+    return tg(message)
+
+
+def maybe_send_daily_statistics():
+    """Send yesterday's summary once, shortly after midnight in Colombia."""
+    global STATS_LAST_CHECK_MINUTE, STATS_LAST_REPORTED_DATE
+
+    now = datetime.now(ZoneInfo("America/Bogota"))
+    minute_key = now.strftime("%Y-%m-%d %H:%M")
+    if minute_key == STATS_LAST_CHECK_MINUTE:
         return
-    db_execute(
-        """
-        UPDATE order_attempts
-        SET status = %s, iq_order_id = %s, broker_response = %s, updated_at = NOW()
-        WHERE pair = %s AND candle_from = %s
-        """,
-        (status, str(order_id) if order_id is not None else None,
-         str(detail)[:1000] if detail is not None else None,
-         pair, int(candle_from)),
-    )
+    STATS_LAST_CHECK_MINUTE = minute_key
 
-
-def get_active_catalogue():
-    """Refresh and return the broker's symbol-to-active-id catalogue."""
-    catalogue = iq.get_all_ACTIVES_OPCODE()
-    if not isinstance(catalogue, dict) or not catalogue:
-        updater = getattr(iq, "update_ACTIVES_OPCODE", None)
-        if callable(updater):
-            updater()
-        catalogue = iq.get_all_ACTIVES_OPCODE()
-    return catalogue if isinstance(catalogue, dict) else {}
+    if now.hour == 0 and now.minute >= 5 and STATS_LAST_REPORTED_DATE != now.date():
+        from datetime import timedelta
+        report_date = now.date() - timedelta(days=1)
+        if send_daily_statistics(report_date):
+            STATS_LAST_REPORTED_DATE = now.date()
 
 
 def connect():
@@ -647,131 +755,51 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         logging.info("%s: análisis M1 agregado a la cola de Telegram.", pair)
 
 
-def ejecutar(par, direccion, signal_direction, fuerza, tipo, candle_from):
-    """Submit once, classify the broker response, and never retry blindly."""
-    if float(fuerza) < MIN_FORCE:
-        logging.warning(
-            "ORDEN BLOQUEADA POR FUERZA | %s | %.2f%% < %.2f%%",
-            par, float(fuerza), MIN_FORCE,
+def ejecutar(par, direccion, signal_direction, fuerza, tipo):
+    try:
+        estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
+    except Exception as exc:
+        logging.exception("Error enviando orden a IQ Option.")
+        save_trade(
+            None, par, signal_direction, direccion, fuerza, tipo, False,
+            reject_reason=f"Exception: {exc}"
         )
         tg(
-            f"⛔ ORDEN BLOQUEADA: fuerza inferior al mínimo\nPar: {par}\n"
-            f"Fuerza: {float(fuerza):.2f}%\nMínimo: {MIN_FORCE:.0f}%"
+            f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
+            f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
         )
         return
 
-    if not iq or not iq.check_connect():
-        detail = "La conexión con IQ Option no está activa antes del envío."
-        logging.error("%s | %s", detail, par)
-        tg(f"⚠️ ORDEN NO ENVIADA\nPar: {par}\nDetalle: {detail}")
-        return
-
-    reserved, reserve_error = reserve_order_attempt(
-        par, candle_from, signal_direction, direccion, fuerza
-    )
-    if not reserved:
-        logging.warning("ORDEN NO ENVIADA | %s | %s", par, reserve_error)
-        tg(f"🛑 ORDEN NO ENVIADA PARA EVITAR DUPLICADO\nPar: {par}\nDetalle: {reserve_error}")
-        return
-
-    # iqoptionapi.buy() expects the active SYMBOL (e.g. 'EURUSD'), not its
-    # numeric opcode. We validate the symbol exists, then pass the same symbol.
-    try:
-        catalogue = get_active_catalogue()
-    except Exception as exc:
-        detail = f"No se pudo consultar el catálogo de activos: {exc}"
-        logging.exception(detail)
-        finish_order_attempt(par, candle_from, "unknown", detail=detail)
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
-        tg(f"⚠️ ORDEN EN ESTADO DESCONOCIDO\nPar: {par}\nDetalle: {detail[:300]}\nNo se reintentará automáticamente.")
-        return
-
-    if par not in catalogue:
-        detail = f"El símbolo {par} no aparece en el catálogo de activos de IQ Option."
-        logging.error("ACTIVO NO DISPONIBLE | %s", detail)
-        finish_order_attempt(par, candle_from, "rejected", detail=detail)
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "rejected")
-        tg(f"⛔ ACTIVO NO DISPONIBLE\nPar: {par}\nDetalle: {detail}")
-        return
-
-    active_code = catalogue.get(par)
-    payout_detail = "no consultado"
-    try:
-        profit_data = iq.get_all_profit()
-        if isinstance(profit_data, dict) and isinstance(profit_data.get(par), dict):
-            payout_detail = str(profit_data[par].get("binary", "sin dato"))
-    except Exception as exc:
-        logging.warning("No se pudo consultar payout para %s: %s", par, exc)
-
-    logging.info(
-        "ORDEN ENVIANDO | cuenta=PRACTICE | par=%s | opcode=%s | direccion=%s | "
-        "importe=%s | expiracion=%sm | fuerza=%.2f%% | binary_payout=%s | vela=%s",
-        par, active_code, direccion.upper(), BASE_AMOUNT, EXPIRATION,
-        float(fuerza), payout_detail, candle_from,
-    )
-
-    try:
-        response = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
-        logging.info("RESPUESTA BRUTA IQ_OPTION BUY | par=%s | respuesta=%r", par, response)
-    except Exception as exc:
-        # A timeout/exception does not prove rejection: the broker may have
-        # received the request. Mark unknown and do not send it a second time.
-        detail = f"Excepción durante el envío; aceptación no confirmada: {type(exc).__name__}: {exc}"
-        logging.exception("RESPUESTA INCIERTA DE IQ OPTION | %s", par)
-        finish_order_attempt(par, candle_from, "unknown", detail=detail)
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
+    if estado:
+        logging.info(
+            "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
+            direccion.upper(), par, id_op
+        )
+        save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
         tg(
-            f"⚠️ ORDEN EN VERIFICACIÓN\nPar: {par}\nDirección: {direccion.upper()}\n"
-            f"Fuerza: {float(fuerza):.2f}%\nDetalle: {detail[:300]}\n"
-            "No se reintentará automáticamente para evitar una operación duplicada."
+            "🧪 ORDEN ACEPTADA\n"
+            f"Par: {par}\n"
+            f"Dirección ejecutada: {direccion.upper()}\n"
+            f"Señal original: {signal_direction.upper()}\n"
+            f"Importe: {BASE_AMOUNT}\n"
+            f"Expiración: {EXPIRATION} minuto\n"
+            f"Fuerza: {float(fuerza):.2f}%\n"
+            f"Estrategia: {tipo}\n"
+            f"ID: {id_op}"
         )
-        return
-
-    if isinstance(response, (tuple, list)) and len(response) >= 2:
-        accepted_flag, broker_value = response[0], response[1]
     else:
-        accepted_flag, broker_value = None, response
-
-    if accepted_flag is True and broker_value is not None:
-        order_id = broker_value
-        detail = f"accepted; order_id={order_id}"
-        logging.info("OPERACIÓN ACEPTADA | %s | %s | ID=%s", direccion.upper(), par, order_id)
-        finish_order_attempt(par, candle_from, "accepted", order_id, detail)
-        save_trade(order_id, par, signal_direction, direccion, fuerza, tipo, "accepted")
+        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
+        rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
+        save_trade(
+            None, par, signal_direction, direccion, fuerza, tipo, False,
+            reject_reason=rejection_reason
+        )
         tg(
-            "🧪 ORDEN ACEPTADA POR IQ OPTION\n"
-            f"Par: {par}\nDirección ejecutada: {direccion.upper()}\n"
-            f"Señal original: {signal_direction.upper()}\nImporte: {BASE_AMOUNT}\n"
-            f"Expiración: {EXPIRATION} minuto\nFuerza: {float(fuerza):.2f}%\n"
-            f"Estrategia: {tipo}\nID real: {order_id}"
+            f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
+            f"Dirección solicitada: {direccion.upper()}\n"
+            f"Fuerza: {float(fuerza):.2f}%\n"
+            f"Motivo devuelto: {rejection_reason[:250]}"
         )
-        return
-
-    if accepted_flag is False:
-        broker_reason = broker_value if broker_value not in (None, "") else "IQ Option devolvió False sin motivo adicional."
-        detail = f"Broker rejected order: {broker_reason}"
-        logging.error(
-            "ORDEN RECHAZADA POR IQ OPTION | par=%s | direccion=%s | respuesta=%r",
-            par, direccion.upper(), response,
-        )
-        finish_order_attempt(par, candle_from, "rejected", detail=detail)
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "rejected")
-        tg(
-            "⛔ IQ OPTION RECHAZÓ LA ORDEN\n"
-            f"Par: {par}\nDirección solicitada: {direccion.upper()}\n"
-            f"Fuerza: {float(fuerza):.2f}%\nRespuesta del broker: {str(broker_reason)[:500]}"
-        )
-        return
-
-    # Unexpected response shape: do not label as rejected or retry.
-    detail = f"Formato de respuesta no reconocido: {response!r}"
-    logging.error("RESPUESTA NO RECONOCIDA DE IQ OPTION | %s", detail)
-    finish_order_attempt(par, candle_from, "unknown", detail=detail)
-    save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
-    tg(
-        f"⚠️ ORDEN EN VERIFICACIÓN\nPar: {par}\nRespuesta no reconocida: {str(response)[:500]}\n"
-        "No se reintentará automáticamente."
-    )
 
 
 def run():
@@ -782,10 +810,11 @@ def run():
     connect()
     init_database()
 
-    tg("🔄 Bot listo. Mercado normal (NO OTC). Análisis de velas M1 cerradas; fuerza mínima 70%. Cuenta PRACTICE.")
+    tg("🔄 Bot listo. Mercado normal (NO OTC). Análisis M1; fuerza mínima 70%. Cuenta PRACTICE.\nEstadísticas diarias PostgreSQL activadas.")
 
     while True:
         try:
+            maybe_send_daily_statistics()
             server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
             vela = int(server_time // 60)
@@ -847,7 +876,7 @@ def run():
                             f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
                             "⏳ Enviando dentro de la ventana del nuevo minuto."
                         )
-                        ejecutar(par, direccion, direccion_senal, fuerza, tipo, candle_epoch(df.iloc[-1]))
+                        ejecutar(par, direccion, direccion_senal, fuerza, tipo)
                     else:
                         logging.warning(
                             "Señal descartada por llegar tarde: minuto análisis=%s, "
