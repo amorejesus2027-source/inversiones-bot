@@ -40,14 +40,14 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 120
+BASE_AMOUNT = 180
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
 MIN_FORCE = 70.0
 ANALYSIS_START = 1
-ENTRY_DEADLINE = 12
+ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
 # Pares de divisas del mercado normal (no OTC).
 # La cuenta permanece en PRACTICE; esto no activa dinero real.
@@ -71,6 +71,9 @@ ULTIMA_VELA_ANALIZADA = None
 db_conn = None
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
+PROCESSED_SIGNAL_KEYS = set()
+OPEN_TIME_CACHE = None
+OPEN_TIME_CACHE_MINUTE = None
 
 
 def telegram_worker():
@@ -650,6 +653,43 @@ def get_df(par, server_time):
     return df.sort_values("from").reset_index(drop=True) if "from" in df.columns else df
 
 
+
+def get_open_turbo_assets(server_minute):
+    """Obtiene los activos realmente abiertos para TURBO (expiración M1).
+
+    La API distingue forex (cotización) de turbo/binary (contratos).
+    Para iq.buy(..., expiration=1) se exige que el activo figure abierto
+    en turbo. Si no se puede verificar el estado, se bloquea la compra.
+    """
+    global OPEN_TIME_CACHE, OPEN_TIME_CACHE_MINUTE
+    if OPEN_TIME_CACHE is not None and OPEN_TIME_CACHE_MINUTE == server_minute:
+        return OPEN_TIME_CACHE
+
+    try:
+        all_open = iq.get_all_open_time()
+        if not isinstance(all_open, dict):
+            raise RuntimeError("IQ Option no devolvió un mapa válido de horarios.")
+        turbo = all_open.get("turbo")
+        if not isinstance(turbo, dict):
+            raise RuntimeError("La respuesta de IQ Option no contiene el estado TURBO.")
+
+        opened = set()
+        for pair, info in turbo.items():
+            if isinstance(info, dict) and info.get("open") is True:
+                opened.add(pair)
+
+        OPEN_TIME_CACHE = opened
+        OPEN_TIME_CACHE_MINUTE = server_minute
+        logging.info("Activos TURBO abiertos para M1: %s", sorted(opened))
+        return opened
+    except Exception:
+        logging.exception("No se pudo verificar qué activos TURBO están abiertos.")
+        # Fail closed: nunca comprar cuando la disponibilidad es desconocida.
+        OPEN_TIME_CACHE = set()
+        OPEN_TIME_CACHE_MINUTE = server_minute
+        return OPEN_TIME_CACHE
+
+
 def candle_metrics(row):
     o = float(row["open"])
     h = float(row["high"])
@@ -803,14 +843,17 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
 
 def run():
-    """Analiza velas recién cerradas y entra solo dentro de la ventana segura."""
+    """Analiza M1, filtra activos TURBO abiertos y evita señales repetidas."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
 
     start_telegram()
     connect()
     init_database()
 
-    tg("🔄 Bot listo. Mercado normal (NO OTC). Análisis M1; fuerza mínima 70%. Cuenta PRACTICE.\nEstadísticas diarias PostgreSQL activadas.")
+    tg(
+        "🔄 Bot listo. Mercado normal (NO OTC). Análisis M1; fuerza mínima 70%. "
+        "Cuenta PRACTICE. Solo compra pares abiertos en TURBO para expiración de 1 minuto."
+    )
 
     while True:
         try:
@@ -819,15 +862,14 @@ def run():
             segundos = server_time % 60
             vela = int(server_time // 60)
 
-            # Analizar al inicio del minuto: la vela anterior ya debe estar cerrada.
-            if ANALYSIS_START <= segundos <= ENTRY_DEADLINE and vela != ULTIMA_VELA_ANALIZADA:
+            # Esperar a que cierre la vela anterior y analizar una sola vez por minuto.
+            if segundos >= ANALYSIS_START and vela != ULTIMA_VELA_ANALIZADA:
                 ULTIMA_VELA_ANALIZADA = vela
-                mejor = None
+                opened_assets = get_open_turbo_assets(vela)
+                candidates = []
 
                 for par in PARES:
                     try:
-                        # Refrescar hora para que el filtro de velas cerradas use
-                        # el tiempo del servidor y no el reloj del teléfono/worker.
                         pair_server_time = int(iq.get_server_timestamp())
                         df = get_df(par, pair_server_time)
                         if df is None or df.empty:
@@ -840,65 +882,85 @@ def run():
                         resultado = get_reversal_signal(df)
                         send_pair_analysis(par, df, resultado, diagnostico)
 
-                        if resultado:
-                            direccion_senal, fuerza_real, tipo = resultado
-                            if float(fuerza_real) >= MIN_FORCE:
-                                # Conserva el criterio existente: el último par
-                                # que cumple las reglas queda seleccionado.
-                                mejor = (par, direccion_senal, fuerza_real, tipo, df)
+                        if not resultado:
+                            continue
+
+                        direccion_senal, fuerza_real, tipo = resultado
+                        if float(fuerza_real) < MIN_FORCE:
+                            continue
+
+                        candle_from = candle_epoch(df.iloc[-1])
+                        key = (par, candle_from, direccion_senal.lower(), tipo)
+                        if key in PROCESSED_SIGNAL_KEYS:
+                            logging.info("Señal repetida omitida: %s", key)
+                            continue
+
+                        save_signal(par, df, direccion_senal, fuerza_real, tipo)
+
+                        if par not in opened_assets:
+                            logging.info(
+                                "%s tiene señal %s (%.1f%%), pero no está abierto en TURBO M1; se omite.",
+                                par, direccion_senal.upper(), float(fuerza_real)
+                            )
+                            tg(
+                                "⏭️ PAR NO DISPONIBLE PARA M1\n"
+                                f"Par: {par}\nSeñal: {direccion_senal.upper()}\n"
+                                f"Fuerza: {float(fuerza_real):.1f}%\n"
+                                "IQ Option no lo marca abierto en TURBO; no se envió la compra."
+                            )
+                            continue
+
+                        candidates.append((par, direccion_senal, fuerza_real, tipo, df, key))
+
                     except Exception:
                         logging.exception("Error analizando el par %s.", par)
                         tg(f"⚠️ ERROR DE ANÁLISIS\nPar: {par}\nRevisa Deploy Logs de Railway.")
 
-                if mejor:
-                    SEÑAL = mejor
-                    par, direccion_senal, fuerza, tipo, df = mejor
-                    save_signal(par, df, direccion_senal, fuerza, tipo)
-                    logging.info("Señal seleccionada: %s", mejor[:4])
+                # La señal sigue siendo válida solo durante el minuto en que se detectó.
+                # Se elimina el límite arbitrario de 12 segundos; no se usa una señal
+                # del minuto anterior para abrir una operación tardía.
+                executed = False
+                for candidate in candidates:
+                    par, direccion_senal, fuerza, tipo, df, key = candidate
+                    current_time = int(iq.get_server_timestamp())
+                    if current_time // 60 != vela:
+                        logging.warning("Señal vencida; no se ejecuta: %s", key)
+                        tg(
+                            "⌛ SEÑAL VENCIDA\n"
+                            f"Par: {par}\nLa vela de señal ya no pertenece al minuto actual."
+                        )
+                        break
 
-                    # No se usa una señal atrasada. Debe seguir siendo el mismo
-                    # minuto de análisis y estar dentro de los primeros 12 s.
-                    execution_time = int(iq.get_server_timestamp())
-                    execution_minute = execution_time // 60
-                    execution_second = execution_time % 60
-                    if execution_minute == vela and execution_second <= ENTRY_DEADLINE:
-                        # Ejecuta en la misma dirección de la señal, sin invertir.
-                        direccion = direccion_senal.lower()
-                        ULTIMA_VELA = vela
-                        logging.info(
-                            "ENTRADA EN VENTANA | %s | señal=%s | ejecutada=%s | fuerza=%.1f%%",
-                            par, direccion_senal.upper(), direccion.upper(), float(fuerza)
-                        )
-                        tg(
-                            "🎯 SEÑAL SELECCIONADA\n"
-                            f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
-                            f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
-                            f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
-                            "⏳ Enviando dentro de la ventana del nuevo minuto."
-                        )
-                        ejecutar(par, direccion, direccion_senal, fuerza, tipo)
-                    else:
-                        logging.warning(
-                            "Señal descartada por llegar tarde: minuto análisis=%s, "
-                            "minuto actual=%s, segundo actual=%s.",
-                            vela, execution_minute, execution_second
-                        )
-                        tg(
-                            "⌛ SEÑAL DESCARTADA POR RETRASO\n"
-                            f"Par: {par}\nFuerza: {float(fuerza):.1f}%\n"
-                            "El análisis terminó fuera de los primeros 12 segundos; "
-                            "no se ejecutó una entrada tardía."
-                        )
+                    # Marcar antes de enviar para evitar doble compra por repetición del ciclo.
+                    PROCESSED_SIGNAL_KEYS.add(key)
+                    direccion = direccion_senal.lower()  # Sin inversión.
+                    SEÑAL = candidate
+                    ULTIMA_VELA = vela
+                    logging.info(
+                        "ENTRADA M1 | %s | %s | fuerza=%.1f%% | TURBO abierto",
+                        par, direccion.upper(), float(fuerza)
+                    )
+                    tg(
+                        "🎯 SEÑAL SELECCIONADA\n"
+                        f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
+                        f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
+                        f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
+                        "Activo verificado: TURBO abierto\nExpiración: 1 minuto.\n"
+                        "⏳ Enviando orden."
+                    )
+                    ejecutar(par, direccion, direccion_senal, fuerza, tipo)
+                    executed = True
                     SEÑAL = None
-                else:
-                    SEÑAL = None
-                    logging.info("Análisis M1 terminado: no hubo señales que cumplan.")
+                    # Una sola orden por ciclo para no abrir varias operaciones simultáneas.
+                    break
+
+                if not executed and not candidates:
+                    logging.info("Ciclo M1 terminado: no hubo señales en pares TURBO abiertos.")
                     tg(
                         "ℹ️ RESUMEN DEL CICLO M1\n"
                         f"Pares analizados: {len(PARES)}\n"
-                        f"Fuerza mínima del cuerpo: {MIN_FORCE:.0f}%\n"
-                        "No hubo señales que cumplieran todas las condiciones. "
-                        "No se ejecutó ninguna operación."
+                        f"Fuerza mínima: {MIN_FORCE:.0f}%\n"
+                        "No hubo señales válidas en pares habilitados para TURBO M1."
                     )
 
             time.sleep(0.15)
