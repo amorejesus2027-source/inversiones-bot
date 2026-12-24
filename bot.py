@@ -13,6 +13,7 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
+from learning import record_shadow_candidates, resolve_shadow_candidates, recommend_threshold, get_live_threshold
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -63,7 +64,8 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-MIN_FORCE = 70.0
+MIN_FORCE = 70.0  # Umbral original protegido; el modelo solo puede proponer cambios validados.
+ADAPTIVE_LIVE_ENABLED = os.getenv("ENABLE_ADAPTIVE_LIVE", "true").strip().lower() in {"1", "true", "yes", "si"}
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
@@ -1063,7 +1065,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: cinco pares OTC disponibles, M1, fuerza mínima %.1f%%, PRACTICE, "
+        "Bot listo: cinco pares OTC disponibles, M1, umbral base %.1f%%, aprendizaje sombra + simulación, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         MIN_FORCE, EXPIRATION
     )
@@ -1105,12 +1107,49 @@ def run():
 
                         save_candles(par, df)
                         last_epoch = candle_epoch(df.iloc[-1])
+
+                        # Aprendizaje en sombra: registra y resuelve simulaciones sin enviar órdenes.
+                        if mongo_db is not None:
+                            try:
+                                resolved_count = resolve_shadow_candidates(mongo_db, par, df)
+                                shadow_signal = get_reversal_signal(df, min_force_pct=55.0)
+                            except Exception:
+                                logging.exception("Error actualizando aprendizaje en sombra para %s.", par)
+                                shadow_signal = None
+                                resolved_count = 0
+                            if shadow_signal:
+                                shadow_direction, shadow_force, _shadow_name = shadow_signal
+                                last_row = df.iloc[-1]
+                                features = get_reversal_diagnostics(df, min_force_pct=55.0) or {}
+                                try:
+                                    record_shadow_candidates(
+                                        mongo_db, par, last_epoch, shadow_direction,
+                                        float(shadow_force), float(last_row["close"]), features
+                                    )
+                                except Exception:
+                                    logging.exception("No se pudo guardar simulación sombra para %s.", par)
+                            if resolved_count:
+                                logging.info("APRENDIZAJE | %s simulaciones virtuales resueltas para %s.", resolved_count, par)
+
+                        active_threshold = MIN_FORCE
+                        if mongo_db is not None and ADAPTIVE_LIVE_ENABLED:
+                            try:
+                                active_threshold = get_live_threshold(mongo_db, enabled=True)
+                                proposal = recommend_threshold(mongo_db)
+                                logging.info(
+                                    "APRENDIZAJE | umbral_original=%.1f | umbral_propuesto=%.1f | listo=%s | muestras=%s | motivo=%s",
+                                    MIN_FORCE, active_threshold, proposal.get("ready"),
+                                    proposal.get("samples"), proposal.get("reason")
+                                )
+                            except Exception:
+                                logging.exception("No se pudo calcular umbral adaptativo; se conserva %.1f%%.", MIN_FORCE)
+                                active_threshold = MIN_FORCE
                         logging.info(
                             "ANÁLISIS M1 | par=%s | velas_cerradas=%s | última_vela=%s",
                             par, len(df), last_epoch
                         )
 
-                        resultado = get_reversal_signal(df)
+                        resultado = get_reversal_signal(df, min_force_pct=active_threshold)
                         if not resultado:
                             diagnostico = get_reversal_diagnostics(df) or {}
                             razones = diagnostico.get("reasons", [])
@@ -1131,10 +1170,10 @@ def run():
 
                         direccion_senal, fuerza_real, tipo = resultado
                         fuerza_real = float(fuerza_real)
-                        if fuerza_real < MIN_FORCE:
+                        if fuerza_real < active_threshold:
                             logging.info(
                                 "SEÑAL DESCARTADA POR FUERZA | %s | %.2f%% < %.2f%%",
-                                par, fuerza_real, MIN_FORCE
+                                par, fuerza_real, active_threshold
                             )
                             continue
 
