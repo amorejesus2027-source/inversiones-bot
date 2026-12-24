@@ -424,7 +424,7 @@ def save_signal(pair, df, direction, force, strategy_name):
         """,
         (
             pair, epoch, direction,
-            "put" if direction.lower() == "call" else "call",
+            direction.lower(),
             float(force), strategy_name
         ),
     )
@@ -862,8 +862,8 @@ def run():
                     execution_minute = execution_time // 60
                     execution_second = execution_time % 60
                     if execution_minute == vela and execution_second <= ENTRY_DEADLINE:
-                        # Conserva la inversión de dirección que tenía el bot.
-                        direccion = "put" if direccion_senal == "call" else "call"
+                        # Ejecuta en la misma dirección de la señal, sin invertir.
+                        direccion = direccion_senal.lower()
                         ULTIMA_VELA = vela
                         logging.info(
                             "ENTRADA EN VENTANA | %s | señal=%s | ejecutada=%s | fuerza=%.1f%%",
@@ -872,7 +872,7 @@ def run():
                         tg(
                             "🎯 SEÑAL SELECCIONADA\n"
                             f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
-                            f"Dirección ejecutada (inversión conservada): {direccion.upper()}\n"
+                            f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
                             f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
                             "⏳ Enviando dentro de la ventana del nuevo minuto."
                         )
