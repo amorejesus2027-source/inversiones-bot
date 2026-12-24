@@ -1,5 +1,6 @@
 psycopg2-binary>=2.9,<3
+git+https://github.com/iqoptionapi/iqoptionapi.git
 pandas
 numpy
 requests
-psycopg2-binary>=2.9,<3
+websocket-client==0.56
