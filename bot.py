@@ -68,22 +68,30 @@ db_conn = None
 
 
 def telegram_worker():
-    """Send queued Telegram messages with pacing and retry handling."""
+    """Envía mensajes en cola y registra la respuesta real de Telegram."""
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.warning(
-            "Telegram no configurado: faltan TELEGRAM_TOKEN o TELEGRAM_CHAT_ID."
+        logging.error(
+            "TELEGRAM DESACTIVADO: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID. "
+            "Revisa Railway > Variables."
         )
         return
 
+    logging.info(
+        "Telegram worker iniciado. TOKEN=%s, CHAT_ID=%s.",
+        "configurado" if TELEGRAM_TOKEN else "ausente",
+        "configurado" if TELEGRAM_CHAT_ID else "ausente",
+    )
     session = requests.Session()
+
     while not TG_STOP.is_set():
         try:
             message = TG_QUEUE.get(timeout=1)
         except queue.Empty:
             continue
 
+        sent = False
         try:
-            for attempt in range(3):
+            for attempt in range(1, 4):
                 try:
                     response = session.post(
                         TELEGRAM_API,
@@ -92,66 +100,122 @@ def telegram_worker():
                             "text": message,
                             "disable_web_page_preview": True,
                         },
-                        timeout=15,
+                        timeout=20,
                     )
 
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = {}
+
                     if response.status_code == 429:
-                        try:
-                            wait_seconds = float(
-                                response.json().get("parameters", {}).get("retry_after", 3)
-                            )
-                        except (ValueError, TypeError):
-                            wait_seconds = 3
+                        wait_seconds = float(
+                            payload.get("parameters", {}).get("retry_after", 3)
+                        )
+                        logging.warning(
+                            "Telegram limitó el envío (429). Reintento en %.1f s.",
+                            wait_seconds,
+                        )
                         time.sleep(min(max(wait_seconds, 1), 30))
                         continue
 
-                    response.raise_for_status()
-                    payload = response.json()
-                    if not payload.get("ok"):
-                        raise RuntimeError("Telegram respondió ok=false.")
+                    if response.status_code >= 400 or not payload.get("ok"):
+                        description = payload.get(
+                            "description", response.text[:500]
+                        )
+                        logging.error(
+                            "Telegram rechazó el mensaje. HTTP=%s; detalle=%s",
+                            response.status_code,
+                            description,
+                        )
+                        # Errores de configuración/chat no se arreglan reintentando.
+                        if response.status_code in (400, 401, 403):
+                            break
+                        if attempt < 3:
+                            time.sleep(2 * attempt)
+                        continue
+
+                    sent = True
+                    logging.info(
+                        "Telegram: mensaje enviado correctamente. message_id=%s",
+                        payload.get("result", {}).get("message_id"),
+                    )
                     break
 
-                except Exception:
-                    if attempt == 2:
-                        logging.exception("No se pudo enviar un mensaje a Telegram.")
-                    else:
-                        time.sleep(2 * (attempt + 1))
+                except requests.RequestException as exc:
+                    logging.exception(
+                        "Error de red enviando a Telegram (intento %s/3): %s",
+                        attempt,
+                        exc,
+                    )
+                    if attempt < 3:
+                        time.sleep(2 * attempt)
+
+            if not sent:
+                logging.error(
+                    "Telegram: mensaje NO entregado después de los reintentos."
+                )
         finally:
             TG_QUEUE.task_done()
             time.sleep(TG_MIN_INTERVAL)
 
 
 def tg(message):
-    """Queue a Telegram message without waiting for the network."""
+    """Encola mensajes de Telegram y divide textos largos en bloques seguros."""
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.warning("Mensaje Telegram omitido: faltan variables de Telegram.")
+        logging.error(
+            "Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID."
+        )
         return False
-    try:
-        TG_QUEUE.put_nowait(str(message))
-        return True
-    except queue.Full:
-        logging.error("Cola de Telegram llena; se descartó un mensaje.")
-        return False
+
+    text_message = str(message)
+    # Telegram permite hasta 4096 caracteres; dejamos margen de seguridad.
+    chunks = [
+        text_message[i:i + 3900]
+        for i in range(0, len(text_message), 3900)
+    ] or [""]
+
+    queued = 0
+    for chunk in chunks:
+        try:
+            TG_QUEUE.put_nowait(chunk)
+            queued += 1
+        except queue.Full:
+            logging.error(
+                "Cola Telegram llena: se encolaron %s de %s bloques.",
+                queued, len(chunks)
+            )
+            return False
+
+    logging.info(
+        "Telegram: %s bloque(s) agregado(s) a la cola. Pendientes=%s.",
+        queued, TG_QUEUE.qsize()
+    )
+    return True
 
 
 def start_telegram():
-    threading.Thread(
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        logging.error(
+            "FALTAN VARIABLES DE TELEGRAM. Configura TELEGRAM_TOKEN y "
+            "TELEGRAM_CHAT_ID en Railway > Variables."
+        )
+        return
+
+    worker = threading.Thread(
         target=telegram_worker,
         name="telegram-worker",
         daemon=True,
-    ).start()
+    )
+    worker.start()
 
-    if TELEGRAM_API and TELEGRAM_CHAT_ID:
-        tg(
-            "🤖 BOT IQ OPTION M1 INICIADO\n"
-            "Cuenta: PRACTICE\n"
-            f"Pares: {', '.join(PARES)}\n"
-            "Telegram recibirá análisis M1, velas cerradas, señales y operaciones."
-        )
-    else:
-        logging.warning(
-            "Configura TELEGRAM_TOKEN y TELEGRAM_CHAT_ID en Railway > Variables."
-        )
+    tg(
+        "🤖 BOT IQ OPTION M1 INICIADO\n"
+        "Cuenta: PRACTICE\n"
+        f"Pares: {', '.join(PARES)}\n"
+        "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
+        "Se enviarán análisis M1, velas cerradas, señales y operaciones."
+    )
 
 
 def db_connect():
@@ -408,50 +472,78 @@ def candle_time(row):
 
 
 def send_pair_analysis(pair, df, resultado):
-    """Send one compact report per pair and per M1 scan."""
+    """Envía análisis, señal y OHLC de las últimas cinco velas M1 cerradas."""
     if df is None or df.empty:
-        tg(f"📊 ANÁLISIS M1 | {pair}\nNo se recibieron velas cerradas de IQ Option.")
+        tg(
+            f"📊 ANÁLISIS M1 | {pair}\\n"
+            "No se recibieron velas cerradas de IQ Option."
+        )
+        logging.warning("%s: informe sin velas enviado a la cola.", pair)
         return
 
     last = df.iloc[-1]
     m = candle_metrics(last)
     recent = df.tail(5)
+
     sequence = " ".join(
         "🟢" if float(r["close"]) > float(r["open"])
         else ("🔴" if float(r["close"]) < float(r["open"]) else "⚪")
         for _, r in recent.iterrows()
     )
 
+    candle_lines = []
+    for _, candle in recent.iterrows():
+        cm = candle_metrics(candle)
+        candle_lines.append(
+            f"{candle_time(candle)} | {cm['color']} | "
+            f"O:{cm['open']:.6f} H:{cm['high']:.6f} "
+            f"L:{cm['low']:.6f} C:{cm['close']:.6f}"
+        )
+
     if resultado:
         direction, force, strategy_name = resultado
         signal_text = (
-            f"🚨 SEÑAL DETECTADA: {direction.upper()}\n"
-            f"Estrategia: {strategy_name}\n"
+            f"🚨 SEÑAL DETECTADA: {direction.upper()}\\n"
+            f"Estrategia: {strategy_name}\\n"
             f"Fuerza: {float(force):.2f}%"
         )
         if float(force) < MIN_FORCE:
-            signal_text += f"\nEstado: no cumple el mínimo configurado ({MIN_FORCE}%)."
+            signal_text += (
+                f"\\nEstado: no cumple el mínimo configurado "
+                f"({MIN_FORCE}%)."
+            )
+        else:
+            signal_text += "\\nEstado: cumple el umbral de fuerza."
     else:
         signal_text = (
-            f"Sin señal válida (fuerza mínima requerida: {MIN_FORCE}%)."
+            "Sin señal válida en esta vela. "
+            "La función de estrategia no encontró una condición completa."
         )
 
     message = (
-        f"📊 ANÁLISIS M1 | {pair}\n"
-        f"Vela cerrada: {candle_time(last)} (hora Colombia)\n"
-        f"Color: {m['color']}\n"
-        f"Secuencia últimas 5: {sequence}\n"
-        f"Open: {m['open']:.8f}\n"
-        f"High: {m['high']:.8f}\n"
-        f"Low: {m['low']:.8f}\n"
-        f"Close: {m['close']:.8f}\n"
-        f"Rango: {m['range']:.8f}\n"
-        f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\n"
-        f"Mecha superior: {m['upper']:.8f}\n"
-        f"Mecha inferior: {m['lower']:.8f}\n\n"
-        f"{signal_text}"
+        f"📊 ANÁLISIS M1 | {pair}\\n"
+        f"Vela más reciente: {candle_time(last)} (hora Colombia)\\n"
+        f"Color: {m['color']}\\n"
+        f"Secuencia últimas 5: {sequence}\\n\\n"
+        "🕯️ ÚLTIMAS 5 VELAS M1 CERRADAS\\n"
+        + "\\n".join(candle_lines)
+        + "\\n\\n"
+        + f"DETALLE ÚLTIMA VELA\\n"
+        + f"Open: {m['open']:.8f}\\n"
+        + f"High: {m['high']:.8f}\\n"
+        + f"Low: {m['low']:.8f}\\n"
+        + f"Close: {m['close']:.8f}\\n"
+        + f"Rango: {m['range']:.8f}\\n"
+        + f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\\n"
+        + f"Mecha superior: {m['upper']:.8f}\\n"
+        + f"Mecha inferior: {m['lower']:.8f}\\n\\n"
+        + signal_text
     )
-    tg(message)
+
+    if not tg(message):
+        logging.error("%s: no se pudo agregar el análisis a la cola Telegram.", pair)
+    else:
+        logging.info("%s: análisis M1 agregado a la cola de Telegram.", pair)
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
@@ -548,6 +640,12 @@ def run():
                 else:
                     SEÑAL = None
                     logging.info("Análisis M1 terminado: no hubo señales que cumplan.")
+                    tg(
+                        "ℹ️ RESUMEN DEL CICLO M1\\n"
+                        f"Pares analizados: {len(PARES)}\\n"
+                        "No hubo señales que cumplieran las condiciones. "
+                        "No se ejecutó ninguna operación."
+                    )
 
             if (
                 SEÑAL
@@ -565,6 +663,13 @@ def run():
                 logging.info(
                     "SNIPER INVERTIDO | %s | %s | Fuerza: %s",
                     par, direccion, fuerza
+                )
+                tg(
+                    "⏳ CONFIRMACIÓN DE ENTRADA\\n"
+                    f"Par: {par}\\n"
+                    f"Dirección ejecutada: {direccion.upper()}\\n"
+                    f"Fuerza: {float(fuerza):.2f}%\\n"
+                    "Enviando orden a IQ Option..."
                 )
                 ejecutar(par, direccion, signal_direction, fuerza, tipo)
 
