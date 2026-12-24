@@ -46,7 +46,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 333
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -908,6 +908,12 @@ def get_open_turbo_assets(server_minute=None):
                 normalized = name.strip().upper()
                 if normalized.startswith("FRONT."):
                     normalized = normalized[len("FRONT."):]
+
+                # Este bot debe analizar exclusivamente activos OTC del mercado
+                # Binary/TURBO. Los activos normales se descartan aquí.
+                if not normalized.endswith("-OTC"):
+                    continue
+
                 opened.add(normalized)
 
         if not opened:
@@ -940,7 +946,8 @@ def get_all_available_pairs():
         return []
     normalized = sorted({
         str(x).strip().upper().removeprefix("FRONT.")
-        for x in opened if str(x).strip()
+        for x in opened
+        if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     })
     PARES = normalized
     logging.info(
