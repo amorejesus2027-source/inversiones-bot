@@ -1,95 +1,134 @@
-"""Estrategia M1 basada exclusivamente en velas OHLC; sin indicadores técnicos.
+import pandas as pd
 
-La fuerza es cuerpo/rango de la última vela cerrada. La dirección requiere
-continuidad de color entre las dos últimas velas cerradas. No usa EMA, RSI,
-soportes, resistencias ni datos de velas en formación.
-"""
-from __future__ import annotations
-
-import math
-
-DEFAULT_MIN_FORCE = 70.0
+# Fuerza mínima real del cuerpo respecto al rango total de la vela.
+# El 70.0% exacto está permitido; cualquier valor inferior se rechaza.
+MIN_BODY_FORCE = 0.70
 
 
-def _number(row, key):
-    value = float(row[key])
-    if not math.isfinite(value):
-        raise ValueError(f"Valor OHLC no válido: {key}")
-    return value
+def body(c):
+    return abs(float(c["close"]) - float(c["open"]))
 
 
-def _metrics(row):
-    o = _number(row, "open")
-    h = _number(row, "high")
-    l = _number(row, "low")
-    c = _number(row, "close")
-    candle_range = h - l
-    body = abs(c - o)
-    force = (body / candle_range * 100.0) if candle_range > 0 else 0.0
-    if c > o:
-        color = "alcista"
-    elif c < o:
-        color = "bajista"
-    else:
-        color = "doji"
-    return {"open": o, "high": h, "low": l, "close": c,
-            "range": candle_range, "body": body, "force_pct": force,
-            "color": color}
+def range_c(c):
+    return float(c["high"]) - float(c["low"])
 
 
-def _analyze(df, min_force_pct=DEFAULT_MIN_FORCE, exact_force_pct=None):
-    result = {"signal": None, "force_pct": 0.0, "reasons": [],
-              "last_color": None, "previous_color": None,
-              "body_pct": 0.0, "strategy": "CONTINUIDAD DE VELAS OHLC"}
-    if df is None or len(df) < 2:
-        result["reasons"].append("Se necesitan al menos dos velas M1 cerradas.")
-        return result
-    try:
-        last = _metrics(df.iloc[-1])
-        previous = _metrics(df.iloc[-2])
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        result["reasons"].append(f"Datos OHLC incompletos o inválidos: {exc}")
-        return result
-
-    result.update({"force_pct": last["force_pct"],
-                   "body_pct": last["force_pct"],
-                   "last_color": last["color"],
-                   "previous_color": previous["color"]})
-    if last["range"] <= 0:
-        result["reasons"].append("La última vela no tiene rango; no se calcula fuerza.")
-        return result
-    if last["color"] == "doji":
-        result["reasons"].append("La última vela es doji; no tiene dirección.")
-        return result
-    if exact_force_pct is not None:
-        observed = int(round(last["force_pct"]))
-        required = int(round(float(exact_force_pct)))
-        if observed != required:
-            result["reasons"].append(
-                f"Fuerza no coincide con payout: cuerpo {observed}% != payout {required}%."
-            )
-            return result
-    elif last["force_pct"] < float(min_force_pct):
-        result["reasons"].append(
-            f"Fuerza insuficiente: {last['force_pct']:.2f}% < {float(min_force_pct):.2f}%."
-        )
-        return result
-    if previous["color"] != last["color"]:
-        result["reasons"].append("Las dos últimas velas no confirman continuidad de color.")
-        return result
-
-    direction = "call" if last["color"] == "alcista" else "put"
-    result["signal"] = (direction, last["force_pct"], "CONTINUIDAD DE VELAS OHLC")
-    return result
+def bullish(c):
+    return float(c["close"]) > float(c["open"])
 
 
-def get_reversal_diagnostics(df, min_force_pct=None, exact_force_pct=None):
-    """Mantiene la interfaz que espera bot.py; no calcula indicadores."""
-    threshold = DEFAULT_MIN_FORCE if min_force_pct is None else float(min_force_pct)
-    return _analyze(df, threshold, exact_force_pct)
+def bearish(c):
+    return float(c["close"]) < float(c["open"])
 
 
-def get_reversal_signal(df, min_force_pct=None, exact_force_pct=None):
-    """Devuelve (call/put, fuerza_pct, estrategia) o None."""
-    threshold = DEFAULT_MIN_FORCE if min_force_pct is None else float(min_force_pct)
-    return _analyze(df, threshold, exact_force_pct)["signal"]
+def detectar_soportes(df, ventana=5):
+    niveles = []
+    for i in range(ventana, len(df) - ventana):
+        minimo = df["low"].iloc[i - ventana:i + ventana + 1].min()
+        if minimo != 0 and abs(df["low"].iloc[i] - minimo) / abs(minimo) <= 0.002:
+            niveles.append(minimo)
+    return niveles
+
+
+def detectar_resistencias(df, ventana=5):
+    niveles = []
+    for i in range(ventana, len(df) - ventana):
+        maximo = df["high"].iloc[i - ventana:i + ventana + 1].max()
+        if maximo != 0 and abs(df["high"].iloc[i] - maximo) / abs(maximo) <= 0.002:
+            niveles.append(maximo)
+    return niveles
+
+
+def _calcular(df):
+    if df is None or len(df) < 40:
+        return None, [f"Historial insuficiente: se necesitan 40 velas y hay {0 if df is None else len(df)}."]
+
+    required = {"open", "high", "low", "close"}
+    missing = required.difference(df.columns)
+    if missing:
+        return None, ["Faltan columnas OHLC: " + ", ".join(sorted(missing))]
+
+    work = df.copy()
+    for col in required:
+        work[col] = pd.to_numeric(work[col], errors="coerce")
+    work = work.dropna(subset=list(required)).reset_index(drop=True)
+    if len(work) < 40:
+        return None, ["Hay menos de 40 velas OHLC válidas."]
+
+    work["ema5"] = work["close"].ewm(span=5).mean()
+    work["ema13"] = work["close"].ewm(span=13).mean()
+    work["ema21"] = work["close"].ewm(span=21).mean()
+    delta = work["close"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    rs = gain.rolling(5).mean() / (loss.rolling(5).mean() + 0.0001)
+    work["rsi"] = 100 - (100 / (1 + rs))
+
+    c = work.iloc[-1]
+    rng = range_c(c)
+    if pd.isna(rng) or rng <= 0:
+        return None, ["La última vela tiene rango cero o inválido."]
+
+    force = body(c) / rng
+    up = c["ema5"] > c["ema13"] > c["ema21"]
+    down = c["ema5"] < c["ema13"] < c["ema21"]
+    supports = detectar_soportes(work)
+    resistances = detectar_resistencias(work)
+    close = float(c["close"])
+    at_support = any(abs(close - s) / abs(s) < 0.002 for s in supports if s != 0)
+    at_resistance = any(abs(close - r) / abs(r) < 0.002 for r in resistances if r != 0)
+    is_bull = bullish(c)
+    is_bear = bearish(c)
+    rsi = float(c["rsi"]) if pd.notna(c["rsi"]) else float("nan")
+
+    reasons = []
+    if force < MIN_BODY_FORCE:
+        reasons.append(f"Fuerza del cuerpo {force * 100:.1f}% inferior al mínimo configurado de {MIN_BODY_FORCE * 100:.0f}%.")
+    if not up and not down:
+        reasons.append("Las EMA 5, 13 y 21 no están alineadas en una misma dirección.")
+    if not at_support and not at_resistance:
+        reasons.append("No se detectó proximidad a soporte ni resistencia para la regla de reversión.")
+    if at_resistance and not (pd.notna(rsi) and rsi > 65 and is_bull):
+        reasons.append("En resistencia, pero no coinciden RSI > 65 y vela alcista para reversión PUT.")
+    if at_support and not (pd.notna(rsi) and rsi < 35 and is_bear):
+        reasons.append("En soporte, pero no coinciden RSI < 35 y vela bajista para reversión CALL.")
+    if up and not is_bull:
+        reasons.append("EMA alcistas, pero la última vela no es alcista para CALL de tendencia.")
+    if down and not is_bear:
+        reasons.append("EMA bajistas, pero la última vela no es bajista para PUT de tendencia.")
+    if up and at_resistance:
+        reasons.append("La regla de tendencia CALL queda bloqueada por resistencia.")
+    if down and at_support:
+        reasons.append("La regla de tendencia PUT queda bloqueada por soporte.")
+
+    diag = {
+        "force_pct": force * 100, "rsi": rsi,
+        "ema_bullish": bool(up), "ema_bearish": bool(down),
+        "at_support": bool(at_support), "at_resistance": bool(at_resistance),
+        "reasons": reasons or ["Las condiciones no formaron una señal válida."],
+    }
+
+    # Se conservan EMA, RSI, soporte/resistencia y dirección de vela.
+    # Solo cambia el umbral de fuerza: ahora exige al menos 70% del rango.
+    actual_force_pct = round(force * 100, 1)
+    if force >= MIN_BODY_FORCE and at_resistance and pd.notna(rsi) and rsi > 65 and is_bull:
+        return ("put", actual_force_pct, "REVERSIÓN AUTOMÁTICA"), diag
+    if force >= MIN_BODY_FORCE and at_support and pd.notna(rsi) and rsi < 35 and is_bear:
+        return ("call", actual_force_pct, "REVERSIÓN AUTOMÁTICA"), diag
+    if force >= MIN_BODY_FORCE and up and is_bull and not at_resistance:
+        return ("call", actual_force_pct, "TENDENCIA LIMPIA"), diag
+    if force >= MIN_BODY_FORCE and down and is_bear and not at_support:
+        return ("put", actual_force_pct, "TENDENCIA LIMPIA"), diag
+    return None, diag
+
+
+def get_reversal_signal(df):
+    """Devuelve dirección, fuerza real del cuerpo (%) y nombre de estrategia."""
+    signal, _ = _calcular(df)
+    return signal
+
+
+def get_reversal_diagnostics(df):
+    """Explica los filtros que no se cumplieron sin modificar la estrategia."""
+    _, diagnostics = _calcular(df)
+    return diagnostics
