@@ -40,7 +40,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 120
+BASE_AMOUNT = 180
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -168,14 +168,19 @@ def telegram_worker():
 
 
 def tg(message):
-    """Encola mensajes de Telegram y divide textos largos en bloques seguros."""
+    """Telegram muestra únicamente señales válidas y entradas aceptadas."""
+    text_message = str(message)
+    allowed_prefixes = ("🟢 SEÑAL VÁLIDA\n", "✅ ENTRADA EJECUTADA\n")
+    if not text_message.startswith(allowed_prefixes):
+        logging.info("Telegram: notificación omitida por el filtro de mensajes.")
+        return False
+
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
         logging.error(
             "Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID."
         )
         return False
 
-    text_message = str(message)
     # Telegram permite hasta 4096 caracteres; dejamos margen de seguridad.
     chunks = []
     remaining = text_message
@@ -227,7 +232,7 @@ def start_telegram():
         f"Pares: {', '.join(PARES)}\n"
         "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
         "Mercado: divisas normal (NO OTC).\n"
-        "Se enviarán análisis M1, velas cerradas, señales y operaciones."
+        "Telegram mostrará únicamente señales válidas y entradas ejecutadas."
     )
 
 
@@ -805,7 +810,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
         )
         save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
         tg(
-            "🧪 ORDEN ACEPTADA\n"
+            "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
             f"Dirección ejecutada: {direccion.upper()}\n"
             f"Señal original: {signal_direction.upper()}\n"
@@ -947,12 +952,12 @@ def run():
                         par, direccion.upper(), float(fuerza)
                     )
                     tg(
-                        "🎯 SEÑAL SELECCIONADA\n"
+                        "🟢 SEÑAL VÁLIDA\n"
                         f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
                         f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
                         f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
                         "Activo verificado en vivo: TURBO abierto\nExpiración: 1 minuto.\n"
-                        "⏳ Enviando orden."
+                        "Estado: cumple el umbral y se enviará la entrada."
                     )
                     accepted = ejecutar(par, direccion, direccion_senal, fuerza, tipo)
                     SEÑAL = None
