@@ -28,6 +28,15 @@ except ImportError:
     psycopg2 = None
     execute_values = None
 
+# MongoDB is optional; when MONGO_URL is set, persist candles/signals/trades there.
+try:
+    from pymongo import MongoClient, UpdateOne
+    from pymongo.errors import PyMongoError
+except ImportError:
+    MongoClient = None
+    UpdateOne = None
+    PyMongoError = Exception
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -38,6 +47,8 @@ EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
 REDIS_URL = os.getenv("REDIS_URL")
+MONGO_URL = os.getenv("MONGO_URL")
+MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "iqoption_bot")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -80,6 +91,9 @@ STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
 redis_client = None
+mongo_client = None
+mongo_db = None
+MONGO_LAST_ATTEMPT = 0.0
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 
@@ -148,6 +162,58 @@ def claim_signal_once(signal_key):
 
     PROCESSED_SIGNAL_KEYS.add(signal_key)
     return True
+
+
+
+def mongo_connect():
+    """Connect to Railway MongoDB using MONGO_URL without exposing credentials."""
+    global mongo_client, mongo_db, MONGO_LAST_ATTEMPT
+    if not MONGO_URL:
+        return False
+    if mongo_db is not None:
+        try:
+            mongo_client.admin.command("ping")
+            return True
+        except Exception:
+            mongo_client = None
+            mongo_db = None
+    if time.time() - MONGO_LAST_ATTEMPT < 15:
+        return mongo_db is not None
+    MONGO_LAST_ATTEMPT = time.time()
+    if MongoClient is None:
+        logging.error("MONGO_URL está configurada, pero falta pymongo. Agrega pymongo>=4.6,<5 a requirements.txt.")
+        return False
+    try:
+        client = MongoClient(MONGO_URL, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000,
+                             socketTimeoutMS=5000, appname="iqoption-m1-bot")
+        client.admin.command("ping")
+        mongo_client = client
+        mongo_db = client[MONGO_DB_NAME]
+        mongo_db.candles.create_index([("pair", 1), ("candle_from", 1)], unique=True)
+        mongo_db.signals.create_index([("pair", 1), ("candle_from", 1), ("direction", 1), ("strategy", 1)], unique=True)
+        mongo_db.trades.create_index([("order_id", 1)], unique=True,
+                                    partialFilterExpression={"order_id": {"$type": "string"}})
+        logging.info("MongoDB conectado y verificado mediante ping. Base=%s", MONGO_DB_NAME)
+        return True
+    except Exception:
+        mongo_client = None
+        mongo_db = None
+        logging.exception("No se pudo conectar a Railway MongoDB.")
+        return False
+
+
+def mongo_write(collection, operation, description):
+    """Run one MongoDB write; database failure never stops M1 analysis."""
+    if not MONGO_URL:
+        return False
+    if mongo_db is None and not mongo_connect():
+        return False
+    try:
+        operation(mongo_db[collection])
+        return True
+    except Exception:
+        logging.exception("MongoDB: error guardando %s.", description)
+        return False
 
 
 def telegram_worker():
@@ -476,6 +542,18 @@ def save_candles(pair, df):
             continue
 
     if rows:
+        mongo_docs = [
+            {"pair": r[0], "candle_from": r[1], "candle_to": r[2],
+             "open": r[3], "high": r[4], "low": r[5], "close": r[6],
+             "volume": r[7], "timeframe": "M1", "saved_at": datetime.utcnow()}
+            for r in rows
+        ]
+        def write_candles(col):
+            col.bulk_write([
+                UpdateOne({"pair": d["pair"], "candle_from": d["candle_from"]},
+                          {"$set": d}, upsert=True) for d in mongo_docs
+            ], ordered=False)
+        mongo_write("candles", write_candles, "velas M1")
         db_execute(
             """
             INSERT INTO candle_history
@@ -496,6 +574,12 @@ def save_candles(pair, df):
 
 def save_signal(pair, df, direction, force, strategy_name):
     epoch = candle_epoch(df.iloc[-1]) if df is not None and not df.empty else None
+    signal_doc = {"pair": pair, "candle_from": epoch, "direction": direction.upper(),
+                  "execution_direction": direction.lower(), "force": float(force),
+                  "strategy": strategy_name, "created_at": datetime.utcnow()}
+    mongo_write("signals", lambda col: col.update_one(
+        {"pair": pair, "candle_from": epoch, "direction": direction.upper(), "strategy": strategy_name},
+        {"$set": signal_doc}, upsert=True), "señal")
     db_execute(
         """
         INSERT INTO signal_history
@@ -516,6 +600,21 @@ def save_trade(
     order_id, pair, signal_direction, execution_direction,
     force, strategy_name, accepted, reject_reason=None
 ):
+    trade_doc = {
+        "order_id": str(order_id) if order_id is not None else None,
+        "pair": pair, "signal_direction": signal_direction,
+        "execution_direction": execution_direction, "amount": float(BASE_AMOUNT),
+        "expiration_minutes": EXPIRATION, "force": float(force),
+        "strategy": strategy_name, "status": "accepted" if accepted else "rejected",
+        "reject_reason": str(reject_reason)[:500] if reject_reason else None,
+        "created_at": datetime.utcnow(),
+    }
+    def write_trade(col):
+        if trade_doc["order_id"] is not None:
+            col.update_one({"order_id": trade_doc["order_id"]}, {"$setOnInsert": trade_doc}, upsert=True)
+        else:
+            col.insert_one(trade_doc)
+    mongo_write("trades", write_trade, "operación")
     db_execute(
         """
         INSERT INTO trade_history
@@ -749,64 +848,28 @@ def get_df(par, server_time):
 
 
 def get_open_turbo_assets(server_minute=None):
-    """
-    Consulta directamente el estado Binary/TURBO desde el paquete de inicialización.
-    No llama a get_all_open_time(), porque esa función también consulta Digital,
-    Forex, CFD y Crypto, y puede bloquearse esperando datos Digital.
-    Devuelve un set de pares abiertos o None si el estado no pudo verificarse.
+    """Consulta EN VIVO los activos TURBO abiertos; no reutiliza caché.
+
+    La disponibilidad puede cambiar durante el minuto. Por eso esta función
+    se invoca justo antes de cada intento de compra. Si la consulta falla,
+    devuelve None (estado desconocido) y se bloquea la compra por seguridad.
     """
     try:
-        init_data = iq.get_all_init_v2()
+        all_open = iq.get_all_open_time()
+        if not isinstance(all_open, dict):
+            raise RuntimeError("IQ Option no devolvió un mapa válido de horarios.")
+        turbo = all_open.get("turbo")
+        if not isinstance(turbo, dict):
+            raise RuntimeError("La respuesta de IQ Option no contiene el estado TURBO.")
 
-        if not isinstance(init_data, dict):
-            logging.error(
-                "No se pudo verificar TURBO: get_all_init_v2 no devolvió un diccionario."
-            )
-            return None
-
-        # get_all_init_v2() normalmente devuelve:
-        # {"result": {"turbo": {"actives": {...}}, "binary": {...}}}.
-        payload = init_data.get("result", init_data)
-        if not isinstance(payload, dict):
-            logging.error("Respuesta de inicialización Binary/TURBO no válida.")
-            return None
-
-        turbo_data = payload.get("turbo")
-        if not isinstance(turbo_data, dict):
-            logging.error("La respuesta de IQ Option no contiene datos TURBO.")
-            return None
-
-        actives = turbo_data.get("actives")
-        if not isinstance(actives, dict):
-            logging.error("La lista de activos TURBO no es válida.")
-            return None
-
-        opened = set()
-        for active in actives.values():
-            if not isinstance(active, dict):
-                continue
-
-            raw_name = active.get("name")
-            if not raw_name:
-                continue
-
-            pair = str(raw_name).split(".", 1)[-1].strip()
-            enabled = active.get("enabled") is True
-            suspended = active.get("is_suspended") is True
-
-            if pair and enabled and not suspended:
-                opened.add(pair)
-
-        logging.info(
-            "Disponibilidad TURBO verificada directamente: %s",
-            sorted(opened)
-        )
+        opened = {
+            pair for pair, info in turbo.items()
+            if isinstance(info, dict) and info.get("open") is True
+        }
+        logging.info("Disponibilidad TURBO consultada en vivo: %s", sorted(opened))
         return opened
-
     except Exception:
-        logging.exception(
-            "No se pudo verificar la disponibilidad TURBO mediante Binary Init."
-        )
+        logging.exception("No se pudo verificar en vivo la disponibilidad TURBO.")
         return None
 
 
@@ -972,6 +1035,8 @@ def run():
     init_database()
     if REDIS_URL:
         redis_connect()
+    if MONGO_URL:
+        mongo_connect()
 
     logging.info(
         "Bot listo: mercado normal, M1, fuerza mínima %.1f%%, PRACTICE, "
@@ -984,6 +1049,8 @@ def run():
             maybe_send_daily_statistics()
             if REDIS_URL and redis_client is None:
                 redis_connect()
+            if MONGO_URL and mongo_db is None:
+                mongo_connect()
             server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
             vela = server_time // 60
@@ -1141,6 +1208,8 @@ def run():
                 time.sleep(5)
             if REDIS_URL and redis_client is None:
                 redis_connect()
+            if MONGO_URL and mongo_db is None:
+                mongo_connect()
 
 
 if __name__ == "__main__":
