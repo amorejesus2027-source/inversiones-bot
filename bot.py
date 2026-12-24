@@ -65,7 +65,7 @@ TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
 MIN_FORCE = 70.0  # Umbral original protegido; el modelo solo puede proponer cambios validados.
-ADAPTIVE_LIVE_ENABLED = os.getenv("ENABLE_ADAPTIVE_LIVE", "true").strip().lower() in {"1", "true", "yes", "si"}
+ADAPTIVE_LIVE_ENABLED = os.getenv("ENABLE_ADAPTIVE_LIVE", "false").strip().lower() in {"1", "true", "yes", "si"}  # Mantener 70% hasta validar aprendizaje.
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
@@ -76,6 +76,7 @@ PARES_PREFERIDOS_OTC = [
     "GBPUSD-OTC",
     "EURUSD-OTC",
     "GBPJPY-OTC",
+    "EURCHF-OTC",
     "EURGBP-OTC",
 ]
 MAX_PARES_OTC = 5
@@ -1114,7 +1115,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, umbral base %.1f%%, aprendizaje sombra + simulación, PRACTICE, "
+        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, estrategia OHLC sin indicadores, umbral base %.1f%%, aprendizaje sombra, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         MIN_FORCE, EXPIRATION
     )
@@ -1203,16 +1204,12 @@ def run():
                             diagnostico = get_reversal_diagnostics(df) or {}
                             razones = diagnostico.get("reasons", [])
                             logging.info(
-                                "SIN SEÑAL | %s | fuerza=%.2f%% | RSI=%s | "
-                                "EMA_alcista=%s | EMA_bajista=%s | soporte=%s | "
-                                "resistencia=%s | motivos=%s",
+                                "SIN SEÑAL | %s | fuerza=%.2f%% | color_ultima=%s | "
+                                "color_anterior=%s | motivos=%s",
                                 par,
                                 float(diagnostico.get("force_pct", 0.0)),
-                                diagnostico.get("rsi"),
-                                diagnostico.get("ema_bullish"),
-                                diagnostico.get("ema_bearish"),
-                                diagnostico.get("at_support"),
-                                diagnostico.get("at_resistance"),
+                                diagnostico.get("last_color"),
+                                diagnostico.get("previous_color"),
                                 " ; ".join(str(x) for x in razones) or "sin diagnóstico"
                             )
                             continue
