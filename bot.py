@@ -69,6 +69,7 @@ SEÑAL = None
 ULTIMA_VELA = None
 ULTIMA_VELA_ANALIZADA = None
 db_conn = None
+ORDER_ATTEMPTS = set()  # (par, candle_from): prevents duplicate submits in this worker
 
 
 def telegram_worker():
@@ -326,6 +327,24 @@ def init_database():
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS order_attempts (
+            id BIGSERIAL PRIMARY KEY,
+            pair TEXT NOT NULL,
+            candle_from BIGINT NOT NULL,
+            signal_direction TEXT NOT NULL,
+            execution_direction TEXT NOT NULL,
+            force DOUBLE PRECISION NOT NULL,
+            amount NUMERIC(18, 4) NOT NULL,
+            expiration_minutes INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            iq_order_id TEXT,
+            broker_response TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (pair, candle_from)
+        )
+        """,
     ]
     for statement in statements:
         if not db_execute(statement):
@@ -398,7 +417,7 @@ def save_signal(pair, df, direction, force, strategy_name):
     )
 
 
-def save_trade(order_id, pair, signal_direction, execution_direction, force, strategy_name, accepted):
+def save_trade(order_id, pair, signal_direction, execution_direction, force, strategy_name, status):
     db_execute(
         """
         INSERT INTO trade_history
@@ -416,9 +435,80 @@ def save_trade(order_id, pair, signal_direction, execution_direction, force, str
             EXPIRATION,
             float(force),
             strategy_name,
-            "accepted" if accepted else "rejected",
+            str(status),
         ),
     )
+
+
+def reserve_order_attempt(pair, candle_from, signal_direction, execution_direction, force):
+    """Reserve one order per pair/candle before calling the broker.
+
+    When PostgreSQL is configured, reservation must be persisted first. This
+    prevents a Railway restart from resubmitting the same candle's signal.
+    """
+    key = (str(pair), int(candle_from))
+    if key in ORDER_ATTEMPTS:
+        return False, "Esta vela ya intentó enviar una orden en este proceso."
+
+    if DATABASE_URL:
+        if not db_connect():
+            return False, "PostgreSQL no está disponible; se bloqueó la orden para evitar duplicados."
+        try:
+            with db_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO order_attempts
+                        (pair, candle_from, signal_direction, execution_direction,
+                         force, amount, expiration_minutes, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, 'submitting')
+                    ON CONFLICT (pair, candle_from) DO NOTHING
+                    RETURNING id
+                    """,
+                    (pair, int(candle_from), signal_direction, execution_direction,
+                     float(force), Decimal(str(BASE_AMOUNT)), EXPIRATION),
+                )
+                row = cur.fetchone()
+            db_conn.commit()
+            if not row:
+                ORDER_ATTEMPTS.add(key)
+                return False, "Ya existe un intento registrado para este par y esta vela."
+        except Exception as exc:
+            logging.exception("No se pudo reservar la orden en PostgreSQL.")
+            try:
+                db_conn.rollback()
+            except Exception:
+                pass
+            return False, f"No se pudo guardar la reserva en PostgreSQL: {exc}"
+
+    ORDER_ATTEMPTS.add(key)
+    return True, None
+
+
+def finish_order_attempt(pair, candle_from, status, order_id=None, detail=None):
+    """Persist the broker's final response without resubmitting the order."""
+    if not DATABASE_URL:
+        return
+    db_execute(
+        """
+        UPDATE order_attempts
+        SET status = %s, iq_order_id = %s, broker_response = %s, updated_at = NOW()
+        WHERE pair = %s AND candle_from = %s
+        """,
+        (status, str(order_id) if order_id is not None else None,
+         str(detail)[:1000] if detail is not None else None,
+         pair, int(candle_from)),
+    )
+
+
+def get_active_catalogue():
+    """Refresh and return the broker's symbol-to-active-id catalogue."""
+    catalogue = iq.get_all_ACTIVES_OPCODE()
+    if not isinstance(catalogue, dict) or not catalogue:
+        updater = getattr(iq, "update_ACTIVES_OPCODE", None)
+        if callable(updater):
+            updater()
+        catalogue = iq.get_all_ACTIVES_OPCODE()
+    return catalogue if isinstance(catalogue, dict) else {}
 
 
 def connect():
@@ -557,43 +647,131 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         logging.info("%s: análisis M1 agregado a la cola de Telegram.", pair)
 
 
-def ejecutar(par, direccion, signal_direction, fuerza, tipo):
-    try:
-        estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
-    except Exception as exc:
-        logging.exception("Error enviando orden a IQ Option.")
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, False)
+def ejecutar(par, direccion, signal_direction, fuerza, tipo, candle_from):
+    """Submit once, classify the broker response, and never retry blindly."""
+    if float(fuerza) < MIN_FORCE:
+        logging.warning(
+            "ORDEN BLOQUEADA POR FUERZA | %s | %.2f%% < %.2f%%",
+            par, float(fuerza), MIN_FORCE,
+        )
         tg(
-            f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
-            f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
+            f"⛔ ORDEN BLOQUEADA: fuerza inferior al mínimo\nPar: {par}\n"
+            f"Fuerza: {float(fuerza):.2f}%\nMínimo: {MIN_FORCE:.0f}%"
         )
         return
 
-    if estado:
-        logging.info(
-            "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
-            direccion.upper(), par, id_op
-        )
-        save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+    if not iq or not iq.check_connect():
+        detail = "La conexión con IQ Option no está activa antes del envío."
+        logging.error("%s | %s", detail, par)
+        tg(f"⚠️ ORDEN NO ENVIADA\nPar: {par}\nDetalle: {detail}")
+        return
+
+    reserved, reserve_error = reserve_order_attempt(
+        par, candle_from, signal_direction, direccion, fuerza
+    )
+    if not reserved:
+        logging.warning("ORDEN NO ENVIADA | %s | %s", par, reserve_error)
+        tg(f"🛑 ORDEN NO ENVIADA PARA EVITAR DUPLICADO\nPar: {par}\nDetalle: {reserve_error}")
+        return
+
+    # iqoptionapi.buy() expects the active SYMBOL (e.g. 'EURUSD'), not its
+    # numeric opcode. We validate the symbol exists, then pass the same symbol.
+    try:
+        catalogue = get_active_catalogue()
+    except Exception as exc:
+        detail = f"No se pudo consultar el catálogo de activos: {exc}"
+        logging.exception(detail)
+        finish_order_attempt(par, candle_from, "unknown", detail=detail)
+        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
+        tg(f"⚠️ ORDEN EN ESTADO DESCONOCIDO\nPar: {par}\nDetalle: {detail[:300]}\nNo se reintentará automáticamente.")
+        return
+
+    if par not in catalogue:
+        detail = f"El símbolo {par} no aparece en el catálogo de activos de IQ Option."
+        logging.error("ACTIVO NO DISPONIBLE | %s", detail)
+        finish_order_attempt(par, candle_from, "rejected", detail=detail)
+        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "rejected")
+        tg(f"⛔ ACTIVO NO DISPONIBLE\nPar: {par}\nDetalle: {detail}")
+        return
+
+    active_code = catalogue.get(par)
+    payout_detail = "no consultado"
+    try:
+        profit_data = iq.get_all_profit()
+        if isinstance(profit_data, dict) and isinstance(profit_data.get(par), dict):
+            payout_detail = str(profit_data[par].get("binary", "sin dato"))
+    except Exception as exc:
+        logging.warning("No se pudo consultar payout para %s: %s", par, exc)
+
+    logging.info(
+        "ORDEN ENVIANDO | cuenta=PRACTICE | par=%s | opcode=%s | direccion=%s | "
+        "importe=%s | expiracion=%sm | fuerza=%.2f%% | binary_payout=%s | vela=%s",
+        par, active_code, direccion.upper(), BASE_AMOUNT, EXPIRATION,
+        float(fuerza), payout_detail, candle_from,
+    )
+
+    try:
+        response = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
+        logging.info("RESPUESTA BRUTA IQ_OPTION BUY | par=%s | respuesta=%r", par, response)
+    except Exception as exc:
+        # A timeout/exception does not prove rejection: the broker may have
+        # received the request. Mark unknown and do not send it a second time.
+        detail = f"Excepción durante el envío; aceptación no confirmada: {type(exc).__name__}: {exc}"
+        logging.exception("RESPUESTA INCIERTA DE IQ OPTION | %s", par)
+        finish_order_attempt(par, candle_from, "unknown", detail=detail)
+        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
         tg(
-            "🧪 ORDEN ACEPTADA\n"
-            f"Par: {par}\n"
-            f"Dirección ejecutada: {direccion.upper()}\n"
-            f"Señal original: {signal_direction.upper()}\n"
-            f"Importe: {BASE_AMOUNT}\n"
-            f"Expiración: {EXPIRATION} minuto\n"
-            f"Fuerza: {float(fuerza):.2f}%\n"
-            f"Estrategia: {tipo}\n"
-            f"ID: {id_op}"
+            f"⚠️ ORDEN EN VERIFICACIÓN\nPar: {par}\nDirección: {direccion.upper()}\n"
+            f"Fuerza: {float(fuerza):.2f}%\nDetalle: {detail[:300]}\n"
+            "No se reintentará automáticamente para evitar una operación duplicada."
         )
+        return
+
+    if isinstance(response, (tuple, list)) and len(response) >= 2:
+        accepted_flag, broker_value = response[0], response[1]
     else:
-        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
-        save_trade(None, par, signal_direction, direccion, fuerza, tipo, False)
+        accepted_flag, broker_value = None, response
+
+    if accepted_flag is True and broker_value is not None:
+        order_id = broker_value
+        detail = f"accepted; order_id={order_id}"
+        logging.info("OPERACIÓN ACEPTADA | %s | %s | ID=%s", direccion.upper(), par, order_id)
+        finish_order_attempt(par, candle_from, "accepted", order_id, detail)
+        save_trade(order_id, par, signal_direction, direccion, fuerza, tipo, "accepted")
         tg(
-            f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
-            f"Dirección solicitada: {direccion.upper()}\n"
-            f"Fuerza: {float(fuerza):.2f}%"
+            "🧪 ORDEN ACEPTADA POR IQ OPTION\n"
+            f"Par: {par}\nDirección ejecutada: {direccion.upper()}\n"
+            f"Señal original: {signal_direction.upper()}\nImporte: {BASE_AMOUNT}\n"
+            f"Expiración: {EXPIRATION} minuto\nFuerza: {float(fuerza):.2f}%\n"
+            f"Estrategia: {tipo}\nID real: {order_id}"
         )
+        return
+
+    if accepted_flag is False:
+        broker_reason = broker_value if broker_value not in (None, "") else "IQ Option devolvió False sin motivo adicional."
+        detail = f"Broker rejected order: {broker_reason}"
+        logging.error(
+            "ORDEN RECHAZADA POR IQ OPTION | par=%s | direccion=%s | respuesta=%r",
+            par, direccion.upper(), response,
+        )
+        finish_order_attempt(par, candle_from, "rejected", detail=detail)
+        save_trade(None, par, signal_direction, direccion, fuerza, tipo, "rejected")
+        tg(
+            "⛔ IQ OPTION RECHAZÓ LA ORDEN\n"
+            f"Par: {par}\nDirección solicitada: {direccion.upper()}\n"
+            f"Fuerza: {float(fuerza):.2f}%\nRespuesta del broker: {str(broker_reason)[:500]}"
+        )
+        return
+
+    # Unexpected response shape: do not label as rejected or retry.
+    detail = f"Formato de respuesta no reconocido: {response!r}"
+    logging.error("RESPUESTA NO RECONOCIDA DE IQ OPTION | %s", detail)
+    finish_order_attempt(par, candle_from, "unknown", detail=detail)
+    save_trade(None, par, signal_direction, direccion, fuerza, tipo, "unknown")
+    tg(
+        f"⚠️ ORDEN EN VERIFICACIÓN\nPar: {par}\nRespuesta no reconocida: {str(response)[:500]}\n"
+        "No se reintentará automáticamente."
+    )
 
 
 def run():
@@ -669,7 +847,7 @@ def run():
                             f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
                             "⏳ Enviando dentro de la ventana del nuevo minuto."
                         )
-                        ejecutar(par, direccion, direccion_senal, fuerza, tipo)
+                        ejecutar(par, direccion, direccion_senal, fuerza, tipo, candle_epoch(df.iloc[-1]))
                     else:
                         logging.warning(
                             "Señal descartada por llegar tarde: minuto análisis=%s, "
