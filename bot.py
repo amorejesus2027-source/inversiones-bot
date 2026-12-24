@@ -45,7 +45,9 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-MIN_FORCE = 98
+MIN_FORCE = 70.0
+ANALYSIS_START = 1
+ENTRY_DEADLINE = 12
 
 PARES = [
     "EURUSD-OTC",
@@ -436,7 +438,7 @@ def get_df(par, server_time):
     if df.empty:
         return df
 
-    df.rename(columns={"max": "high", "min": "low"}, inplace=True)
+    df = df.rename(columns={"max": "high", "min": "low"})
     if "from" in df.columns:
         starts = pd.to_numeric(df["from"], errors="coerce")
         df = df.loc[starts + TIMEFRAME <= int(server_time)].copy()
@@ -592,13 +594,14 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
 
 def run():
+    """Analiza velas recién cerradas y entra solo dentro de la ventana segura."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
 
     start_telegram()
     connect()
     init_database()
 
-    tg("🔄 Bot listo. Comenzando análisis de pares en velas M1 cerradas.")
+    tg("🔄 Bot listo. Análisis de velas M1 cerradas; fuerza mínima 70%.")
 
     while True:
         try:
@@ -606,15 +609,17 @@ def run():
             segundos = server_time % 60
             vela = int(server_time // 60)
 
-            # Analyze once during the final seconds of each M1 candle.
-            # This avoids repeating the same five reports dozens of times.
-            if 55 <= segundos <= 59 and vela != ULTIMA_VELA_ANALIZADA:
+            # Analizar al inicio del minuto: la vela anterior ya debe estar cerrada.
+            if ANALYSIS_START <= segundos <= ENTRY_DEADLINE and vela != ULTIMA_VELA_ANALIZADA:
                 ULTIMA_VELA_ANALIZADA = vela
                 mejor = None
 
                 for par in PARES:
                     try:
-                        df = get_df(par, server_time)
+                        # Refrescar hora para que el filtro de velas cerradas use
+                        # el tiempo del servidor y no el reloj del teléfono/worker.
+                        pair_server_time = int(iq.get_server_timestamp())
+                        df = get_df(par, pair_server_time)
                         if df is None or df.empty:
                             send_pair_analysis(par, df, None)
                             logging.warning("%s: no hay velas M1 cerradas.", par)
@@ -626,61 +631,67 @@ def run():
                         send_pair_analysis(par, df, resultado, diagnostico)
 
                         if resultado:
-                            direccion, fuerza, tipo = resultado
-                            if float(fuerza) >= MIN_FORCE:
-                                # Preserve original behavior: last qualifying pair wins.
-                                mejor = (par, direccion, fuerza, tipo, df)
+                            direccion_senal, fuerza_real, tipo = resultado
+                            if float(fuerza_real) >= MIN_FORCE:
+                                # Conserva el criterio existente: el último par
+                                # que cumple las reglas queda seleccionado.
+                                mejor = (par, direccion_senal, fuerza_real, tipo, df)
                     except Exception:
                         logging.exception("Error analizando el par %s.", par)
                         tg(f"⚠️ ERROR DE ANÁLISIS\nPar: {par}\nRevisa Deploy Logs de Railway.")
 
                 if mejor:
                     SEÑAL = mejor
-                    par, direccion, fuerza, tipo, df = mejor
-                    save_signal(par, df, direccion, fuerza, tipo)
+                    par, direccion_senal, fuerza, tipo, df = mejor
+                    save_signal(par, df, direccion_senal, fuerza, tipo)
                     logging.info("Señal seleccionada: %s", mejor[:4])
-                    tg(
-                        "🎯 SEÑAL SELECCIONADA PARA EVALUAR ENTRADA\n"
-                        f"Par: {par}\nDirección de señal: {direccion.upper()}\n"
-                        f"Fuerza: {float(fuerza):.2f}%\nEstrategia: {tipo}"
-                    )
+
+                    # No se usa una señal atrasada. Debe seguir siendo el mismo
+                    # minuto de análisis y estar dentro de los primeros 12 s.
+                    execution_time = int(iq.get_server_timestamp())
+                    execution_minute = execution_time // 60
+                    execution_second = execution_time % 60
+                    if execution_minute == vela and execution_second <= ENTRY_DEADLINE:
+                        # Conserva la inversión de dirección que tenía el bot.
+                        direccion = "put" if direccion_senal == "call" else "call"
+                        ULTIMA_VELA = vela
+                        logging.info(
+                            "ENTRADA EN VENTANA | %s | señal=%s | ejecutada=%s | fuerza=%.1f%%",
+                            par, direccion_senal.upper(), direccion.upper(), float(fuerza)
+                        )
+                        tg(
+                            "🎯 SEÑAL SELECCIONADA\n"
+                            f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
+                            f"Dirección ejecutada (inversión conservada): {direccion.upper()}\n"
+                            f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
+                            "⏳ Enviando dentro de la ventana del nuevo minuto."
+                        )
+                        ejecutar(par, direccion, direccion_senal, fuerza, tipo)
+                    else:
+                        logging.warning(
+                            "Señal descartada por llegar tarde: minuto análisis=%s, "
+                            "minuto actual=%s, segundo actual=%s.",
+                            vela, execution_minute, execution_second
+                        )
+                        tg(
+                            "⌛ SEÑAL DESCARTADA POR RETRASO\n"
+                            f"Par: {par}\nFuerza: {float(fuerza):.1f}%\n"
+                            "El análisis terminó fuera de los primeros 12 segundos; "
+                            "no se ejecutó una entrada tardía."
+                        )
+                    SEÑAL = None
                 else:
                     SEÑAL = None
                     logging.info("Análisis M1 terminado: no hubo señales que cumplan.")
                     tg(
                         "ℹ️ RESUMEN DEL CICLO M1\n"
                         f"Pares analizados: {len(PARES)}\n"
-                        "No hubo señales que cumplieran las condiciones. "
+                        f"Fuerza mínima del cuerpo: {MIN_FORCE:.0f}%\n"
+                        "No hubo señales que cumplieran todas las condiciones. "
                         "No se ejecutó ninguna operación."
                     )
 
-            if (
-                SEÑAL
-                and ENTRY_START <= segundos <= ENTRY_END
-                and vela != ULTIMA_VELA
-            ):
-                ULTIMA_VELA = vela
-
-                par, signal_direction, fuerza, tipo, _df = SEÑAL
-                SEÑAL = None
-
-                # Preserve original behavior: invert every detected direction.
-                direccion = "put" if signal_direction == "call" else "call"
-
-                logging.info(
-                    "SNIPER INVERTIDO | %s | %s | Fuerza: %s",
-                    par, direccion, fuerza
-                )
-                tg(
-                    "⏳ CONFIRMACIÓN DE ENTRADA\n"
-                    f"Par: {par}\n"
-                    f"Dirección ejecutada: {direccion.upper()}\n"
-                    f"Fuerza: {float(fuerza):.2f}%\n"
-                    "Enviando orden a IQ Option..."
-                )
-                ejecutar(par, direccion, signal_direction, fuerza, tipo)
-
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         except Exception:
             logging.exception("Error en el ciclo principal.")
