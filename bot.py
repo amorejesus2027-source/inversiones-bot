@@ -172,7 +172,7 @@ def tg(message):
     text_message = str(message)
     allowed_prefixes = ("🟢 SEÑAL VÁLIDA\n", "✅ ENTRADA EJECUTADA\n")
     if not text_message.startswith(allowed_prefixes):
-        logging.info("Telegram: notificación omitida por el filtro de mensajes.")
+        # Los análisis, avisos, rechazos y resúmenes no se envían a Telegram.
         return False
 
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
@@ -628,6 +628,21 @@ def maybe_send_daily_statistics():
 def connect():
     global iq
     iq = IQ_Option(EMAIL, PASSWORD)
+
+    # Este bot opera TURBO/Binary, no Digital. Algunas respuestas Digital
+    # llegan como None y el hilo interno de iqoptionapi falla al leer ["underlying"].
+    original_digital_underlying_data = iq.get_digital_underlying_list_data
+
+    def safe_digital_underlying_data():
+        try:
+            data = original_digital_underlying_data()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            logging.warning("Datos Digital no disponibles; se ignora ese flujo.")
+        return {"underlying": []}
+
+    iq.get_digital_underlying_list_data = safe_digital_underlying_data
     iq.connect()
 
     if iq.check_connect():
@@ -838,16 +853,17 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
 
 def run():
-    """Analiza M1, verifica TURBO justo antes de comprar y evita señales repetidas."""
+    """Analiza M1 por par y procesa una señal inmediatamente si es válida."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
 
     start_telegram()
     connect()
     init_database()
 
-    tg(
-        "🔄 Bot listo. Mercado normal (NO OTC). Análisis M1; fuerza mínima 70%. "
-        "Cuenta PRACTICE. Verifica en vivo pares TURBO para expiración de 1 minuto antes de cada compra."
+    logging.info(
+        "Bot listo: mercado normal, M1, fuerza mínima %.1f%%, PRACTICE, "
+        "TURBO verificado en vivo y expiración %s minuto.",
+        MIN_FORCE, EXPIRATION
     )
 
     while True:
@@ -855,32 +871,36 @@ def run():
             maybe_send_daily_statistics()
             server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
-            vela = int(server_time // 60)
+            vela = server_time // 60
 
-            # Esperar a que cierre la vela anterior y analizar una sola vez por minuto.
             if segundos >= ANALYSIS_START and vela != ULTIMA_VELA_ANALIZADA:
                 ULTIMA_VELA_ANALIZADA = vela
-                candidates = []
+                executed = False
 
+                # Analiza cada par y procesa una señal válida sin esperar
+                # a que termine el análisis de los demás pares.
                 for par in PARES:
                     try:
                         pair_server_time = int(iq.get_server_timestamp())
+                        if pair_server_time // 60 != vela:
+                            logging.warning(
+                                "El minuto cambió antes de analizar %s.", par
+                            )
+                            break
+
                         df = get_df(par, pair_server_time)
                         if df is None or df.empty:
-                            send_pair_analysis(par, df, None)
                             logging.warning("%s: no hay velas M1 cerradas.", par)
                             continue
 
                         save_candles(par, df)
-                        diagnostico = get_reversal_diagnostics(df)
                         resultado = get_reversal_signal(df)
-                        send_pair_analysis(par, df, resultado, diagnostico)
-
                         if not resultado:
                             continue
 
                         direccion_senal, fuerza_real, tipo = resultado
-                        if float(fuerza_real) < MIN_FORCE:
+                        fuerza_real = float(fuerza_real)
+                        if fuerza_real < MIN_FORCE:
                             continue
 
                         candle_from = candle_epoch(df.iloc[-1])
@@ -890,103 +910,85 @@ def run():
                             continue
 
                         save_signal(par, df, direccion_senal, fuerza_real, tipo)
+                        PROCESSED_SIGNAL_KEYS.add(key)
 
-                        # La disponibilidad se comprobará otra vez justo antes de comprar.
-                        # No se filtra aquí con una lista vieja del inicio del minuto.
-                        candidates.append((par, direccion_senal, fuerza_real, tipo, df, key))
+                        current_time = int(iq.get_server_timestamp())
+                        if current_time // 60 != vela:
+                            logging.warning("Señal vencida; no se ejecuta: %s", key)
+                            break
+
+                        # Consulta en vivo justo antes de la compra.
+                        opened_now = get_open_turbo_assets(current_time // 60)
+                        if opened_now is None:
+                            logging.warning(
+                                "%s: disponibilidad TURBO desconocida; no se compra.",
+                                par
+                            )
+                            continue
+                        if par not in opened_now:
+                            logging.info(
+                                "%s no está abierto en TURBO; se continúa con el siguiente.",
+                                par
+                            )
+                            continue
+
+                        current_time = int(iq.get_server_timestamp())
+                        if current_time // 60 != vela:
+                            logging.warning(
+                                "La señal venció durante la consulta TURBO: %s", key
+                            )
+                            break
+
+                        direccion = direccion_senal.lower()  # Sin inversión.
+                        SEÑAL = (par, direccion_senal, fuerza_real, tipo, df, key)
+                        ULTIMA_VELA = vela
+
+                        tg(
+                            "🟢 SEÑAL VÁLIDA\n"
+                            f"Par: {par}\n"
+                            f"Dirección: {direccion_senal.upper()}\n"
+                            f"Fuerza: {fuerza_real:.1f}%\n"
+                            f"Estrategia: {tipo}\n"
+                            "Activo TURBO confirmado; expiración: 1 minuto."
+                        )
+
+                        logging.info(
+                            "Enviando orden M1 | %s | %s | fuerza=%.1f%%",
+                            par, direccion.upper(), fuerza_real
+                        )
+                        accepted = ejecutar(
+                            par, direccion, direccion_senal, fuerza_real, tipo
+                        )
+                        SEÑAL = None
+
+                        if accepted:
+                            executed = True
+                            break
+
+                        logging.warning(
+                            "IQ Option rechazó %s; se continúa con el siguiente par.",
+                            par
+                        )
 
                     except Exception:
-                        logging.exception("Error analizando el par %s.", par)
-                        tg(f"⚠️ ERROR DE ANÁLISIS\nPar: {par}\nRevisa Deploy Logs de Railway.")
-
-                # La señal solo puede ejecutarse durante el minuto en que se detectó.
-                # Antes de CADA compra se consulta de nuevo el estado TURBO en IQ Option.
-                executed = False
-                for candidate in candidates:
-                    par, direccion_senal, fuerza, tipo, df, key = candidate
-                    current_time = int(iq.get_server_timestamp())
-                    if current_time // 60 != vela:
-                        logging.warning("Señal vencida; no se ejecuta: %s", key)
-                        tg(
-                            "⌛ SEÑAL VENCIDA\n"
-                            f"Par: {par}\nLa vela de señal ya no pertenece al minuto actual."
-                        )
-                        break
-
-                    # Bloqueo local antes de cualquier intento: evita duplicados.
-                    if key in PROCESSED_SIGNAL_KEYS:
-                        continue
-                    PROCESSED_SIGNAL_KEYS.add(key)
-
-                    # Consulta fresca, inmediatamente antes de iq.buy().
-                    opened_now = get_open_turbo_assets(current_time // 60)
-                    if opened_now is None:
-                        tg(
-                            "⚠️ DISPONIBILIDAD NO CONFIRMADA\n"
-                            f"Par: {par}\nNo se compró porque IQ Option no respondió "
-                            "el estado TURBO."
-                        )
-                        continue
-                    if par not in opened_now:
-                        logging.info("%s no está abierto en TURBO al momento de comprar.", par)
-                        tg(
-                            "⏭️ PAR NO DISPONIBLE PARA M1\n"
-                            f"Par: {par}\nSeñal: {direccion_senal.upper()}\n"
-                            f"Fuerza: {float(fuerza):.1f}%\n"
-                            "Se consultó nuevamente y no figura abierto en TURBO. "
-                            "Se continúa con el siguiente par."
-                        )
+                        logging.exception("Error analizando/operando %s.", par)
                         continue
 
-                    # Comprobar de nuevo que la señal no haya vencido durante la consulta.
-                    current_time = int(iq.get_server_timestamp())
-                    if current_time // 60 != vela:
-                        tg("⌛ SEÑAL VENCIDA\nLa verificación de disponibilidad terminó después del minuto de señal.")
-                        break
-
-                    direccion = direccion_senal.lower()  # Sin inversión.
-                    SEÑAL = candidate
-                    ULTIMA_VELA = vela
+                if not executed:
                     logging.info(
-                        "ENTRADA M1 | %s | %s | fuerza=%.1f%% | TURBO confirmado en vivo",
-                        par, direccion.upper(), float(fuerza)
-                    )
-                    tg(
-                        "🟢 SEÑAL VÁLIDA\n"
-                        f"Par: {par}\nDirección de señal: {direccion_senal.upper()}\n"
-                        f"Dirección ejecutada (sin inversión): {direccion.upper()}\n"
-                        f"Fuerza real: {float(fuerza):.1f}%\nEstrategia: {tipo}\n"
-                        "Activo verificado en vivo: TURBO abierto\nExpiración: 1 minuto.\n"
-                        "Estado: cumple el umbral y se enviará la entrada."
-                    )
-                    accepted = ejecutar(par, direccion, direccion_senal, fuerza, tipo)
-                    SEÑAL = None
-                    if accepted:
-                        executed = True
-                        break
-                    # Si el broker rechaza este activo, se prueba el siguiente candidato
-                    # del mismo ciclo; nunca se reintenta ciegamente la misma señal.
-
-                if not executed and not candidates:
-                    logging.info("Ciclo M1 terminado: no hubo señales en pares TURBO abiertos.")
-                    tg(
-                        "ℹ️ RESUMEN DEL CICLO M1\n"
-                        f"Pares analizados: {len(PARES)}\n"
-                        f"Fuerza mínima: {MIN_FORCE:.0f}%\n"
-                        "No hubo señales válidas en pares habilitados para TURBO M1."
+                        "Ciclo M1 terminado sin entrada aceptada. "
+                        "Los motivos quedan en Deploy Logs."
                     )
 
             time.sleep(0.15)
 
         except Exception:
             logging.exception("Error en el ciclo principal.")
-            tg("⚠️ Error en el ciclo principal. Revisa los Deploy Logs de Railway.")
             time.sleep(2)
             try:
                 connect()
             except Exception:
                 logging.exception("No se pudo restablecer IQ Option.")
-                tg("❌ No se pudo reconectar a IQ Option. Se intentará nuevamente.")
                 time.sleep(5)
 
 
