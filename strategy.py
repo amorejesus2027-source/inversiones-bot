@@ -44,6 +44,7 @@ def detectar_resistencias(df, ventana=5):
 
 # =========================
 # ESTRATEGIA ORIGINAL
+# Se conserva sin cambios en sus condiciones de señal.
 # =========================
 
 def get_reversal_signal(df):
