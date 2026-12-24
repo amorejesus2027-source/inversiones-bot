@@ -20,23 +20,13 @@ try:
 except ImportError:
     redis = None
 
-# PostgreSQL is optional: a database outage must not stop the trading loop.
+# PostgreSQL stores candle history, accepted orders, and settled outcomes used by per-pair learning.
 try:
     import psycopg2
     from psycopg2.extras import execute_values
 except ImportError:
     psycopg2 = None
     execute_values = None
-
-# MongoDB is optional; when MONGO_URL is set, persist candles/signals/trades there.
-try:
-    from pymongo import MongoClient, UpdateOne
-    from pymongo.errors import PyMongoError
-except ImportError:
-    MongoClient = None
-    UpdateOne = None
-    PyMongoError = Exception
-
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,8 +37,6 @@ EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
 REDIS_URL = os.getenv("REDIS_URL")
-MONGO_URL = os.getenv("MONGO_URL")
-MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "iqoption_bot")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -58,7 +46,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 189
+BASE_AMOUNT = 333
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -86,9 +74,6 @@ STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
 redis_client = None
-mongo_client = None
-mongo_db = None
-MONGO_LAST_ATTEMPT = 0.0
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
@@ -161,64 +146,6 @@ def claim_signal_once(signal_key):
     PROCESSED_SIGNAL_KEYS.add(signal_key)
     return True
 
-
-
-def mongo_connect():
-    """Connect to Railway MongoDB using MONGO_URL without exposing credentials."""
-    global mongo_client, mongo_db, MONGO_LAST_ATTEMPT
-    if not MONGO_URL:
-        return False
-    if mongo_db is not None:
-        try:
-            mongo_client.admin.command("ping")
-            return True
-        except Exception:
-            mongo_client = None
-            mongo_db = None
-    if time.time() - MONGO_LAST_ATTEMPT < 15:
-        return mongo_db is not None
-    MONGO_LAST_ATTEMPT = time.time()
-    if MongoClient is None:
-        logging.error("MONGO_URL está configurada, pero falta pymongo. Agrega pymongo>=4.6,<5 a requirements.txt.")
-        return False
-    try:
-        client = MongoClient(MONGO_URL, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000,
-                             socketTimeoutMS=5000, appname="iqoption-m1-bot")
-        client.admin.command("ping")
-        mongo_client = client
-        mongo_db = client[MONGO_DB_NAME]
-        mongo_db.candles.create_index([("pair", 1), ("candle_from", 1)], unique=True)
-        mongo_db.signals.create_index([("pair", 1), ("candle_from", 1), ("direction", 1), ("strategy", 1)], unique=True)
-        mongo_db.trades.create_index([("order_id", 1)], unique=True,
-                                    partialFilterExpression={"order_id": {"$type": "string"}})
-        mongo_db.learning_simulations.create_index(
-            [("pair", 1), ("candle_from", 1), ("threshold", 1), ("direction", 1)],
-            unique=True, name="uniq_shadow_candidate"
-        )
-        mongo_db.learning_simulations.create_index(
-            [("status", 1), ("threshold", 1)], name="shadow_status_threshold"
-        )
-        logging.info("MongoDB conectado y verificado mediante ping. Base=%s", MONGO_DB_NAME)
-        return True
-    except Exception:
-        mongo_client = None
-        mongo_db = None
-        logging.exception("No se pudo conectar a Railway MongoDB.")
-        return False
-
-
-def mongo_write(collection, operation, description):
-    """Run one MongoDB write; database failure never stops M1 analysis."""
-    if not MONGO_URL:
-        return False
-    if mongo_db is None and not mongo_connect():
-        return False
-    try:
-        operation(mongo_db[collection])
-        return True
-    except Exception:
-        logging.exception("MongoDB: error guardando %s.", description)
-        return False
 
 
 def telegram_worker():
@@ -378,7 +305,7 @@ def start_telegram():
         "Cuenta: PRACTICE\n"
         f"Pares: {', '.join(PARES)}\n"
         "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
-        "Mercado: pares normales | cinco pares configurados.\n"
+        "Mercado: pares normales | universo dinámico según disponibilidad del broker.\n"
         "Telegram mostrará únicamente señales válidas y entradas ejecutadas."
     )
 
@@ -434,8 +361,14 @@ def db_execute(query, params=None, many=None):
 
 
 def init_database():
+    if not DATABASE_URL:
+        logging.error("DATABASE_URL no está configurada. El aprendizaje y el historial no funcionarán.")
+        return
+    if psycopg2 is None:
+        logging.error("Falta psycopg2. Agrega psycopg2-binary>=2.9,<3 a requirements.txt.")
+        return
     if not db_connect():
-        logging.warning("Base de datos desactivada; el bot seguirá sin persistencia.")
+        logging.error("PostgreSQL no disponible; no se puede habilitar el aprendizaje por par.")
         return
 
     statements = [
@@ -547,18 +480,6 @@ def save_candles(pair, df):
             continue
 
     if rows:
-        mongo_docs = [
-            {"pair": r[0], "candle_from": r[1], "candle_to": r[2],
-             "open": r[3], "high": r[4], "low": r[5], "close": r[6],
-             "volume": r[7], "timeframe": "M1", "saved_at": datetime.now(timezone.utc)}
-            for r in rows
-        ]
-        def write_candles(col):
-            col.bulk_write([
-                UpdateOne({"pair": d["pair"], "candle_from": d["candle_from"]},
-                          {"$set": d}, upsert=True) for d in mongo_docs
-            ], ordered=False)
-        mongo_write("candles", write_candles, "velas M1")
         db_execute(
             """
             INSERT INTO candle_history
@@ -582,9 +503,6 @@ def save_signal(pair, df, direction, force, strategy_name):
     signal_doc = {"pair": pair, "candle_from": epoch, "direction": direction.upper(),
                   "execution_direction": direction.lower(), "force": float(force),
                   "strategy": strategy_name, "created_at": datetime.now(timezone.utc)}
-    mongo_write("signals", lambda col: col.update_one(
-        {"pair": pair, "candle_from": epoch, "direction": direction.upper(), "strategy": strategy_name},
-        {"$set": signal_doc}, upsert=True), "señal")
     db_execute(
         """
         INSERT INTO signal_history
@@ -605,21 +523,6 @@ def save_trade(
     order_id, pair, signal_direction, execution_direction,
     force, strategy_name, accepted, reject_reason=None
 ):
-    trade_doc = {
-        "order_id": str(order_id) if order_id is not None else None,
-        "pair": pair, "signal_direction": signal_direction,
-        "execution_direction": execution_direction, "amount": float(BASE_AMOUNT),
-        "expiration_minutes": EXPIRATION, "force": float(force),
-        "strategy": strategy_name, "status": "accepted" if accepted else "rejected",
-        "reject_reason": str(reject_reason)[:500] if reject_reason else None,
-        "created_at": datetime.now(timezone.utc),
-    }
-    def write_trade(col):
-        if trade_doc["order_id"] is not None:
-            col.update_one({"order_id": trade_doc["order_id"]}, {"$setOnInsert": trade_doc}, upsert=True)
-        else:
-            col.insert_one(trade_doc)
-    mongo_write("trades", write_trade, "operación")
     db_execute(
         """
         INSERT INTO trade_history
@@ -644,76 +547,85 @@ def save_trade(
 
 
 def get_pair_win_rate(pair):
-    """Win rate from settled real orders for one pair; None until sample is sufficient."""
-    wins = losses = 0
-    if mongo_db is not None:
+    """Win rate calculated only from resolved accepted trades in PostgreSQL."""
+    if not db_connect():
+        logging.warning("Aprendizaje bloqueado: PostgreSQL no está disponible para %s.", pair)
+        return None
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*) FILTER (WHERE outcome='win'),
+                          COUNT(*) FILTER (WHERE outcome='loss')
+                   FROM trade_history
+                   WHERE pair=%s AND status='accepted'""",
+                (pair,),
+            )
+            wins, losses = cur.fetchone()
+    except Exception:
+        logging.exception("No se pudo consultar el aprendizaje PostgreSQL para %s.", pair)
         try:
-            rows = list(mongo_db.trades.aggregate([
-                {"$match": {"pair": pair, "status": "accepted", "outcome": {"$in": ["win", "loss"]}}},
-                {"$group": {"_id": "$outcome", "count": {"$sum": 1}}},
-            ]))
-            counts = {r["_id"]: int(r["count"]) for r in rows}
-            wins, losses = counts.get("win", 0), counts.get("loss", 0)
+            db_conn.rollback()
         except Exception:
-            logging.exception("No se pudo consultar el aprendizaje MongoDB para %s.", pair)
-            return None
-    elif db_connect():
-        try:
-            with db_conn.cursor() as cur:
-                cur.execute("""SELECT COUNT(*) FILTER (WHERE outcome='win'),
-                                      COUNT(*) FILTER (WHERE outcome='loss')
-                               FROM trade_history WHERE pair=%s AND status='accepted'""", (pair,))
-                wins, losses = cur.fetchone()
-        except Exception:
-            logging.exception("No se pudo consultar el aprendizaje PostgreSQL para %s.", pair)
-            return None
-    else:
-        logging.warning("Aprendizaje bloqueado: no hay base de datos disponible para %s.", pair)
+            pass
         return None
 
-    total = int(wins or 0) + int(losses or 0)
+    wins, losses = int(wins or 0), int(losses or 0)
+    total = wins + losses
     if total < LEARNING_MIN_TRADES:
-        logging.info("APRENDIZAJE %s: muestra insuficiente %s/%s operaciones resueltas.", pair, total, LEARNING_MIN_TRADES)
+        logging.info(
+            "APRENDIZAJE %s: muestra insuficiente %s/%s operaciones resueltas.",
+            pair, total, LEARNING_MIN_TRADES
+        )
         return None
-    rate = round((int(wins) / total) * 100)
-    logging.info("APRENDIZAJE %s | ganadas=%s perdidas=%s | tasa=%s%% | muestra=%s", pair, wins, losses, rate, total)
+    rate = round((wins / total) * 100)
+    logging.info(
+        "APRENDIZAJE %s | ganadas=%s perdidas=%s | tasa=%s%% | muestra=%s",
+        pair, wins, losses, rate, total
+    )
     return rate
 
 
 def settle_pending_trades():
-    """Poll accepted 1-minute orders and persist their final win/loss result."""
+    """Poll accepted 1-minute orders and persist final outcomes in PostgreSQL."""
     global LAST_RESULT_CHECK
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
     LAST_RESULT_CHECK = now
-    if iq is None:
+    if iq is None or not db_connect():
         return
 
-    pending = []
-    if mongo_db is not None:
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """SELECT iq_order_id, pair, created_at
+                   FROM trade_history
+                   WHERE status='accepted' AND outcome IS NULL
+                     AND iq_order_id IS NOT NULL
+                   ORDER BY created_at LIMIT 100"""
+            )
+            pending = [
+                {"order_id": row[0], "pair": row[1], "created_at": row[2]}
+                for row in cur.fetchall()
+            ]
+    except Exception:
+        logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
         try:
-            pending = list(mongo_db.trades.find({"status": "accepted", "outcome": {"$exists": False}}).limit(100))
+            db_conn.rollback()
         except Exception:
-            logging.exception("No se pudieron leer operaciones pendientes en MongoDB.")
-            return
-    elif db_connect():
-        try:
-            with db_conn.cursor() as cur:
-                cur.execute("SELECT iq_order_id, pair, created_at FROM trade_history WHERE status='accepted' AND outcome IS NULL ORDER BY created_at LIMIT 100")
-                pending = [{"order_id": r[0], "pair": r[1], "created_at": r[2]} for r in cur.fetchall()]
-        except Exception:
-            logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
-            return
+            pass
+        return
 
     for trade in pending:
-        order_id = trade.get("order_id") or trade.get("iq_order_id")
+        order_id = trade.get("order_id")
         if order_id is None:
             continue
         created = trade.get("created_at")
         try:
             if created is not None:
-                age = (datetime.now(timezone.utc) - (created if created.tzinfo else created.replace(tzinfo=timezone.utc))).total_seconds()
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - created).total_seconds()
                 if age < (EXPIRATION * 60 + 5):
                     continue
             profit = iq.check_win_v4(int(order_id))
@@ -722,13 +634,16 @@ def settle_pending_trades():
             profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
             closed_at = datetime.now(timezone.utc)
-            if mongo_db is not None:
-                mongo_db.trades.update_one({"order_id": str(order_id)}, {"$set": {
-                    "outcome": outcome, "result_profit": profit, "closed_at": closed_at,
-                }})
-            if db_connect():
-                db_execute("UPDATE trade_history SET outcome=%s, result_profit=%s, closed_at=%s WHERE iq_order_id=%s", (outcome, profit, closed_at, str(order_id)))
-            logging.info("OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s", order_id, trade.get("pair"), outcome, profit)
+            if db_execute(
+                """UPDATE trade_history
+                   SET outcome=%s, result_profit=%s, closed_at=%s
+                   WHERE iq_order_id=%s AND outcome IS NULL""",
+                (outcome, profit, closed_at, str(order_id)),
+            ):
+                logging.info(
+                    "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
+                    order_id, trade.get("pair"), outcome, profit
+                )
         except Exception:
             logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
 
@@ -1191,11 +1106,9 @@ def run():
     init_database()
     if REDIS_URL:
         redis_connect()
-    if MONGO_URL:
-        mongo_connect()
 
     logging.info(
-        "Bot listo: EURUSD, EURGBP, EURJPY, GBPUSD y USDJPY; M1, estrategia por cuerpo de vela igual a la tasa histórica de aciertos del par, PRACTICE, "
+        "Bot listo: todos los pares normales detectados como disponibles; M1, estrategia por cuerpo de vela igual a la tasa histórica de aciertos del par, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         EXPIRATION
     )
@@ -1206,8 +1119,6 @@ def run():
             settle_pending_trades()
             if REDIS_URL and redis_client is None:
                 redis_connect()
-            if MONGO_URL and mongo_db is None:
-                mongo_connect()
             server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
             vela = server_time // 60
@@ -1354,8 +1265,6 @@ def run():
                 time.sleep(5)
             if REDIS_URL and redis_client is None:
                 redis_connect()
-            if MONGO_URL and mongo_db is None:
-                mongo_connect()
 
 
 if __name__ == "__main__":
