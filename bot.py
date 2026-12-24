@@ -749,28 +749,64 @@ def get_df(par, server_time):
 
 
 def get_open_turbo_assets(server_minute=None):
-    """Consulta EN VIVO los activos TURBO abiertos; no reutiliza caché.
-
-    La disponibilidad puede cambiar durante el minuto. Por eso esta función
-    se invoca justo antes de cada intento de compra. Si la consulta falla,
-    devuelve None (estado desconocido) y se bloquea la compra por seguridad.
+    """
+    Consulta directamente el estado Binary/TURBO desde el paquete de inicialización.
+    No llama a get_all_open_time(), porque esa función también consulta Digital,
+    Forex, CFD y Crypto, y puede bloquearse esperando datos Digital.
+    Devuelve un set de pares abiertos o None si el estado no pudo verificarse.
     """
     try:
-        all_open = iq.get_all_open_time()
-        if not isinstance(all_open, dict):
-            raise RuntimeError("IQ Option no devolvió un mapa válido de horarios.")
-        turbo = all_open.get("turbo")
-        if not isinstance(turbo, dict):
-            raise RuntimeError("La respuesta de IQ Option no contiene el estado TURBO.")
+        init_data = iq.get_all_init_v2()
 
-        opened = {
-            pair for pair, info in turbo.items()
-            if isinstance(info, dict) and info.get("open") is True
-        }
-        logging.info("Disponibilidad TURBO consultada en vivo: %s", sorted(opened))
+        if not isinstance(init_data, dict):
+            logging.error(
+                "No se pudo verificar TURBO: get_all_init_v2 no devolvió un diccionario."
+            )
+            return None
+
+        # get_all_init_v2() normalmente devuelve:
+        # {"result": {"turbo": {"actives": {...}}, "binary": {...}}}.
+        payload = init_data.get("result", init_data)
+        if not isinstance(payload, dict):
+            logging.error("Respuesta de inicialización Binary/TURBO no válida.")
+            return None
+
+        turbo_data = payload.get("turbo")
+        if not isinstance(turbo_data, dict):
+            logging.error("La respuesta de IQ Option no contiene datos TURBO.")
+            return None
+
+        actives = turbo_data.get("actives")
+        if not isinstance(actives, dict):
+            logging.error("La lista de activos TURBO no es válida.")
+            return None
+
+        opened = set()
+        for active in actives.values():
+            if not isinstance(active, dict):
+                continue
+
+            raw_name = active.get("name")
+            if not raw_name:
+                continue
+
+            pair = str(raw_name).split(".", 1)[-1].strip()
+            enabled = active.get("enabled") is True
+            suspended = active.get("is_suspended") is True
+
+            if pair and enabled and not suspended:
+                opened.add(pair)
+
+        logging.info(
+            "Disponibilidad TURBO verificada directamente: %s",
+            sorted(opened)
+        )
         return opened
+
     except Exception:
-        logging.exception("No se pudo verificar en vivo la disponibilidad TURBO.")
+        logging.exception(
+            "No se pudo verificar la disponibilidad TURBO mediante Binary Init."
+        )
         return None
 
 
