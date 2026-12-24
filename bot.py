@@ -46,9 +46,10 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 189
+BASE_AMOUNT = 33
 EXPIRATION = 1
 TIMEFRAME = 60
+CANDLE_COUNT = max(50, int(os.getenv("CANDLE_COUNT", "200")))
 ENTRY_START = 0
 ENTRY_END = 2
 ANALYSIS_START = 1
@@ -833,7 +834,7 @@ def connect():
 
 def get_df(par, server_time):
     """Fetch candles and keep only fully closed M1 candles."""
-    candles = iq.get_candles(par, TIMEFRAME, 50, server_time)
+    candles = iq.get_candles(par, TIMEFRAME, CANDLE_COUNT, server_time)
     df = pd.DataFrame(candles)
     if df.empty:
         return df
@@ -1115,9 +1116,13 @@ def run():
         redis_connect()
 
     logging.info(
-        "Bot listo: todos los pares normales detectados como disponibles; M1, estrategia por cuerpo de vela igual a la tasa histórica de aciertos del par, PRACTICE, "
-        "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
-        EXPIRATION
+        "BOT ACTIVO | universo dinámico: todos los pares OTC que IQ Option reporte habilitados en Binary/TURBO | "
+        "M1 | historial=%s velas cerradas por par | PRACTICE | expiración=%s minuto(s).",
+        CANDLE_COUNT, EXPIRATION
+    )
+    logging.info(
+        "Programador M1 iniciado. El ciclo usará reloj Unix local para evitar bloqueo "
+        "en get_server_timestamp()."
     )
 
     while True:
@@ -1126,13 +1131,17 @@ def run():
             settle_pending_trades()
             if REDIS_URL and redis_client is None:
                 redis_connect()
-            server_time = int(iq.get_server_timestamp())
+            server_time = int(time.time())
             segundos = server_time % 60
             vela = server_time // 60
 
             if segundos >= ANALYSIS_START and vela != ULTIMA_VELA_ANALIZADA:
                 ULTIMA_VELA_ANALIZADA = vela
                 executed = False
+                logging.info(
+                    "CICLO M1 INICIADO | minuto_unix=%s | segundo=%s",
+                    vela, segundos
+                )
 
                 # Selecciona TODOS los activos que estén abiertos en TURBO en este ciclo.
                 pares_ciclo = get_all_available_pairs()
@@ -1142,12 +1151,10 @@ def run():
                 # Analiza todos los pares disponibles sin reutilizar pares cerrados.
                 for par in pares_ciclo:
                     try:
-                        pair_server_time = int(iq.get_server_timestamp())
-                        if pair_server_time // 60 != vela:
-                            logging.warning(
-                                "El minuto cambió antes de analizar %s.", par
-                            )
-                            break
+                        pair_server_time = int(time.time())
+                        # Aunque cambie el minuto durante el barrido, se sigue
+                        # analizando el resto de pares. La comprobación posterior
+                        # impedirá ejecutar señales que ya hayan vencido.
 
                         df = get_df(par, pair_server_time)
                         if df is None or df.empty:
@@ -1162,8 +1169,8 @@ def run():
                         # estructura OHLC, patrones y distancia a zonas testeadas.
 
                         logging.info(
-                            "ANÁLISIS M1 | par=%s | velas_cerradas=%s | última_vela=%s",
-                            par, len(df), last_epoch
+                            "ANÁLISIS M1 COMPLETADO | par=%s | velas_cerradas=%s/%s | última_vela=%s",
+                            par, len(df), CANDLE_COUNT, last_epoch
                         )
 
                         pair_win_rate = get_pair_win_rate(par)
@@ -1195,10 +1202,18 @@ def run():
 
                         save_signal(par, df, direccion_senal, fuerza_real, tipo)
 
-                        current_time = int(iq.get_server_timestamp())
+                        if executed:
+                            logging.info(
+                                "Señal válida registrada para %s, pero no se abre otra orden: "
+                                "ya hubo una aceptación en este ciclo M1.",
+                                par
+                            )
+                            continue
+
+                        current_time = int(time.time())
                         if current_time // 60 != vela:
                             logging.warning("Señal vencida; no se ejecuta: %s", key)
-                            break
+                            continue
 
                         # Consulta en vivo justo antes de la compra.
                         opened_now = get_open_turbo_assets(current_time // 60)
@@ -1215,12 +1230,12 @@ def run():
                             )
                             continue
 
-                        current_time = int(iq.get_server_timestamp())
+                        current_time = int(time.time())
                         if current_time // 60 != vela:
                             logging.warning(
                                 "La señal venció durante la consulta TURBO: %s", key
                             )
-                            break
+                            continue
 
                         # Atomic Redis lock prevents duplicate purchases across restarts/replicas.
                         if not claim_signal_once(key):
@@ -1242,7 +1257,11 @@ def run():
 
                         if accepted:
                             executed = True
-                            break
+                            logging.info(
+                                "Una orden ya fue aceptada en este ciclo; se continuará ANALIZANDO "
+                                "los demás pares sin abrir más operaciones en el mismo ciclo."
+                            )
+                            continue
 
                         logging.warning(
                             "IQ Option rechazó %s; se continúa con el siguiente par.",
@@ -1253,12 +1272,11 @@ def run():
                         logging.exception("Error analizando/operando %s.", par)
                         continue
 
-                if not executed:
-                    logging.info(
-                        "Ciclo M1 terminado sin entrada aceptada | minuto=%s | "
-                        "pares_revisados=%s | señales/procesos detallados arriba.",
-                        vela, len(PARES)
-                    )
+                logging.info(
+                    "BARRIDO M1 FINALIZADO | minuto_inicio=%s | pares_detectados=%s | "
+                    "orden_aceptada_en_ciclo=%s.",
+                    vela, len(pares_ciclo), executed
+                )
 
             time.sleep(0.15)
 
