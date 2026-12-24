@@ -317,7 +317,7 @@ def telegram_worker():
 def tg(message):
     """Telegram muestra únicamente señales válidas y entradas aceptadas."""
     text_message = str(message)
-    allowed_prefixes = ("✅ ENTRADA EJECUTADA\n",)
+    allowed_prefixes = ("✅ ENTRADA EJECUTADA\n", "🤖 BOT IQ OPTION M1 INICIADO\n", "🟢 Conexión con IQ Option establecida.")
     if not text_message.startswith(allowed_prefixes):
         # Los análisis, avisos, rechazos y resúmenes no se envían a Telegram.
         return False
@@ -378,7 +378,7 @@ def start_telegram():
         "Cuenta: PRACTICE\n"
         f"Pares: {', '.join(PARES)}\n"
         "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
-        "Mercado: divisas normal (NO OTC).\n"
+        "Mercado: OTC | cinco pares disponibles.\n"
         "Telegram mostrará únicamente señales válidas y entradas ejecutadas."
     )
 
@@ -809,17 +809,10 @@ def connect():
     global iq
     iq = IQ_Option(EMAIL, PASSWORD)
 
-    # Este bot opera TURBO/Binary, no Digital. Algunas respuestas Digital
-    # llegan como None y el hilo interno de iqoptionapi falla al leer ["underlying"].
-    original_digital_underlying_data = iq.get_digital_underlying_list_data
-
-    def safe_digital_underlying_data():
-        try:
-            data = original_digital_underlying_data()
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            logging.warning("Datos Digital no disponibles; se ignora ese flujo.")
+    # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
+    # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
+    # get_all_open_time(). Devolvemos una estructura vacía compatible.
+    def safe_digital_underlying_data(*args, **kwargs):
         return {"underlying": []}
 
     iq.get_digital_underlying_list_data = safe_digital_underlying_data
@@ -853,28 +846,77 @@ def get_df(par, server_time):
 
 
 def get_open_turbo_assets(server_minute=None):
-    """Consulta EN VIVO los activos TURBO abiertos; no reutiliza caché.
+    """Obtiene activos TURBO desde init_v2 sin invocar get_all_open_time/Digital.
 
-    La disponibilidad puede cambiar durante el minuto. Por eso esta función
-    se invoca justo antes de cada intento de compra. Si la consulta falla,
-    devuelve None (estado desconocido) y se bloquea la compra por seguridad.
+    Devuelve un set de nombres OTC verificados como habilitados; None indica
+    que la respuesta no permitió confirmar disponibilidad y por seguridad no
+    se intenta comprar.
     """
     try:
-        all_open = iq.get_all_open_time()
-        if not isinstance(all_open, dict):
-            raise RuntimeError("IQ Option no devolvió un mapa válido de horarios.")
-        turbo = all_open.get("turbo")
-        if not isinstance(turbo, dict):
-            raise RuntimeError("La respuesta de IQ Option no contiene el estado TURBO.")
+        if not hasattr(iq, "get_all_init_v2"):
+            raise RuntimeError("Esta versión de iqoptionapi no ofrece get_all_init_v2().")
 
-        opened = {
-            pair for pair, info in turbo.items()
-            if isinstance(info, dict) and info.get("open") is True
-        }
-        logging.info("Disponibilidad TURBO consultada en vivo: %s", sorted(opened))
+        payload = iq.get_all_init_v2()
+        if isinstance(payload, str):
+            import json
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise RuntimeError("get_all_init_v2 no devolvió un objeto válido.")
+
+        # Algunas versiones envuelven los datos dentro de result o data.
+        for _ in range(3):
+            if isinstance(payload.get("turbo"), dict):
+                break
+            nested = payload.get("result") or payload.get("data")
+            if not isinstance(nested, dict):
+                break
+            payload = nested
+
+        turbo = payload.get("turbo")
+        if not isinstance(turbo, dict):
+            raise RuntimeError("La respuesta init_v2 no contiene turbo.")
+
+        actives = turbo.get("actives")
+        if isinstance(actives, list):
+            active_items = [(str(i), item) for i, item in enumerate(actives)]
+        elif isinstance(actives, dict):
+            active_items = list(actives.items())
+        else:
+            raise RuntimeError("La respuesta TURBO no contiene actives válidos.")
+
+        opened = set()
+        for active_id, info in active_items:
+            if not isinstance(info, dict):
+                continue
+
+            enabled = info.get("enabled", info.get("is_enabled"))
+            suspended = info.get("is_suspended", info.get("suspended", False))
+            if enabled not in (True, 1, "1") or suspended in (True, 1, "1"):
+                continue
+
+            name = (
+                info.get("name")
+                or info.get("symbol")
+                or info.get("ticker")
+                or info.get("active_name")
+            )
+            if isinstance(name, str) and name.strip():
+                opened.add(name.strip().upper())
+
+        if not opened:
+            raise RuntimeError(
+                "No se pudieron identificar activos TURBO habilitados en init_v2; "
+                "se bloquean compras hasta confirmar disponibilidad."
+            )
+
+        logging.info(
+            "Disponibilidad TURBO obtenida desde init_v2 (sin Digital): %s",
+            sorted(opened)
+        )
         return opened
+
     except Exception:
-        logging.exception("No se pudo verificar en vivo la disponibilidad TURBO.")
+        logging.exception("No se pudo verificar la disponibilidad TURBO mediante init_v2.")
         return None
 
 
