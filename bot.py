@@ -67,15 +67,18 @@ MIN_FORCE = 70.0
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
-# Pares de divisas del mercado normal (no OTC).
-# La cuenta permanece en PRACTICE; esto no activa dinero real.
-PARES = [
-    "EURUSD",
-    "EURGBP",
-    "EURJPY",
-    "GBPUSD",
-    "USDJPY",
+# El bot selecciona cinco pares OTC que IQ Option reporte abiertos en TURBO.
+# La lista preferida solo determina el orden; si alguno está cerrado, se
+# sustituye por otro OTC abierto. La cuenta permanece en PRACTICE.
+PARES_PREFERIDOS_OTC = [
+    "EURUSD-OTC",
+    "GBPUSD-OTC",
+    "USDJPY-OTC",
+    "AUDUSD-OTC",
+    "EURJPY-OTC",
 ]
+MAX_PARES_OTC = 5
+PARES = list(PARES_PREFERIDOS_OTC)  # Para estadísticas y mensajes de configuración.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
 TG_QUEUE = queue.Queue(maxsize=500)
@@ -873,6 +876,27 @@ def get_open_turbo_assets(server_minute=None):
         return None
 
 
+def get_five_available_otc_pairs():
+    """Devuelve hasta cinco pares OTC abiertos en TURBO según el estado en vivo."""
+    opened = get_open_turbo_assets()
+    if opened is None:
+        logging.error("No se pudo conocer la disponibilidad OTC; se omite este ciclo.")
+        return []
+
+    opened_otc = {
+        str(pair).upper() for pair in opened
+        if str(pair).upper().endswith("-OTC")
+    }
+    ordered = [pair for pair in PARES_PREFERIDOS_OTC if pair in opened_otc]
+    ordered.extend(sorted(opened_otc.difference(ordered)))
+    selected = ordered[:MAX_PARES_OTC]
+    logging.info(
+        "PARES OTC DISPONIBLES | encontrados=%s | seleccionados=%s",
+        len(opened_otc), selected
+    )
+    return selected
+
+
 def candle_metrics(row):
     o = float(row["open"])
     h = float(row["high"])
@@ -1039,7 +1063,7 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: mercado normal, M1, fuerza mínima %.1f%%, PRACTICE, "
+        "Bot listo: cinco pares OTC disponibles, M1, fuerza mínima %.1f%%, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
         MIN_FORCE, EXPIRATION
     )
@@ -1059,9 +1083,13 @@ def run():
                 ULTIMA_VELA_ANALIZADA = vela
                 executed = False
 
-                # Analiza cada par y procesa una señal válida sin esperar
-                # a que termine el análisis de los demás pares.
-                for par in PARES:
+                # Selecciona cinco OTC que estén abiertos en TURBO en este ciclo.
+                pares_ciclo = get_five_available_otc_pairs()
+                if not pares_ciclo:
+                    logging.warning("No hay cinco (o ningún) par OTC disponible para analizar ahora.")
+
+                # Analiza los pares OTC disponibles sin reutilizar pares cerrados.
+                for par in pares_ciclo:
                     try:
                         pair_server_time = int(iq.get_server_timestamp())
                         if pair_server_time // 60 != vela:
