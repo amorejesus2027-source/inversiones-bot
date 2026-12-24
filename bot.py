@@ -12,7 +12,7 @@ import requests
 from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_signal
+from strategy import get_reversal_signal, get_reversal_diagnostics
 
 # PostgreSQL is optional: a database outage must not stop the trading loop.
 try:
@@ -170,10 +170,15 @@ def tg(message):
 
     text_message = str(message)
     # Telegram permite hasta 4096 caracteres; dejamos margen de seguridad.
-    chunks = [
-        text_message[i:i + 3900]
-        for i in range(0, len(text_message), 3900)
-    ] or [""]
+    chunks = []
+    remaining = text_message
+    while len(remaining) > 3900:
+        cut = remaining.rfind("\n", 0, 3900)
+        if cut < 1000:
+            cut = 3900
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:].lstrip("\n")
+    chunks.append(remaining or "")
 
     queued = 0
     for chunk in chunks:
@@ -471,11 +476,11 @@ def candle_time(row):
         return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
 
 
-def send_pair_analysis(pair, df, resultado):
+def send_pair_analysis(pair, df, resultado, diagnostico=None):
     """Envía análisis, señal y OHLC de las últimas cinco velas M1 cerradas."""
     if df is None or df.empty:
         tg(
-            f"📊 ANÁLISIS M1 | {pair}\\n"
+            f"📊 ANÁLISIS M1 | {pair}\n"
             "No se recibieron velas cerradas de IQ Option."
         )
         logging.warning("%s: informe sin velas enviado a la cola.", pair)
@@ -503,40 +508,41 @@ def send_pair_analysis(pair, df, resultado):
     if resultado:
         direction, force, strategy_name = resultado
         signal_text = (
-            f"🚨 SEÑAL DETECTADA: {direction.upper()}\\n"
-            f"Estrategia: {strategy_name}\\n"
+            f"🚨 SEÑAL DETECTADA: {direction.upper()}\n"
+            f"Estrategia: {strategy_name}\n"
             f"Fuerza: {float(force):.2f}%"
         )
         if float(force) < MIN_FORCE:
             signal_text += (
-                f"\\nEstado: no cumple el mínimo configurado "
+                f"\nEstado: no cumple el mínimo configurado "
                 f"({MIN_FORCE}%)."
             )
         else:
-            signal_text += "\\nEstado: cumple el umbral de fuerza."
+            signal_text += "\nEstado: cumple el umbral de fuerza."
     else:
-        signal_text = (
-            "Sin señal válida en esta vela. "
-            "La función de estrategia no encontró una condición completa."
-        )
+        razones = (diagnostico or {}).get("reasons", [])
+        if razones:
+            signal_text = "ℹ️ SIN SEÑAL VÁLIDA\nMotivos:\n" + "\n".join(f"• {r}" for r in razones)
+        else:
+            signal_text = "ℹ️ SIN SEÑAL VÁLIDA\nLa estrategia no encontró una condición completa."
 
     message = (
-        f"📊 ANÁLISIS M1 | {pair}\\n"
-        f"Vela más reciente: {candle_time(last)} (hora Colombia)\\n"
-        f"Color: {m['color']}\\n"
-        f"Secuencia últimas 5: {sequence}\\n\\n"
-        "🕯️ ÚLTIMAS 5 VELAS M1 CERRADAS\\n"
-        + "\\n".join(candle_lines)
-        + "\\n\\n"
-        + f"DETALLE ÚLTIMA VELA\\n"
-        + f"Open: {m['open']:.8f}\\n"
-        + f"High: {m['high']:.8f}\\n"
-        + f"Low: {m['low']:.8f}\\n"
-        + f"Close: {m['close']:.8f}\\n"
-        + f"Rango: {m['range']:.8f}\\n"
-        + f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\\n"
-        + f"Mecha superior: {m['upper']:.8f}\\n"
-        + f"Mecha inferior: {m['lower']:.8f}\\n\\n"
+        f"📊 ANÁLISIS M1 | {pair}\n"
+        f"Vela más reciente: {candle_time(last)} (hora Colombia)\n"
+        f"Color: {m['color']}\n"
+        f"Secuencia últimas 5: {sequence}\n\n"
+        "🕯️ ÚLTIMAS 5 VELAS M1 CERRADAS\n"
+        + "\n".join(candle_lines)
+        + "\n\n"
+        + f"DETALLE ÚLTIMA VELA\n"
+        + f"Open: {m['open']:.8f}\n"
+        + f"High: {m['high']:.8f}\n"
+        + f"Low: {m['low']:.8f}\n"
+        + f"Close: {m['close']:.8f}\n"
+        + f"Rango: {m['range']:.8f}\n"
+        + f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\n"
+        + f"Mecha superior: {m['upper']:.8f}\n"
+        + f"Mecha inferior: {m['lower']:.8f}\n\n"
         + signal_text
     )
 
@@ -615,8 +621,9 @@ def run():
                             continue
 
                         save_candles(par, df)
+                        diagnostico = get_reversal_diagnostics(df)
                         resultado = get_reversal_signal(df)
-                        send_pair_analysis(par, df, resultado)
+                        send_pair_analysis(par, df, resultado, diagnostico)
 
                         if resultado:
                             direccion, fuerza, tipo = resultado
@@ -641,8 +648,8 @@ def run():
                     SEÑAL = None
                     logging.info("Análisis M1 terminado: no hubo señales que cumplan.")
                     tg(
-                        "ℹ️ RESUMEN DEL CICLO M1\\n"
-                        f"Pares analizados: {len(PARES)}\\n"
+                        "ℹ️ RESUMEN DEL CICLO M1\n"
+                        f"Pares analizados: {len(PARES)}\n"
                         "No hubo señales que cumplieran las condiciones. "
                         "No se ejecutó ninguna operación."
                     )
@@ -665,10 +672,10 @@ def run():
                     par, direccion, fuerza
                 )
                 tg(
-                    "⏳ CONFIRMACIÓN DE ENTRADA\\n"
-                    f"Par: {par}\\n"
-                    f"Dirección ejecutada: {direccion.upper()}\\n"
-                    f"Fuerza: {float(fuerza):.2f}%\\n"
+                    "⏳ CONFIRMACIÓN DE ENTRADA\n"
+                    f"Par: {par}\n"
+                    f"Dirección ejecutada: {direccion.upper()}\n"
+                    f"Fuerza: {float(fuerza):.2f}%\n"
                     "Enviando orden a IQ Option..."
                 )
                 ejecutar(par, direccion, signal_direction, fuerza, tipo)
