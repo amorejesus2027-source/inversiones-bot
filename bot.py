@@ -797,10 +797,9 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + signal_text
     )
 
-    if not tg(message):
-        logging.error("%s: no se pudo agregar el análisis a la cola Telegram.", pair)
-    else:
-        logging.info("%s: análisis M1 agregado a la cola de Telegram.", pair)
+    # Por diseño, los análisis completos se conservan solo en logs; Telegram
+    # se reserva para señales válidas y entradas aceptadas.
+    logging.info("%s: análisis detallado generado; no se envía a Telegram por configuración.", pair)
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
@@ -894,15 +893,44 @@ def run():
                             continue
 
                         save_candles(par, df)
+                        last_epoch = candle_epoch(df.iloc[-1])
+                        logging.info(
+                            "ANÁLISIS M1 | par=%s | velas_cerradas=%s | última_vela=%s",
+                            par, len(df), last_epoch
+                        )
+
                         resultado = get_reversal_signal(df)
                         if not resultado:
+                            diagnostico = get_reversal_diagnostics(df) or {}
+                            razones = diagnostico.get("reasons", [])
+                            logging.info(
+                                "SIN SEÑAL | %s | fuerza=%.2f%% | RSI=%s | "
+                                "EMA_alcista=%s | EMA_bajista=%s | soporte=%s | "
+                                "resistencia=%s | motivos=%s",
+                                par,
+                                float(diagnostico.get("force_pct", 0.0)),
+                                diagnostico.get("rsi"),
+                                diagnostico.get("ema_bullish"),
+                                diagnostico.get("ema_bearish"),
+                                diagnostico.get("at_support"),
+                                diagnostico.get("at_resistance"),
+                                " ; ".join(str(x) for x in razones) or "sin diagnóstico"
+                            )
                             continue
 
                         direccion_senal, fuerza_real, tipo = resultado
                         fuerza_real = float(fuerza_real)
                         if fuerza_real < MIN_FORCE:
+                            logging.info(
+                                "SEÑAL DESCARTADA POR FUERZA | %s | %.2f%% < %.2f%%",
+                                par, fuerza_real, MIN_FORCE
+                            )
                             continue
 
+                        logging.info(
+                            "SEÑAL VÁLIDA DETECTADA | %s | %s | fuerza=%.2f%% | estrategia=%s",
+                            par, direccion_senal.upper(), fuerza_real, tipo
+                        )
                         candle_from = candle_epoch(df.iloc[-1])
                         key = (par, candle_from, direccion_senal.lower(), tipo)
                         if key in PROCESSED_SIGNAL_KEYS:
@@ -976,8 +1004,9 @@ def run():
 
                 if not executed:
                     logging.info(
-                        "Ciclo M1 terminado sin entrada aceptada. "
-                        "Los motivos quedan en Deploy Logs."
+                        "Ciclo M1 terminado sin entrada aceptada | minuto=%s | "
+                        "pares_revisados=%s | señales/procesos detallados arriba.",
+                        vela, len(PARES)
                     )
 
             time.sleep(0.15)
