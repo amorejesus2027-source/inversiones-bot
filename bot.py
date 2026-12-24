@@ -13,7 +13,6 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
-from learning import record_shadow_candidates, resolve_shadow_candidates, recommend_threshold, get_live_threshold
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -59,13 +58,11 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 333
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-MIN_FORCE = 70.0  # Umbral original protegido; el modelo solo puede proponer cambios validados.
-ADAPTIVE_LIVE_ENABLED = os.getenv("ENABLE_ADAPTIVE_LIVE", "false").strip().lower() in {"1", "true", "yes", "si"}  # Mantener 70% hasta validar aprendizaje.
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
@@ -784,7 +781,7 @@ def send_daily_statistics(report_date):
         })
         avg_force = f"{float(sig['avg_force']):.1f}%" if sig["avg_force"] is not None else "N/D"
         lines.append(
-            f"{pair}: señales {sig['count']} | fuerza media {avg_force} | "
+            f"{pair}: señales {sig['count']} | dato histórico medio {avg_force} | "
             f"aceptadas {tr['accepted']} | rechazadas {tr['rejected']}"
         )
 
@@ -1019,15 +1016,9 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         signal_text = (
             f"🚨 SEÑAL DETECTADA: {direction.upper()}\n"
             f"Estrategia: {strategy_name}\n"
-            f"Fuerza: {float(force):.2f}%"
+            f"Confirmaciones del patrón: {float(force):.0f}/5"
         )
-        if float(force) < MIN_FORCE:
-            signal_text += (
-                f"\nEstado: no cumple el mínimo configurado "
-                f"({MIN_FORCE}%)."
-            )
-        else:
-            signal_text += "\nEstado: cumple el umbral de fuerza."
+        signal_text += "\nLa decisión se basa en el patrón de velas y la distancia a zonas; no en porcentajes."
     else:
         razones = (diagnostico or {}).get("reasons", [])
         if razones:
@@ -1049,7 +1040,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + f"Low: {m['low']:.8f}\n"
         + f"Close: {m['close']:.8f}\n"
         + f"Rango: {m['range']:.8f}\n"
-        + f"Cuerpo: {m['body']:.8f} ({m['body_pct']:.1f}% del rango)\n"
+        + f"Cuerpo: {m['body']:.8f}\n"
         + f"Mecha superior: {m['upper']:.8f}\n"
         + f"Mecha inferior: {m['lower']:.8f}\n\n"
         + signal_text
@@ -1088,7 +1079,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             f"Señal original: {signal_direction.upper()}\n"
             f"Importe: {BASE_AMOUNT}\n"
             f"Expiración: {EXPIRATION} minuto\n"
-            f"Fuerza: {float(fuerza):.2f}%\n"
+            f"Confirmaciones del patrón: {float(fuerza):.0f}/5\n"
             f"Estrategia: {tipo}\n"
             f"ID: {id_op}"
         )
@@ -1103,7 +1094,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
         tg(
             f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
             f"Dirección solicitada: {direccion.upper()}\n"
-            f"Fuerza: {float(fuerza):.2f}%\n"
+            f"Confirmaciones del patrón: {float(fuerza):.0f}/5\n"
             f"Motivo devuelto: {rejection_reason[:250]}"
         )
         return False
@@ -1122,9 +1113,9 @@ def run():
         mongo_connect()
 
     logging.info(
-        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, estrategia OHLC sin indicadores, umbral base %.1f%%, aprendizaje sombra, PRACTICE, "
+        "Bot listo: GBPUSD-OTC, EURUSD-OTC, GBPJPY-OTC, EURCHF-OTC y EURGBP-OTC; M1, estrategia por estructura OHLC, continuidad/reversión y filtro de zonas, PRACTICE, "
         "CALL/PUT sin inversión, TURBO verificado en vivo y expiración %s minuto.",
-        MIN_FORCE, EXPIRATION
+        EXPIRATION
     )
 
     while True:
@@ -1165,67 +1156,23 @@ def run():
                         save_candles(par, df)
                         last_epoch = candle_epoch(df.iloc[-1])
 
-                        # Aprendizaje en sombra: registra y resuelve simulaciones sin enviar órdenes.
-                        if mongo_db is not None:
-                            try:
-                                resolved_count = resolve_shadow_candidates(mongo_db, par, df)
-                                shadow_signal = get_reversal_signal(df, min_force_pct=55.0)
-                            except Exception:
-                                logging.exception("Error actualizando aprendizaje en sombra para %s.", par)
-                                shadow_signal = None
-                                resolved_count = 0
-                            if shadow_signal:
-                                shadow_direction, shadow_force, _shadow_name = shadow_signal
-                                last_row = df.iloc[-1]
-                                features = get_reversal_diagnostics(df, min_force_pct=55.0) or {}
-                                try:
-                                    record_shadow_candidates(
-                                        mongo_db, par, last_epoch, shadow_direction,
-                                        float(shadow_force), float(last_row["close"]), features
-                                    )
-                                except Exception:
-                                    logging.exception("No se pudo guardar simulación sombra para %s.", par)
-                            if resolved_count:
-                                logging.info("APRENDIZAJE | %s simulaciones virtuales resueltas para %s.", resolved_count, par)
-                            try:
-                                learning_report = recommend_threshold(mongo_db)
-                                logging.info(
-                                    "APRENDIZAJE SOMBRA | par=%s | umbral_original=%.1f%% | "
-                                    "propuesta=%.1f%% | muestras=%s | validado=%s | motivo=%s",
-                                    par, MIN_FORCE, float(learning_report.get("threshold", MIN_FORCE)),
-                                    learning_report.get("samples", 0), learning_report.get("ready", False),
-                                    learning_report.get("reason", "sin datos")
-                                )
-                            except Exception:
-                                logging.exception("No se pudo generar el informe estadístico para %s.", par)
+                        # El antiguo aprendizaje por umbrales porcentuales queda fuera
+                        # de la decisión operativa. La estrategia actual decide por
+                        # estructura OHLC, patrones y distancia a zonas testeadas.
 
-                        active_threshold = MIN_FORCE
-                        if mongo_db is not None and ADAPTIVE_LIVE_ENABLED:
-                            try:
-                                active_threshold = get_live_threshold(mongo_db, enabled=True)
-                                proposal = recommend_threshold(mongo_db)
-                                logging.info(
-                                    "APRENDIZAJE | umbral_original=%.1f | umbral_propuesto=%.1f | listo=%s | muestras=%s | motivo=%s",
-                                    MIN_FORCE, active_threshold, proposal.get("ready"),
-                                    proposal.get("samples"), proposal.get("reason")
-                                )
-                            except Exception:
-                                logging.exception("No se pudo calcular umbral adaptativo; se conserva %.1f%%.", MIN_FORCE)
-                                active_threshold = MIN_FORCE
                         logging.info(
                             "ANÁLISIS M1 | par=%s | velas_cerradas=%s | última_vela=%s",
                             par, len(df), last_epoch
                         )
 
-                        resultado = get_reversal_signal(df, min_force_pct=active_threshold)
+                        resultado = get_reversal_signal(df)
                         if not resultado:
                             diagnostico = get_reversal_diagnostics(df) or {}
                             razones = diagnostico.get("reasons", [])
                             logging.info(
-                                "SIN SEÑAL | %s | fuerza=%.2f%% | color_ultima=%s | "
+                                "SIN SEÑAL | %s | patrón sin confirmación | color_ultima=%s | "
                                 "color_anterior=%s | motivos=%s",
                                 par,
-                                float(diagnostico.get("force_pct", 0.0)),
                                 diagnostico.get("last_color"),
                                 diagnostico.get("previous_color"),
                                 " ; ".join(str(x) for x in razones) or "sin diagnóstico"
@@ -1233,16 +1180,9 @@ def run():
                             continue
 
                         direccion_senal, fuerza_real, tipo = resultado
-                        fuerza_real = float(fuerza_real)
-                        if fuerza_real < active_threshold:
-                            logging.info(
-                                "SEÑAL DESCARTADA POR FUERZA | %s | %.2f%% < %.2f%%",
-                                par, fuerza_real, active_threshold
-                            )
-                            continue
-
+                        fuerza_real = float(fuerza_real)  # puntuación descriptiva 1-5; no es porcentaje.
                         logging.info(
-                            "SEÑAL VÁLIDA DETECTADA | %s | %s | fuerza=%.2f%% | estrategia=%s",
+                            "SEÑAL VÁLIDA DETECTADA | %s | %s | confirmaciones=%s/5 | estrategia=%s",
                             par, direccion_senal.upper(), fuerza_real, tipo
                         )
                         candle_from = candle_epoch(df.iloc[-1])
@@ -1290,7 +1230,7 @@ def run():
                         ULTIMA_VELA = vela
 
                         logging.info(
-                            "Enviando orden M1 | %s | %s | fuerza=%.1f%%",
+                            "Enviando orden M1 | %s | %s | confirmaciones=%s/5",
                             par, direccion.upper(), fuerza_real
                         )
                         accepted = ejecutar(
