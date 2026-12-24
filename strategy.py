@@ -110,3 +110,4 @@ def get_reversal_diagnostics(df, pair_win_rate=None):
 def get_reversal_signal(df, pair_win_rate=None):
     """Retorna (call/put, body_pct, strategy) o None."""
     return analizar(df, pair_win_rate)["signal"]
+ 
