@@ -1,1 +1,5 @@
 psycopg2-binary>=2.9,<3
+pandas
+numpy
+requests
+psycopg2-binary>=2.9,<3
