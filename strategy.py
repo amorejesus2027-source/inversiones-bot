@@ -1,16 +1,14 @@
-"""Estrategia M1 basada en estructura OHLC, continuidad, reversión y zonas.
+"""Estrategia M1 basada en velas cerradas, estructura y zonas de reacción.
 
-No utiliza porcentajes, EMA, RSI ni indicadores externos para decidir entradas.
-Solo analiza velas cerradas. La puntuación devuelta es un contador de
-confirmaciones (1 a 5), no una probabilidad ni un porcentaje.
+No usa porcentajes, EMA ni RSI para decidir. Busca continuidad o reversión
+confirmada y bloquea entradas demasiado próximas a niveles testeados.
 """
 from __future__ import annotations
-
 from statistics import median
 import math
 
-STRATEGY_NAME = "ESTRUCTURA OHLC: CONTINUIDAD, REVERSIÓN Y ZONAS"
-LOOKBACK_ZONES = 24
+STRATEGY_NAME = "VELAS M1: CONTINUIDAD, REVERSIÓN Y FILTRO DE ZONAS"
+LOOKBACK_ZONES = 36
 
 
 def _num(row, key):
@@ -26,26 +24,23 @@ def _candle(row):
         raise ValueError("Vela OHLC inconsistente")
     rng = h - l
     body = abs(c - o)
-    upper = h - max(o, c)
-    lower = min(o, c) - l
+    upper, lower = h - max(o, c), min(o, c) - l
     color = "bull" if c > o else "bear" if c < o else "doji"
-    return {"open": o, "high": h, "low": l, "close": c,
-            "range": rng, "body": body, "upper": upper,
-            "lower": lower, "color": color}
+    return {"open": o, "high": h, "low": l, "close": c, "range": rng,
+            "body": body, "upper": upper, "lower": lower, "color": color}
 
 
 def _zone_levels(rows):
-    """Local swing highs/lows; the last two candles are excluded from zones."""
-    history = rows[-(LOOKBACK_ZONES + 2):-2]
+    history = rows[-(LOOKBACK_ZONES + 3):-1]
     highs, lows = [], []
     for i in range(2, len(history) - 2):
-        current = history[i]
-        neighbors = history[i - 2:i] + history[i + 1:i + 3]
-        if all(current["high"] >= x["high"] for x in neighbors):
-            highs.append(current["high"])
-        if all(current["low"] <= x["low"] for x in neighbors):
-            lows.append(current["low"])
-    # Fallback to recent extremes if the history has no confirmed local pivots.
+        cur = history[i]
+        around = history[i-2:i] + history[i+1:i+3]
+        if all(cur["high"] >= x["high"] for x in around):
+            highs.append(cur["high"])
+        if all(cur["low"] <= x["low"] for x in around):
+            lows.append(cur["low"])
+    # Extremos recientes como respaldo si no hay pivotes claros.
     if not highs and history:
         highs.append(max(x["high"] for x in history))
     if not lows and history:
@@ -54,129 +49,103 @@ def _zone_levels(rows):
 
 
 def _analyze(df):
-    result = {
-        "signal": None, "score": 0, "force_pct": 0.0,
-        "reasons": [], "last_color": None, "previous_color": None,
-        "pattern": None, "near_zone": False, "nearest_zone": None,
-        "zone_distance": None, "zone_buffer": None,
-        "strategy": STRATEGY_NAME,
-    }
-    if df is None or len(df) < 10:
-        result["reasons"].append("Se necesitan al menos 10 velas M1 cerradas para evaluar estructura y zonas.")
-        return result
+    out = {"signal": None, "score": 0, "force_pct": 0.0, "reasons": [],
+           "last_color": None, "previous_color": None, "pattern": None,
+           "near_zone": False, "nearest_zone": None, "zone_distance": None,
+           "zone_buffer": None, "strategy": STRATEGY_NAME}
+    if df is None or len(df) < 12:
+        out["reasons"].append("Se necesitan al menos 12 velas M1 cerradas para leer estructura y zonas.")
+        return out
     try:
-        rows = [_candle(row) for _, row in df.iterrows()]
-        last, prev, prev2 = rows[-1], rows[-2], rows[-3]
+        rows = [_candle(r) for _, r in df.iterrows()]
     except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        result["reasons"].append(f"Datos OHLC incompletos o inválidos: {exc}")
-        return result
+        out["reasons"].append(f"Datos OHLC inválidos: {exc}")
+        return out
 
-    if last["range"] <= 0 or last["color"] == "doji":
-        result["reasons"].append("La última vela cerrada no tiene dirección clara.")
-        return result
+    a, b, c, d = rows[-1], rows[-2], rows[-3], rows[-4]
+    out["last_color"], out["previous_color"] = a["color"], b["color"]
+    if a["range"] <= 0 or a["color"] == "doji":
+        out["reasons"].append("La última vela cerrada no tiene dirección clara.")
+        return out
 
-    # Calculate a descriptive score only; it is never compared to a threshold.
-    score = 1
-    if last["body"] > prev["body"]:
-        score += 1
-    if last["color"] == "bull" and last["close"] > prev["close"]:
-        score += 1
-    elif last["color"] == "bear" and last["close"] < prev["close"]:
-        score += 1
-    result["score"] = min(score, 5)
-    result["force_pct"] = 0.0  # Compatibility only; no percentage is calculated or used.
-    result["last_color"] = last["color"]
-    result["previous_color"] = prev["color"]
-
-    # Zone proximity filter: avoid opening directly into a recently tested level.
-    recent_ranges = [x["range"] for x in rows[-12:-2] if x["range"] > 0]
-    typical_range = median(recent_ranges) if recent_ranges else last["range"]
-    zone_buffer = max(typical_range * 0.35, last["range"] * 0.20)
+    recent_ranges = [x["range"] for x in rows[-14:-2] if x["range"] > 0]
+    typical = median(recent_ranges) if recent_ranges else a["range"]
+    # Zona de seguridad basada en el rango normal de velas, no en porcentaje.
+    buffer = max(typical * 0.55, a["range"] * 0.35)
     highs, lows = _zone_levels(rows)
-    levels = [(x, "resistencia") for x in highs] + [(x, "soporte") for x in lows]
+    levels = [(v, "resistencia") for v in highs] + [(v, "soporte") for v in lows]
     if levels:
-        nearest_level, nearest_kind = min(levels, key=lambda item: abs(last["close"] - item[0]))
-        distance = abs(last["close"] - nearest_level)
-        result.update({"nearest_zone": {"price": nearest_level, "type": nearest_kind},
-                       "zone_distance": distance, "zone_buffer": zone_buffer})
-        if distance <= zone_buffer:
-            result["near_zone"] = True
-            result["reasons"].append(
-                f"Entrada bloqueada: precio cerca de zona de {nearest_kind} recientemente testeada."
+        level, kind = min(levels, key=lambda x: abs(a["close"] - x[0]))
+        distance = abs(a["close"] - level)
+        out.update(nearest_zone={"price": level, "type": kind},
+                   zone_distance=distance, zone_buffer=buffer)
+        if distance <= buffer:
+            out["near_zone"] = True
+            out["reasons"].append(
+                f"Entrada bloqueada: precio a {distance:.6g} de una zona de {kind} testeada; margen requerido {buffer:.6g}."
             )
-            return result
+            return out
 
-    # Reversal patterns: engulfing candle or strong rejection wick with a close
-    # back through the previous candle's midpoint.
-    bullish_engulf = (
-        prev["color"] == "bear" and last["color"] == "bull"
-        and last["open"] <= prev["close"] and last["close"] >= prev["open"]
-    )
-    bearish_engulf = (
-        prev["color"] == "bull" and last["color"] == "bear"
-        and last["open"] >= prev["close"] and last["close"] <= prev["open"]
-    )
-    midpoint = (last["high"] + last["low"]) / 2.0
-    bullish_rejection = (
-        last["color"] == "bull" and last["lower"] > max(last["body"], typical_range * 0.35)
-        and last["close"] > midpoint and last["close"] > prev["close"]
-    )
-    bearish_rejection = (
-        last["color"] == "bear" and last["upper"] > max(last["body"], typical_range * 0.35)
-        and last["close"] < midpoint and last["close"] < prev["close"]
-    )
+    # Evitar entrar tarde: si el impulso ya recorrió varias velas y la última
+    # pierde cuerpo o deja una mecha contraria marcada, no perseguir el precio.
+    bull_run = all(x["color"] == "bull" for x in (b, c, d)) and b["close"] > c["close"] > d["close"]
+    bear_run = all(x["color"] == "bear" for x in (b, c, d)) and b["close"] < c["close"] < d["close"]
+    exhaustion_up = bull_run and (a["body"] < b["body"] or a["upper"] > a["body"])
+    exhaustion_down = bear_run and (a["body"] < b["body"] or a["lower"] > a["body"])
 
-    if bullish_engulf or bullish_rejection:
-        result["signal"] = ("call", result["score"], STRATEGY_NAME + " | REVERSIÓN ALCISTA")
-        result["pattern"] = "reversión alcista por envolvente" if bullish_engulf else "reversión alcista por rechazo"
-        return result
-    if bearish_engulf or bearish_rejection:
-        result["signal"] = ("put", result["score"], STRATEGY_NAME + " | REVERSIÓN BAJISTA")
-        result["pattern"] = "reversión bajista por envolvente" if bearish_engulf else "reversión bajista por rechazo"
-        return result
+    # Reversion requiere cambio de color y cierre que recupere/cruce el cuerpo
+    # anterior, o rechazo claro acompañado de cierre favorable.
+    bull_engulf = b["color"] == "bear" and a["color"] == "bull" and a["open"] <= b["close"] and a["close"] >= b["open"]
+    bear_engulf = b["color"] == "bull" and a["color"] == "bear" and a["open"] >= b["close"] and a["close"] <= b["open"]
+    bull_reject = (a["color"] == "bull" and a["lower"] > max(a["body"], typical * 0.45)
+                   and a["close"] > (a["high"] + a["low"]) / 2 and a["close"] > b["close"]
+                   and b["color"] == "bear")
+    bear_reject = (a["color"] == "bear" and a["upper"] > max(a["body"], typical * 0.45)
+                   and a["close"] < (a["high"] + a["low"]) / 2 and a["close"] < b["close"]
+                   and b["color"] == "bull")
 
-    # Continuation: directional sequence plus a fresh close beyond the prior
-    # candle's extreme, or three progressively closing candles in one direction.
-    bullish_break = (
-        last["color"] == "bull" and prev["color"] == "bull"
-        and last["close"] > prev["high"]
-        and last["close"] > last["open"]
-        and last["upper"] < last["body"]
-    )
-    bearish_break = (
-        last["color"] == "bear" and prev["color"] == "bear"
-        and last["close"] < prev["low"]
-        and last["close"] < last["open"]
-        and last["lower"] < last["body"]
-    )
-    bullish_sequence = (
-        last["color"] == prev["color"] == prev2["color"] == "bull"
-        and last["close"] > prev["close"] > prev2["close"]
-        and last["body"] >= prev["body"]
-    )
-    bearish_sequence = (
-        last["color"] == prev["color"] == prev2["color"] == "bear"
-        and last["close"] < prev["close"] < prev2["close"]
-        and last["body"] >= prev["body"]
-    )
-    if bullish_break or bullish_sequence:
-        result["signal"] = ("call", min(5, result["score"] + 1), STRATEGY_NAME + " | CONTINUIDAD ALCISTA")
-        result["pattern"] = "ruptura y continuidad alcista" if bullish_break else "secuencia alcista"
-        return result
-    if bearish_break or bearish_sequence:
-        result["signal"] = ("put", min(5, result["score"] + 1), STRATEGY_NAME + " | CONTINUIDAD BAJISTA")
-        result["pattern"] = "ruptura y continuidad bajista" if bearish_break else "secuencia bajista"
-        return result
+    # Continuidad: dos velas a favor y ruptura del extremo anterior, o tres
+    # cierres progresivos sin señal visible de agotamiento.
+    bull_break = (a["color"] == b["color"] == "bull" and a["close"] > b["high"]
+                  and a["body"] >= b["body"] and a["upper"] < a["body"])
+    bear_break = (a["color"] == b["color"] == "bear" and a["close"] < b["low"]
+                  and a["body"] >= b["body"] and a["lower"] < a["body"])
+    bull_sequence = (a["color"] == b["color"] == c["color"] == "bull"
+                     and a["close"] > b["close"] > c["close"] and not exhaustion_up)
+    bear_sequence = (a["color"] == b["color"] == c["color"] == "bear"
+                     and a["close"] < b["close"] < c["close"] and not exhaustion_down)
 
-    result["reasons"].append("Las velas anteriores no confirman continuidad ni un patrón claro de reversión.")
-    return result
+    # Reversión tiene prioridad solo cuando existe cambio confirmado; si el
+    # movimiento previo continúa acelerando, no se toma un rechazo aislado.
+    if (bull_engulf or bull_reject) and not bear_run:
+        out.update(signal=("call", 4, STRATEGY_NAME + " | REVERSIÓN ALCISTA"),
+                   score=4, pattern="envolvente alcista" if bull_engulf else "rechazo alcista confirmado")
+        return out
+    if (bear_engulf or bear_reject) and not bull_run:
+        out.update(signal=("put", 4, STRATEGY_NAME + " | REVERSIÓN BAJISTA"),
+                   score=4, pattern="envolvente bajista" if bear_engulf else "rechazo bajista confirmado")
+        return out
+    if bull_break or bull_sequence:
+        out.update(signal=("call", 4, STRATEGY_NAME + " | CONTINUIDAD ALCISTA"),
+                   score=4, pattern="ruptura alcista" if bull_break else "secuencia alcista")
+        return out
+    if bear_break or bear_sequence:
+        out.update(signal=("put", 4, STRATEGY_NAME + " | CONTINUIDAD BAJISTA"),
+                   score=4, pattern="ruptura bajista" if bear_break else "secuencia bajista")
+        return out
+
+    if exhaustion_up or exhaustion_down:
+        out["reasons"].append("Posible agotamiento del impulso, pero todavía no hay confirmación de reversión.")
+    else:
+        out["reasons"].append("Las velas cerradas no confirman continuidad ni reversión; se espera otra oportunidad.")
+    return out
 
 
 def get_reversal_diagnostics(df, min_force_pct=None):
-    """Compatibilidad con bot.py antiguo; min_force_pct se ignora deliberadamente."""
+    """Compatibilidad con bot.py; min_force_pct se ignora deliberadamente."""
     return _analyze(df)
 
 
 def get_reversal_signal(df, min_force_pct=None):
-    """Devuelve (call/put, puntuación descriptiva 1-5, estrategia) o None."""
+    """Devuelve (call/put, puntuación descriptiva, estrategia) o None."""
     return _analyze(df)["signal"]
