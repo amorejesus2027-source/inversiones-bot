@@ -14,6 +14,12 @@ from iqoptionapi.stable_api import IQ_Option
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
 
+# Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
+try:
+    import redis
+except ImportError:
+    redis = None
+
 # PostgreSQL is optional: a database outage must not stop the trading loop.
 try:
     import psycopg2
@@ -31,6 +37,7 @@ logging.basicConfig(
 EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = os.getenv("DATABASE_URL")
+REDIS_URL = os.getenv("REDIS_URL")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -72,6 +79,75 @@ db_conn = None
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
+redis_client = None
+REDIS_ENABLED = bool(REDIS_URL)
+REDIS_LAST_ATTEMPT = 0.0
+
+
+def redis_connect():
+    """Connect to Railway Redis. If REDIS_URL is configured, fail closed on errors."""
+    global redis_client, REDIS_LAST_ATTEMPT
+    if not REDIS_URL:
+        return False
+    if time.time() - REDIS_LAST_ATTEMPT < 15:
+        return redis_client is not None
+    REDIS_LAST_ATTEMPT = time.time()
+    if redis is None:
+        logging.error(
+            "REDIS_URL está configurada, pero falta la dependencia 'redis'. "
+            "Agrega redis>=5,<7 a requirements.txt."
+        )
+        redis_client = None
+        return False
+    try:
+        client = redis.Redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            health_check_interval=30,
+        )
+        client.ping()
+        redis_client = client
+        logging.info("Redis conectado y verificado mediante PING.")
+        return True
+    except Exception:
+        redis_client = None
+        logging.exception("No se pudo conectar a Railway Redis.")
+        return False
+
+
+def claim_signal_once(signal_key):
+    """Atomically reserve a signal so two processes/restarts cannot buy it twice."""
+    if signal_key in PROCESSED_SIGNAL_KEYS:
+        return False
+
+    if REDIS_URL:
+        if redis_client is None:
+            logging.error(
+                "Compra bloqueada: REDIS_URL está configurada, pero Redis no está conectado."
+            )
+            return False
+        try:
+            # A day-long TTL preserves idempotency across Worker restarts.
+            claimed = redis_client.set(
+                "iqbot:m1:signal:" + "|".join(map(str, signal_key)),
+                "claimed",
+                nx=True,
+                ex=86400,
+            )
+            if not claimed:
+                logging.info("Señal ya reservada en Redis; se omite: %s", signal_key)
+                PROCESSED_SIGNAL_KEYS.add(signal_key)
+                return False
+        except Exception:
+            logging.exception(
+                "Compra bloqueada: no se pudo reservar la señal en Redis."
+            )
+            return False
+
+    PROCESSED_SIGNAL_KEYS.add(signal_key)
+    return True
 
 
 def telegram_worker():
@@ -858,6 +934,8 @@ def run():
     start_telegram()
     connect()
     init_database()
+    if REDIS_URL:
+        redis_connect()
 
     logging.info(
         "Bot listo: mercado normal, M1, fuerza mínima %.1f%%, PRACTICE, "
@@ -868,6 +946,8 @@ def run():
     while True:
         try:
             maybe_send_daily_statistics()
+            if REDIS_URL and redis_client is None:
+                redis_connect()
             server_time = int(iq.get_server_timestamp())
             segundos = server_time % 60
             vela = server_time // 60
@@ -938,7 +1018,6 @@ def run():
                             continue
 
                         save_signal(par, df, direccion_senal, fuerza_real, tipo)
-                        PROCESSED_SIGNAL_KEYS.add(key)
 
                         current_time = int(iq.get_server_timestamp())
                         if current_time // 60 != vela:
@@ -966,6 +1045,11 @@ def run():
                                 "La señal venció durante la consulta TURBO: %s", key
                             )
                             break
+
+                        # Atomic Redis lock prevents duplicate purchases across restarts/replicas.
+                        if not claim_signal_once(key):
+                            logging.info("Señal no ejecutada por bloqueo de duplicados: %s", key)
+                            continue
 
                         direccion = direccion_senal.lower()  # Sin inversión.
                         SEÑAL = (par, direccion_senal, fuerza_real, tipo, df, key)
@@ -1019,6 +1103,8 @@ def run():
             except Exception:
                 logging.exception("No se pudo restablecer IQ Option.")
                 time.sleep(5)
+            if REDIS_URL and redis_client is None:
+                redis_connect()
 
 
 if __name__ == "__main__":
