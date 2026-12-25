@@ -1,34 +1,30 @@
-"""Estrategia OTC M1: continuidad de 5 velas con filtro de zona de soporte.
+"""Estrategia adaptativa OHLC para IQ Option OTC M1.
 
-- La señal se decide con las 5 velas M1 cerradas más recientes.
-- La zona de soporte se calcula con hasta 100 velas cerradas anteriores.
-- CALL requiere toque/reacción alcista en soporte; PUT conserva el filtro
-  original de continuidad bajista.
-- No usa indicadores clásicos. force_pct/confidence es un índice interno,
-  NO una probabilidad de acierto ni una garantía de resultado.
+Evalúa exclusivamente velas M1 cerradas y selecciona entre varias lógicas:
+1) IMPULSO: continuidad con cuerpo dominante y presión reciente.
+2) RETROCESO: tendencia previa, pausa/corrección y vela de reanudación.
+3) RECHAZO_ZONA: rechazo confirmado en soporte/resistencia reciente.
+4) RUPTURA: cierre claro fuera del rango de las velas previas.
 
-Interfaz compatible con bot.py:
-    get_reversal_signal(df) -> ("call"/"put", fuerza, nombre) o None
-    get_reversal_diagnostics(df) -> dict
+No usa indicadores clásicos ni datos de la vela en formación. Si dos lógicas
+fuertes discrepan, o ninguna supera los umbrales, no emite señal.
+
+API compatible con bot.py:
+  get_reversal_signal(df, min_force_pct=None, config=None)
+  get_reversal_diagnostics(df, min_force_pct=None, config=None)
+
+El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 """
+from statistics import median
 
-WEIGHTS = (1.0, 1.0, 1.25, 1.5, 2.0)
-MIN_DIRECTIONAL_CANDLES = 3
-MIN_SCORE = 0.18
-MIN_NET_PROGRESS = 0.08
-MAX_OPPOSITE_WICK_RATIO = 0.65
-MIN_LAST_BODY_RATIO = 0.12
-
-# Parámetros de la zona de soporte
-SUPPORT_LOOKBACK = 100       # velas cerradas examinadas para localizar soporte
-SUPPORT_MIN_TOUCHES = 2      # mínimos independientes próximos entre sí
-SUPPORT_PIVOT_SIDE = 2       # pivote: 2 velas a cada lado
-SUPPORT_TOLERANCE_FACTOR = 0.40  # tolerancia basada en rango mediano de vela
-SUPPORT_MAX_WIDTH_FACTOR = 1.20  # ancho máximo de zona vs rango mediano
-SUPPORT_RECENT_BARS = 5      # la reacción debe ocurrir en las últimas 5 velas
+MIN_CANDLES = 12
+DEFAULT_MIN_SCORE = 58.0
+DEFAULT_MIN_MARGIN = 8.0
+DEFAULT_MIN_BODY_RATIO = 0.42
+DEFAULT_ZONE_LOOKBACK = 40
 
 
-def _number(row, key):
+def _num(row, key):
     try:
         value = float(row[key])
         return value if value == value else 0.0
@@ -37,273 +33,188 @@ def _number(row, key):
 
 
 def _candle(row):
-    o = _number(row, "open")
-    h = _number(row, "high")
-    low = _number(row, "low")
-    c = _number(row, "close")
+    o, h, low, c = (_num(row, k) for k in ("open", "high", "low", "close"))
     rng = max(0.0, h - low)
     body = abs(c - o)
     upper = max(0.0, h - max(o, c))
     lower = max(0.0, min(o, c) - low)
-    direction = 1 if c > o else (-1 if c < o else 0)
     return {
         "open": o, "high": h, "low": low, "close": c,
-        "range": rng, "body": body, "upper": upper,
-        "lower": lower, "direction": direction,
-        "body_pct": body / rng if rng > 0 else 0.0,
+        "range": rng, "body": body, "body_ratio": body / rng if rng else 0.0,
+        "upper": upper, "lower": lower,
+        "upper_ratio": upper / rng if rng else 0.0,
+        "lower_ratio": lower / rng if rng else 0.0,
+        "direction": 1 if c > o else (-1 if c < o else 0),
     }
 
 
-def _find_support_zone(df, config=None):
-    """Calcula una zona por agrupación de mínimos/pivotes; devuelve dict o None."""
-    config = config or {}
-    lookback = int(config.get("support_lookback", SUPPORT_LOOKBACK))
-    pivot_side = SUPPORT_PIVOT_SIDE
-    min_touches = int(config.get("support_min_touches", SUPPORT_MIN_TOUCHES))
-    tolerance_factor = float(config.get("support_tolerance_factor", SUPPORT_TOLERANCE_FACTOR))
-    recent_bars = int(config.get("support_recent_bars", SUPPORT_RECENT_BARS))
-    empty = {
-        "support_found": False, "support_low": None, "support_high": None,
-        "support_touches": 0, "support_recent_touch": False,
-        "support_reaction": False,
-    }
-    if df is None or len(df) < max(15, pivot_side * 2 + 5):
-        return empty
+def _zone_levels(candles, lookback):
+    """Niveles aproximados con extremos cerrados anteriores, sin usar la vela actual."""
+    prior = candles[-(lookback + 1):-1]
+    if len(prior) < 8:
+        return None, None, 0.0
+    ranges = [x["range"] for x in prior if x["range"] > 0]
+    if not ranges:
+        return None, None, 0.0
+    typical = median(ranges)
+    # Agrupa extremos cercanos a los mínimos/máximos recientes.
+    lows = sorted(x["low"] for x in prior)
+    highs = sorted(x["high"] for x in prior)
+    support = median(lows[:max(2, min(4, len(lows) // 5))])
+    resistance = median(highs[-max(2, min(4, len(highs) // 5)):])
+    return support, resistance, typical
 
-    # df contiene velas cerradas. Se usa una ventana amplia para el contexto,
-    # independiente de las cinco velas usadas para decidir la dirección.
-    data = df.tail(lookback).reset_index(drop=True)
-    candles = [_candle(row) for _, row in data.iterrows()]
-    valid_ranges = [c["range"] for c in candles if c["range"] > 0]
-    if len(valid_ranges) < 10:
-        return empty
-    sorted_ranges = sorted(valid_ranges)
-    median_range = sorted_ranges[len(sorted_ranges) // 2]
-    if median_range <= 0:
-        return empty
 
-    tolerance = median_range * tolerance_factor
-    max_width = median_range * SUPPORT_MAX_WIDTH_FACTOR
-    pivots = []
-    side = pivot_side
+def _candidate(name, direction, score, reason):
+    return {"logic": name, "direction": direction, "score": round(max(0.0, min(100.0, score)), 1), "reason": reason}
 
-    # Un mínimo pivotante debe ser menor/igual que los mínimos vecinos.
-    # Se excluyen las últimas dos velas porque aún no tienen vecinos futuros
-    # suficientes para validar un pivote.
-    for i in range(side, len(candles) - side):
-        low = candles[i]["low"]
-        if low <= 0:
-            continue
-        left = [candles[j]["low"] for j in range(i - side, i)]
-        right = [candles[j]["low"] for j in range(i + 1, i + side + 1)]
-        if all(low <= x for x in left + right):
-            pivots.append((i, low))
 
-    if len(pivots) < min_touches:
-        return empty
+def _evaluate(candles, config):
+    last = candles[-1]
+    prev = candles[-2]
+    prior5 = candles[-6:-1]
+    prior3 = candles[-4:-1]
+    candidates = []
+    details = {}
 
-    # Agrupa pivotes cercanos. El grupo más reciente con mayor número de
-    # reacciones tiene prioridad; no se usa un precio fijo predefinido.
-    clusters = []
-    for idx, price in pivots:
-        placed = False
-        for cluster in clusters:
-            center = sum(p for _, p in cluster) / len(cluster)
-            if abs(price - center) <= tolerance:
-                candidate_prices = [p for _, p in cluster] + [price]
-                if max(candidate_prices) - min(candidate_prices) <= max_width:
-                    cluster.append((idx, price))
-                    placed = True
-                    break
-        if not placed:
-            clusters.append([(idx, price)])
+    # 1) IMPULSO: continuidad con la vela recién cerrada.
+    recent = candles[-5:]
+    signed = sum(x["direction"] * (0.5 + x["body_ratio"]) for x in recent)
+    trend_dir = 1 if signed > 0 else -1
+    aligned = [x for x in recent if x["direction"] == trend_dir]
+    alignment = len(aligned) / len(recent)
+    avg_body = sum(x["body"] for x in recent[:-1]) / max(1, len(recent) - 1)
+    expansion = last["body"] / avg_body if avg_body > 0 else 0.0
+    if last["direction"] == trend_dir and last["body_ratio"] >= 0.50 and alignment >= 0.60:
+        score = 48 + alignment * 24 + min(12, max(0, expansion - 1) * 8) + last["body_ratio"] * 10
+        candidates.append(_candidate("IMPULSO", "call" if trend_dir > 0 else "put", score,
+                                      "Vela cerrada amplia a favor de la presión reciente."))
 
-    eligible = [c for c in clusters if len(c) >= min_touches]
-    if not eligible:
-        return empty
+    # 2) RETROCESO: impulso de fondo, pequeña corrección y reanudación confirmada.
+    prior_dir = 1 if sum(x["direction"] for x in prior5) > 0 else -1
+    counter = [x for x in prior3 if x["direction"] == -prior_dir]
+    prev_body_median = median([x["body"] for x in prior5]) if prior5 else 0.0
+    correction_small = (not counter) or all(x["body"] <= max(prev_body_median * 1.15, 1e-12) for x in counter)
+    resumed = last["direction"] == prior_dir and last["body_ratio"] >= 0.38
+    if prior_dir and resumed and correction_small and len([x for x in prior5 if x["direction"] == prior_dir]) >= 3:
+        score = 55 + last["body_ratio"] * 18 + (8 if prev["direction"] == -prior_dir else 0)
+        candidates.append(_candidate("RETROCESO_Y_REANUDACION", "call" if prior_dir > 0 else "put", score,
+                                      "La tendencia previa se reanuda después de una pausa/corrección."))
 
-    # Prioriza número de toques y, en empate, el grupo más reciente.
-    cluster = max(eligible, key=lambda c: (len(c), max(i for i, _ in c)))
-    prices = [p for _, p in cluster]
-    zone_low = min(prices) - tolerance * 0.25
-    zone_high = max(prices) + tolerance * 0.75
+    # 3) RECHAZO_ZONA: mecha dominante en nivel reciente y cierre alejándose de la zona.
+    support, resistance, typical = _zone_levels(candles, int(config.get("zone_lookback", DEFAULT_ZONE_LOOKBACK)))
+    tolerance = typical * float(config.get("zone_tolerance_factor", 0.35)) if typical else 0.0
+    near_support = support is not None and last["low"] <= support + tolerance and last["close"] > support
+    near_resistance = resistance is not None and last["high"] >= resistance - tolerance and last["close"] < resistance
+    if near_support and last["direction"] > 0 and last["lower_ratio"] >= 0.35:
+        score = 54 + last["lower_ratio"] * 25 + last["body_ratio"] * 12
+        candidates.append(_candidate("RECHAZO_EN_SOPORTE", "call", score,
+                                      "Mecha inferior y cierre alcista cerca del soporte reciente."))
+    if near_resistance and last["direction"] < 0 and last["upper_ratio"] >= 0.35:
+        score = 54 + last["upper_ratio"] * 25 + last["body_ratio"] * 12
+        candidates.append(_candidate("RECHAZO_EN_RESISTENCIA", "put", score,
+                                      "Mecha superior y cierre bajista cerca de la resistencia reciente."))
 
-    # ¿Alguna de las últimas velas ha entrado en la zona y ha cerrado alcista?
-    recent = candles[-recent_bars:]
-    recent_touch = False
-    bullish_reaction = False
-    for c in recent:
-        touched = c["low"] <= zone_high and c["high"] >= zone_low
-        if touched:
-            recent_touch = True
-            # Reacción alcista: vela verde que cierra por encima de su apertura
-            # y termina dentro/por encima de la zona, no debajo de su límite.
-            if c["direction"] > 0 and c["close"] >= zone_low:
-                bullish_reaction = True
+    # 4) RUPTURA: cierre fuera del máximo/mínimo de las 10 velas anteriores.
+    breakout_window = candles[-11:-1]
+    if len(breakout_window) >= 8:
+        prior_high = max(x["high"] for x in breakout_window)
+        prior_low = min(x["low"] for x in breakout_window)
+        if last["close"] > prior_high and last["direction"] > 0 and last["body_ratio"] >= 0.55:
+            score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] > prev["high"] else 0)
+            candidates.append(_candidate("RUPTURA_ALCISTA", "call", score,
+                                          "Cierre alcista por encima del rango previo."))
+        if last["close"] < prior_low and last["direction"] < 0 and last["body_ratio"] >= 0.55:
+            score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] < prev["low"] else 0)
+            candidates.append(_candidate("RUPTURA_BAJISTA", "put", score,
+                                          "Cierre bajista por debajo del rango previo."))
 
-    return {
-        "support_found": True,
-        "support_low": zone_low,
-        "support_high": zone_high,
-        "support_touches": len(cluster),
-        "support_recent_touch": recent_touch,
-        "support_reaction": bullish_reaction,
-    }
+    details.update({
+        "support_level": support, "resistance_level": resistance,
+        "last_body_ratio_pct": round(last["body_ratio"] * 100, 1),
+        "last_upper_wick_pct": round(last["upper_ratio"] * 100, 1),
+        "last_lower_wick_pct": round(last["lower_ratio"] * 100, 1),
+        "last_direction": "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI"),
+    })
+    return candidates, details
 
 
 def _analyze(df, config=None):
     config = config or {}
-    min_directional = int(config.get("min_directional_candles", MIN_DIRECTIONAL_CANDLES))
-    min_score = float(config.get("min_score", MIN_SCORE))
-    min_progress = float(config.get("min_net_progress", MIN_NET_PROGRESS))
-    max_wick = float(config.get("max_opposite_wick_ratio", MAX_OPPOSITE_WICK_RATIO))
-    min_body = float(config.get("min_last_body_ratio", MIN_LAST_BODY_RATIO))
-    min_force = float(config.get("min_force_pct", 0.0))
+    min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
+    min_margin = float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN))
+    min_body = float(config.get("adaptive_min_body_ratio", DEFAULT_MIN_BODY_RATIO))
     result = {
-        "signal": None,
-        "force_pct": 0.0,
-        "confidence": 0.0,
-        "score": 0.0,
-        "net_progress": 0.0,
-        "aligned_progress": 0.0,
-        "bullish_count": 0,
-        "bearish_count": 0,
-        "doji_count": 0,
-        "last_force_pct": 0.0,
-        "last_opposite_wick_pct": 0.0,
-        "exhaustion": False,
-        "reasons": [],
-        "last_color": None,
-        "previous_color": None,
-        "strategy": "CONTINUIDAD 5 VELAS + ZONA DE SOPORTE",
+        "signal": None, "force_pct": 0.0, "confidence": 0.0,
+        "strategy": "ADAPTATIVA OHLC M1", "selected_logic": None,
+        "candidates": [], "reasons": [], "exhaustion": False,
+        "bullish_count": 0, "bearish_count": 0, "doji_count": 0,
+        "last_force_pct": 0.0, "last_opposite_wick_pct": 0.0,
+        "score": 0.0, "net_progress": 0.0,
     }
-
-    if df is None or len(df) < 5:
-        result["reasons"].append(
-            "Se necesitan 5 velas M1 cerradas para decidir la entrada en la sexta."
-        )
+    if df is None or len(df) < max(MIN_CANDLES, 11):
+        result["reasons"].append(f"Se requieren al menos {max(MIN_CANDLES, 11)} velas M1 cerradas para evaluar contexto.")
         return result
-
-    # La zona se calcula con el histórico disponible; el impulso se calcula
-    # únicamente con las cinco velas más recientes, como en la versión anterior.
-    support = _find_support_zone(df, config)
-    result.update(support)
-
     try:
-        candles = [_candle(row) for _, row in df.tail(5).iterrows()]
+        candles = [_candle(row) for _, row in df.iterrows()]
     except Exception as exc:
-        result["reasons"].append(f"No se pudieron analizar las cinco velas: {exc}")
+        result["reasons"].append(f"No se pudieron leer las velas OHLC: {exc}")
+        return result
+    if any(x["range"] <= 0 for x in candles[-11:]):
+        result["reasons"].append("Hay velas recientes sin rango válido; no se genera señal.")
         return result
 
-    if any(c["range"] <= 0 for c in candles):
-        result["reasons"].append("Hay una vela sin rango válido; se evita operar con datos incompletos.")
-        return result
-
-    directions = [c["direction"] for c in candles]
-    bullish_count = directions.count(1)
-    bearish_count = directions.count(-1)
-    doji_count = directions.count(0)
-    result.update({
-        "bullish_count": bullish_count,
-        "bearish_count": bearish_count,
-        "doji_count": doji_count,
-        "last_color": "ALCISTA" if directions[-1] == 1 else ("BAJISTA" if directions[-1] == -1 else "DOJI"),
-        "previous_color": "ALCISTA" if directions[-2] == 1 else ("BAJISTA" if directions[-2] == -1 else "DOJI"),
-    })
-
-    if directions[-1] == 0:
-        result["reasons"].append("La quinta vela cerró en doji; no confirma dirección para la sexta.")
-        return result
-
-    weighted_pressure = 0.0
-    total_weight = sum(WEIGHTS)
-    total_range = sum(c["range"] for c in candles)
-    for candle, weight in zip(candles, WEIGHTS):
-        direction = candle["direction"]
-        if direction == 0:
-            continue
-        wick_against = candle["upper"] if direction > 0 else candle["lower"]
-        body_quality = candle["body"] / candle["range"]
-        rejection = wick_against / candle["range"]
-        contribution = direction * max(-1.0, min(1.0, body_quality - 0.35 * rejection))
-        weighted_pressure += weight * contribution
-
-    score = weighted_pressure / total_weight
-    net_progress = (candles[-1]["close"] - candles[0]["open"]) / total_range if total_range > 0 else 0.0
-    direction = 1 if score > 0 else -1
-    aligned_progress = net_progress * direction
-    directional_count = bullish_count if direction > 0 else bearish_count
+    recent5 = candles[-5:]
+    result["bullish_count"] = sum(x["direction"] > 0 for x in recent5)
+    result["bearish_count"] = sum(x["direction"] < 0 for x in recent5)
+    result["doji_count"] = sum(x["direction"] == 0 for x in recent5)
     last = candles[-1]
-    opposite_wick = last["upper"] if direction > 0 else last["lower"]
-    last_wick_ratio = opposite_wick / last["range"]
-    last_force = last["body_pct"] * 100.0
+    result["last_force_pct"] = round(last["body_ratio"] * 100, 1)
+    result["last_color"] = "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI")
 
-    previous_bodies = [c["body"] for c in candles[:-1]]
-    avg_previous_body = sum(previous_bodies) / len(previous_bodies)
-    avg_previous_range = sum(c["range"] for c in candles[:-1]) / 4.0
-    range_expansion = last["range"] / avg_previous_range if avg_previous_range > 0 else 0.0
-    body_deceleration = last["body"] / avg_previous_body if avg_previous_body > 0 else 1.0
-    exhaustion = (
-        (range_expansion >= 1.8 and last["body_pct"] < 0.55 and last_wick_ratio >= 0.25)
-        or (body_deceleration <= 0.45 and last_wick_ratio >= 0.35)
-    )
+    if last["direction"] == 0:
+        result["reasons"].append("La última vela cerró en doji; se espera otra vela cerrada.")
+        return result
+    if last["body_ratio"] < min_body:
+        result["reasons"].append(f"Cuerpo de la última vela {last['body_ratio']:.2f}; mínimo {min_body:.2f}.")
+        return result
 
-    confidence = max(0.0, min(100.0, abs(score) * 65.0 + max(0.0, aligned_progress) * 35.0))
-    result.update({
-        "force_pct": confidence,
-        "confidence": confidence,
-        "score": score,
-        "net_progress": net_progress,
-        "aligned_progress": aligned_progress,
-        "last_force_pct": last_force,
-        "last_opposite_wick_pct": last_wick_ratio * 100.0,
-        "range_expansion": range_expansion,
-        "body_deceleration": body_deceleration,
-        "exhaustion": exhaustion,
-    })
+    candidates, details = _evaluate(candles, config)
+    result.update(details)
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    result["candidates"] = candidates
+    if not candidates:
+        result["reasons"].append("Ninguna lógica adaptativa encontró una configuración confirmada.")
+        return result
 
-    if directional_count < min_directional:
-        result["reasons"].append(f"Solo {directional_count}/5 velas apoyan la dirección; se requieren al menos {min_directional}.")
-    if abs(score) < min_score:
-        result["reasons"].append("La presión ponderada de las cinco velas es débil o contradictoria.")
-    if aligned_progress < min_progress:
-        result["reasons"].append("El cierre de las cinco velas no muestra avance neto suficiente en esa dirección.")
-    if last_wick_ratio > max_wick:
-        result["reasons"].append("La última vela muestra una mecha de rechazo importante contra la dirección.")
-    if last["body_pct"] < min_body:
-        result["reasons"].append("La última vela tiene un cuerpo demasiado pequeño para confirmar el movimiento.")
-    if exhaustion:
-        result["reasons"].append("Posible agotamiento: expansión del rango o pérdida brusca de fuerza acompañada de rechazo contrario.")
+    best = candidates[0]
+    opposite = next((x for x in candidates[1:] if x["direction"] != best["direction"]), None)
+    margin = best["score"] - opposite["score"] if opposite else 100.0
+    result["score"] = best["score"]
+    result["force_pct"] = best["score"]
+    result["confidence"] = best["score"]
+    result["selected_logic"] = best["logic"]
+    result["strategy"] = best["logic"]
+    result["last_opposite_wick_pct"] = round((last["upper_ratio"] if best["direction"] == "call" else last["lower_ratio"]) * 100, 1)
+    result["net_progress"] = (last["close"] - candles[-5]["open"]) / max(sum(x["range"] for x in candles[-5:]), 1e-12)
 
-    # El filtro de soporte se aplica solo a CALL. PUT conserva la lógica previa.
-    # Si no hay soporte claro o no se observa toque + reacción alcista reciente,
-    # no se permite CALL aunque el impulso de las cinco velas sea positivo.
-    if direction > 0:
-        if not support["support_found"]:
-            result["reasons"].append("No se encontró una zona de soporte con al menos dos mínimos pivotantes cercanos.")
-        elif not support["support_recent_touch"]:
-            result["reasons"].append("El precio no ha tocado recientemente la zona de soporte detectada.")
-        elif not support["support_reaction"]:
-            result["reasons"].append("Hubo contacto con soporte, pero falta una vela de reacción alcista confirmada.")
+    if best["score"] < min_score:
+        result["reasons"].append(f"Mejor lógica {best['logic']} obtuvo {best['score']:.1f}; mínimo {min_score:.1f}.")
+        return result
+    if opposite and margin < min_margin:
+        result["reasons"].append(f"Hay conflicto entre lógicas CALL/PUT; diferencia {margin:.1f}, mínimo {min_margin:.1f}.")
+        return result
 
-    if confidence < min_force:
-        result["reasons"].append(f"Fuerza {confidence:.1f} inferior al umbral evolutivo {min_force:.1f}.")
-
-    if not result["reasons"]:
-        side = "call" if direction > 0 else "put"
-        label = "CALL EN REBOTE DE SOPORTE" if direction > 0 else "CONTINUIDAD BAJISTA"
-        result["signal"] = (side, confidence, f"{label} | 5 velas + filtro de agotamiento")
-
+    result["signal"] = (best["direction"], best["score"], f"ADAPTATIVA | {best['logic']}")
+    result["reasons"].append(best["reason"])
     return result
 
 
 def get_reversal_diagnostics(df, min_force_pct=None, config=None):
-    """Interfaz conservada para bot.py; min_force_pct no se usa."""
     result = _analyze(df, config)
     result.pop("signal", None)
     return result
 
 
 def get_reversal_signal(df, min_force_pct=None, config=None):
-    """Devuelve (call/put, índice interno 0-100, estrategia) o None."""
-    return _analyze(df, config)["signal"]
+    return _analyze(df, config).get("signal")
