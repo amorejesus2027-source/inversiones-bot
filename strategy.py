@@ -54,19 +54,25 @@ def _candle(row):
     }
 
 
-def _find_support_zone(df):
+def _find_support_zone(df, config=None):
     """Calcula una zona por agrupación de mínimos/pivotes; devuelve dict o None."""
+    config = config or {}
+    lookback = int(config.get("support_lookback", SUPPORT_LOOKBACK))
+    pivot_side = SUPPORT_PIVOT_SIDE
+    min_touches = int(config.get("support_min_touches", SUPPORT_MIN_TOUCHES))
+    tolerance_factor = float(config.get("support_tolerance_factor", SUPPORT_TOLERANCE_FACTOR))
+    recent_bars = int(config.get("support_recent_bars", SUPPORT_RECENT_BARS))
     empty = {
         "support_found": False, "support_low": None, "support_high": None,
         "support_touches": 0, "support_recent_touch": False,
         "support_reaction": False,
     }
-    if df is None or len(df) < max(15, SUPPORT_PIVOT_SIDE * 2 + 5):
+    if df is None or len(df) < max(15, pivot_side * 2 + 5):
         return empty
 
     # df contiene velas cerradas. Se usa una ventana amplia para el contexto,
     # independiente de las cinco velas usadas para decidir la dirección.
-    data = df.tail(SUPPORT_LOOKBACK).reset_index(drop=True)
+    data = df.tail(lookback).reset_index(drop=True)
     candles = [_candle(row) for _, row in data.iterrows()]
     valid_ranges = [c["range"] for c in candles if c["range"] > 0]
     if len(valid_ranges) < 10:
@@ -76,10 +82,10 @@ def _find_support_zone(df):
     if median_range <= 0:
         return empty
 
-    tolerance = median_range * SUPPORT_TOLERANCE_FACTOR
+    tolerance = median_range * tolerance_factor
     max_width = median_range * SUPPORT_MAX_WIDTH_FACTOR
     pivots = []
-    side = SUPPORT_PIVOT_SIDE
+    side = pivot_side
 
     # Un mínimo pivotante debe ser menor/igual que los mínimos vecinos.
     # Se excluyen las últimas dos velas porque aún no tienen vecinos futuros
@@ -93,7 +99,7 @@ def _find_support_zone(df):
         if all(low <= x for x in left + right):
             pivots.append((i, low))
 
-    if len(pivots) < SUPPORT_MIN_TOUCHES:
+    if len(pivots) < min_touches:
         return empty
 
     # Agrupa pivotes cercanos. El grupo más reciente con mayor número de
@@ -112,7 +118,7 @@ def _find_support_zone(df):
         if not placed:
             clusters.append([(idx, price)])
 
-    eligible = [c for c in clusters if len(c) >= SUPPORT_MIN_TOUCHES]
+    eligible = [c for c in clusters if len(c) >= min_touches]
     if not eligible:
         return empty
 
@@ -123,7 +129,7 @@ def _find_support_zone(df):
     zone_high = max(prices) + tolerance * 0.75
 
     # ¿Alguna de las últimas velas ha entrado en la zona y ha cerrado alcista?
-    recent = candles[-SUPPORT_RECENT_BARS:]
+    recent = candles[-recent_bars:]
     recent_touch = False
     bullish_reaction = False
     for c in recent:
@@ -145,7 +151,14 @@ def _find_support_zone(df):
     }
 
 
-def _analyze(df):
+def _analyze(df, config=None):
+    config = config or {}
+    min_directional = int(config.get("min_directional_candles", MIN_DIRECTIONAL_CANDLES))
+    min_score = float(config.get("min_score", MIN_SCORE))
+    min_progress = float(config.get("min_net_progress", MIN_NET_PROGRESS))
+    max_wick = float(config.get("max_opposite_wick_ratio", MAX_OPPOSITE_WICK_RATIO))
+    min_body = float(config.get("min_last_body_ratio", MIN_LAST_BODY_RATIO))
+    min_force = float(config.get("min_force_pct", 0.0))
     result = {
         "signal": None,
         "force_pct": 0.0,
@@ -173,7 +186,7 @@ def _analyze(df):
 
     # La zona se calcula con el histórico disponible; el impulso se calcula
     # únicamente con las cinco velas más recientes, como en la versión anterior.
-    support = _find_support_zone(df)
+    support = _find_support_zone(df, config)
     result.update(support)
 
     try:
@@ -249,15 +262,15 @@ def _analyze(df):
         "exhaustion": exhaustion,
     })
 
-    if directional_count < MIN_DIRECTIONAL_CANDLES:
-        result["reasons"].append(f"Solo {directional_count}/5 velas apoyan la dirección; se requieren al menos {MIN_DIRECTIONAL_CANDLES}.")
-    if abs(score) < MIN_SCORE:
+    if directional_count < min_directional:
+        result["reasons"].append(f"Solo {directional_count}/5 velas apoyan la dirección; se requieren al menos {min_directional}.")
+    if abs(score) < min_score:
         result["reasons"].append("La presión ponderada de las cinco velas es débil o contradictoria.")
-    if aligned_progress < MIN_NET_PROGRESS:
+    if aligned_progress < min_progress:
         result["reasons"].append("El cierre de las cinco velas no muestra avance neto suficiente en esa dirección.")
-    if last_wick_ratio > MAX_OPPOSITE_WICK_RATIO:
+    if last_wick_ratio > max_wick:
         result["reasons"].append("La última vela muestra una mecha de rechazo importante contra la dirección.")
-    if last["body_pct"] < MIN_LAST_BODY_RATIO:
+    if last["body_pct"] < min_body:
         result["reasons"].append("La última vela tiene un cuerpo demasiado pequeño para confirmar el movimiento.")
     if exhaustion:
         result["reasons"].append("Posible agotamiento: expansión del rango o pérdida brusca de fuerza acompañada de rechazo contrario.")
@@ -273,6 +286,9 @@ def _analyze(df):
         elif not support["support_reaction"]:
             result["reasons"].append("Hubo contacto con soporte, pero falta una vela de reacción alcista confirmada.")
 
+    if confidence < min_force:
+        result["reasons"].append(f"Fuerza {confidence:.1f} inferior al umbral evolutivo {min_force:.1f}.")
+
     if not result["reasons"]:
         side = "call" if direction > 0 else "put"
         label = "CALL EN REBOTE DE SOPORTE" if direction > 0 else "CONTINUIDAD BAJISTA"
@@ -281,13 +297,13 @@ def _analyze(df):
     return result
 
 
-def get_reversal_diagnostics(df, min_force_pct=None):
+def get_reversal_diagnostics(df, min_force_pct=None, config=None):
     """Interfaz conservada para bot.py; min_force_pct no se usa."""
-    result = _analyze(df)
+    result = _analyze(df, config)
     result.pop("signal", None)
     return result
 
 
-def get_reversal_signal(df, min_force_pct=None):
+def get_reversal_signal(df, min_force_pct=None, config=None):
     """Devuelve (call/put, índice interno 0-100, estrategia) o None."""
-    return _analyze(df)["signal"]
+    return _analyze(df, config)["signal"]
