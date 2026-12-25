@@ -1,4 +1,3 @@
-
 import time
 import os
 import logging
@@ -48,7 +47,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "360"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "365"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -86,6 +85,8 @@ LAST_RESULT_CHECK = 0.0
 LAST_IQ_RECONNECT_ATTEMPT = 0.0
 LAST_HEARTBEAT = 0.0
 IQ_RECONNECT_INTERVAL = max(5.0, float(os.getenv("IQ_RECONNECT_INTERVAL", "15")))
+SETTLEMENT_WORKER_STARTED = False
+SETTLEMENT_WORKER_STOP = threading.Event()
 
 
 def redis_connect():
@@ -641,6 +642,91 @@ def settle_pending_trades():
             logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
 
 
+def settlement_worker():
+    """Consulta resultados fuera del bucle M1 para que una llamada lenta no lo bloquee.
+
+    Usa una conexión PostgreSQL propia; nunca comparte el cursor/conexión principal.
+    Si check_win_v4 queda esperando, solo queda detenido este hilo auxiliar.
+    """
+    logging.info("SETTLEMENT WORKER | iniciado en segundo plano")
+    while not SETTLEMENT_WORKER_STOP.is_set():
+        conn = None
+        try:
+            if not DATABASE_URL or psycopg2 is None or iq is None or not iq.check_connect():
+                SETTLEMENT_WORKER_STOP.wait(5)
+                continue
+            conn = psycopg2.connect(
+                DATABASE_URL,
+                connect_timeout=5,
+                sslmode=os.getenv("PGSSLMODE", "require"),
+                options="-c statement_timeout=5000",
+            )
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT iq_order_id, pair, created_at FROM trade_history
+                       WHERE status='accepted' AND outcome IS NULL
+                         AND iq_order_id IS NOT NULL
+                       ORDER BY created_at LIMIT 10"""
+                )
+                pending = cur.fetchall()
+            for order_id, pair, created in pending:
+                if SETTLEMENT_WORKER_STOP.is_set():
+                    break
+                if created is not None:
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    age = (datetime.now(timezone.utc) - created).total_seconds()
+                    if age < EXPIRATION * 60 + 5:
+                        continue
+                try:
+                    profit_result = iq.check_win_v4(int(order_id))
+                    if isinstance(profit_result, (tuple, list)):
+                        profit_result = profit_result[0] if profit_result else None
+                    if profit_result is None:
+                        continue
+                    profit = float(profit_result)
+                    outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """UPDATE trade_history SET outcome=%s, result_profit=%s,
+                               closed_at=%s WHERE iq_order_id=%s AND outcome IS NULL""",
+                            (outcome, profit, datetime.now(timezone.utc), str(order_id)),
+                        )
+                    conn.commit()
+                    logging.info(
+                        "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
+                        order_id, pair, outcome, profit,
+                    )
+                except Exception:
+                    logging.exception("SETTLEMENT WORKER | error consultando orden %s", order_id)
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+        except Exception:
+            logging.exception("SETTLEMENT WORKER | error de consulta; se reintentará")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        SETTLEMENT_WORKER_STOP.wait(10)
+
+
+def start_settlement_worker():
+    global SETTLEMENT_WORKER_STARTED
+    if SETTLEMENT_WORKER_STARTED:
+        return
+    thread = threading.Thread(
+        target=settlement_worker,
+        name="iq-settlement-worker",
+        daemon=True,
+    )
+    thread.start()
+    SETTLEMENT_WORKER_STARTED = True
+
+
 def get_daily_statistics(report_date):
     """Return operational statistics for a date in the Bogota timezone."""
     if not db_connect():
@@ -1191,6 +1277,7 @@ def run():
     start_telegram()
     connect()
     init_database()
+    start_settlement_worker()
     if REDIS_URL:
         redis_connect()
 
@@ -1240,10 +1327,17 @@ def run():
             logging.info("DIAGNOSTICO | conexion_iq_confirmada")
 
             logging.info("DIAGNOSTICO | iniciando_tareas_auxiliares")
-            maybe_send_daily_statistics()
-            settle_pending_trades()
+            # Estas tareas no deben bloquear el ciclo M1. La liquidación de órdenes
+            # corre en su propio hilo y usa una conexión PostgreSQL independiente.
+            try:
+                maybe_send_daily_statistics()
+            except Exception:
+                logging.exception("DIAGNOSTICO | fallo en estadísticas diarias; se continúa")
             if REDIS_URL and redis_client is None:
-                redis_connect()
+                try:
+                    redis_connect()
+                except Exception:
+                    logging.exception("DIAGNOSTICO | fallo Redis; se continúa sin reservar señales")
             logging.info("DIAGNOSTICO | tareas_auxiliares_finalizadas")
 
             logging.info("DIAGNOSTICO | solicitando_hora_servidor_iq")
@@ -1251,6 +1345,8 @@ def run():
             logging.info("DIAGNOSTICO | hora_servidor_obtenida=%s", server_time)
             current_minute = server_time // 60
             seconds = server_time % 60
+            logging.info("RELOJ M1 | epoch=%s | segundo_del_minuto=%s | minuto=%s",
+                         server_time, seconds, current_minute)
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
                 logging.info("INICIO CICLO M1 | minuto=%s | segundo=%s", current_minute, seconds)
@@ -1276,7 +1372,7 @@ def run():
                              len(pairs), len(ordered_pairs), ordered_pairs[0])
 
                 for pair in ordered_pairs:
-                    now = int(iq.get_server_timestamp())
+                    now = get_server_timestamp_safe()
                     if now // 60 != current_minute:
                         logging.info("Ciclo detenido: comenzó el siguiente minuto.")
                         break
@@ -1328,7 +1424,7 @@ def run():
                             logging.info("Señal %s detectada; límite de órdenes de este minuto alcanzado.", pair)
                             continue
 
-                        now = int(iq.get_server_timestamp())
+                        now = get_server_timestamp_safe()
                         if now // 60 != current_minute:
                             logging.info("Señal vencida antes de validar compra: %s", key)
                             break
