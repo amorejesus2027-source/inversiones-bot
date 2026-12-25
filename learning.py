@@ -270,3 +270,89 @@ def shadow_pair_stats(db_conn, pair: str | None = None) -> dict:
             pass
         logging.exception("No se pudieron consultar estadísticas de aprendizaje sombra.")
         return {"samples": 0, "wins": 0, "losses": 0, "draws": 0, "win_rate": 0.0}
+
+
+def adaptive_trade_decision(
+    db_conn,
+    pair: str,
+    direction: str,
+    window: int = 20,
+    min_samples: int = 20,
+    min_win_rate: float = 65.0,
+) -> dict:
+    """
+    Autoriza una señal únicamente si las últimas `window` simulaciones resueltas
+    para ese par/dirección alcanzan `min_samples` y `min_win_rate`.
+
+    Fail-closed: si PostgreSQL no está disponible o la muestra es insuficiente,
+    no autoriza la operación. Usa SOLO learning_shadow; no modifica strategy.py.
+    """
+    blocked = {
+        "authorized": False,
+        "status": "BLOCKED",
+        "samples": 0,
+        "wins": 0,
+        "losses": 0,
+        "win_rate": 0.0,
+        "reason": "No se pudo consultar el aprendizaje estadístico.",
+    }
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        return blocked
+
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT outcome
+                FROM learning_shadow
+                WHERE pair = %s
+                  AND LOWER(direction) = LOWER(%s)
+                  AND status = 'resolved'
+                  AND outcome IN ('win', 'loss')
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s
+                """,
+                (str(pair), str(direction).lower(), int(window)),
+            )
+            outcomes = [str(row[0]).lower() for row in cur.fetchall()]
+
+        wins = sum(1 for x in outcomes if x == "win")
+        losses = sum(1 for x in outcomes if x == "loss")
+        samples = wins + losses
+        rate = round(100.0 * wins / samples, 2) if samples else 0.0
+
+        if samples < int(min_samples):
+            return {
+                "authorized": False,
+                "status": "INSUFFICIENT_SAMPLE",
+                "samples": samples,
+                "wins": wins,
+                "losses": losses,
+                "win_rate": rate,
+                "reason": f"Muestra insuficiente: {samples}/{min_samples}.",
+            }
+
+        authorized = rate >= float(min_win_rate)
+        return {
+            "authorized": authorized,
+            "status": "AUTHORIZED" if authorized else "BLOCKED",
+            "samples": samples,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": rate,
+            "reason": (
+                f"Acierto {rate:.2f}% alcanza el mínimo {min_win_rate:.2f}%."
+                if authorized else
+                f"Acierto {rate:.2f}% inferior al mínimo {min_win_rate:.2f}%."
+            ),
+        }
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception(
+            "No se pudo evaluar la autorización adaptativa de %s %s.",
+            pair, direction
+        )
+        return blocked
