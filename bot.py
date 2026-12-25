@@ -150,7 +150,7 @@ def claim_signal_once(signal_key):
 
 
 def telegram_worker():
-    """Envía mensajes en cola; un timeout de Telegram nunca debe detener el bot."""
+    """Envía mensajes en cola y registra la respuesta real de Telegram."""
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
         logging.error(
             "TELEGRAM DESACTIVADO: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID. "
@@ -163,25 +163,17 @@ def telegram_worker():
         "configurado" if TELEGRAM_TOKEN else "ausente",
         "configurado" if TELEGRAM_CHAT_ID else "ausente",
     )
-
     session = requests.Session()
-    session.headers.update({"Connection": "keep-alive"})
 
     while not TG_STOP.is_set():
         try:
             message = TG_QUEUE.get(timeout=1)
         except queue.Empty:
             continue
-        except Exception:
-            logging.exception("Error inesperado leyendo la cola de Telegram.")
-            time.sleep(1)
-            continue
 
         sent = False
         try:
-            # Cuatro intentos como máximo. Los errores de red son aislados aquí:
-            # no se propagan al hilo principal ni detienen el análisis M1.
-            for attempt in range(1, 5):
+            for attempt in range(1, 4):
                 try:
                     response = session.post(
                         TELEGRAM_API,
@@ -190,7 +182,7 @@ def telegram_worker():
                             "text": message,
                             "disable_web_page_preview": True,
                         },
-                        timeout=(8, 15),  # conexión, lectura
+                        timeout=20,
                     )
 
                     try:
@@ -199,29 +191,15 @@ def telegram_worker():
                         payload = {}
 
                     if response.status_code == 429:
-                        retry_after = payload.get("parameters", {}).get("retry_after", 5)
-                        try:
-                            wait_seconds = float(retry_after)
-                        except (TypeError, ValueError):
-                            wait_seconds = 5.0
+                        wait_seconds = float(
+                            payload.get("parameters", {}).get("retry_after", 3)
+                        )
                         logging.warning(
-                            "Telegram respondió 429. Espera indicada: %.1f s.",
+                            "Telegram limitó el envío (429). Reintento en %.1f s.",
                             wait_seconds,
                         )
-                        if attempt < 4:
-                            time.sleep(min(max(wait_seconds, 1.0), 60.0))
-                            continue
-                        break
-
-                    if response.status_code >= 500:
-                        logging.warning(
-                            "Telegram temporalmente no disponible (HTTP %s), intento %s/4.",
-                            response.status_code, attempt,
-                        )
-                        if attempt < 4:
-                            time.sleep(min(2 ** attempt, 12))
-                            continue
-                        break
+                        time.sleep(min(max(wait_seconds, 1), 30))
+                        continue
 
                     if response.status_code >= 400 or not payload.get("ok"):
                         description = payload.get(
@@ -229,10 +207,15 @@ def telegram_worker():
                         )
                         logging.error(
                             "Telegram rechazó el mensaje. HTTP=%s; detalle=%s",
-                            response.status_code, description,
+                            response.status_code,
+                            description,
                         )
-                        # Token/chat/permisos incorrectos requieren corregir Variables.
-                        break
+                        # Errores de configuración/chat no se arreglan reintentando.
+                        if response.status_code in (400, 401, 403):
+                            break
+                        if attempt < 3:
+                            time.sleep(2 * attempt)
+                        continue
 
                     sent = True
                     logging.info(
@@ -241,46 +224,22 @@ def telegram_worker():
                     )
                     break
 
-                except requests.Timeout as exc:
-                    logging.warning(
-                        "Timeout de Telegram (intento %s/4): %s",
-                        attempt, exc,
-                    )
-                    if attempt < 4:
-                        time.sleep(min(2 ** attempt, 12))
-                except requests.ConnectionError as exc:
-                    logging.warning(
-                        "No se pudo conectar con Telegram (intento %s/4): %s",
-                        attempt, exc,
-                    )
-                    if attempt < 4:
-                        time.sleep(min(2 ** attempt, 12))
                 except requests.RequestException as exc:
-                    logging.warning(
-                        "Error HTTP de Telegram (intento %s/4): %s",
-                        attempt, exc,
-                    )
-                    if attempt < 4:
-                        time.sleep(min(2 ** attempt, 12))
-                except Exception:
-                    # Protege el worker ante respuestas inesperadas o errores de código.
                     logging.exception(
-                        "Error inesperado en envío Telegram (intento %s/4).",
+                        "Error de red enviando a Telegram (intento %s/3): %s",
                         attempt,
+                        exc,
                     )
-                    if attempt < 4:
-                        time.sleep(min(2 ** attempt, 12))
+                    if attempt < 3:
+                        time.sleep(2 * attempt)
 
             if not sent:
                 logging.error(
-                    "Telegram: mensaje no confirmado tras los reintentos; "
-                    "el bot de trading continúa funcionando."
+                    "Telegram: mensaje NO entregado después de los reintentos."
                 )
         finally:
             TG_QUEUE.task_done()
             time.sleep(TG_MIN_INTERVAL)
-
-    session.close()
 
 
 def tg(message):
@@ -874,8 +833,15 @@ def connect():
 
 
 def get_df(par, server_time):
-    """Fetch candles and keep only fully closed M1 candles."""
-    candles = iq.get_candles(par, TIMEFRAME, 120, server_time)
+    """Descarga 120 velas M1 y conserva únicamente velas completamente cerradas."""
+    try:
+        candles = iq.get_candles(par, TIMEFRAME, 120, server_time)
+    except Exception as exc:
+        logging.warning("%s: iqoptionapi no pudo descargar velas M1: %s", par, exc)
+        return pd.DataFrame()
+
+    if not candles:
+        return pd.DataFrame()
     df = pd.DataFrame(candles)
     if df.empty:
         return df
@@ -975,30 +941,76 @@ def get_open_turbo_assets(server_minute=None):
         return None
 
 
-def get_all_available_pairs():
-    """Devuelve TODOS los activos OTC identificados como abiertos en TURBO.
+def get_supported_const_pairs():
+    """Obtiene los símbolos que la constante ACTIVES de iqoptionapi reconoce.
 
-    No limita la lista a cinco símbolos. Si IQ Option no entrega una lista
-    verificable, devuelve [] y no se intenta comprar a ciegas.
+    get_all_init_v2 puede listar activos nuevos que la biblioteca instalada aún
+    no conoce. get_candles() falla con "Asset ... not found on consts" para esos
+    símbolos; por eso se filtran antes de incluirlos en la rotación.
     """
+    try:
+        if hasattr(iq, "get_all_ACTIVES_OPCODE"):
+            actives_map = iq.get_all_ACTIVES_OPCODE()
+        else:
+            # Compatibilidad con forks que no exponen el método en IQ_Option.
+            from iqoptionapi import constants
+            actives_map = getattr(constants, "ACTIVES", {})
+
+        if not isinstance(actives_map, dict):
+            raise RuntimeError("get_all_ACTIVES_OPCODE no devolvió un diccionario.")
+
+        supported = set()
+        for name in actives_map.keys():
+            if isinstance(name, str):
+                normalized = name.strip().upper().removeprefix("FRONT.")
+                if normalized.endswith("-OTC"):
+                    supported.add(normalized)
+        return supported
+    except Exception:
+        logging.exception("No se pudo leer el catálogo ACTIVES de iqoptionapi.")
+        return None
+
+
+def get_all_available_pairs():
+    """Devuelve pares OTC TURBO abiertos y reconocidos por iqoptionapi."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
         logging.error("No se pudo confirmar disponibilidad TURBO; se omite este ciclo.")
+        PARES = []
         return []
+
     normalized = sorted({
         str(x).strip().upper().removeprefix("FRONT.")
         for x in opened
         if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     })
-    total_disponibles = len(normalized)
-    pares_seleccionados = normalized[:MAX_PARES] if MAX_PARES > 0 else normalized
+
+    supported = get_supported_const_pairs()
+    if supported is None:
+        logging.error("No se pudo verificar el catálogo ACTIVES; se bloquea la selección de pares.")
+        PARES = []
+        return []
+
+    compatible = [pair for pair in normalized if pair in supported]
+    unsupported = [pair for pair in normalized if pair not in supported]
+    if unsupported:
+        logging.warning(
+            "OTC TURBO descartados: %s activos abiertos no existen en ACTIVES de iqoptionapi: %s",
+            len(unsupported), unsupported
+        )
+
+    total_turbo = len(normalized)
+    total_compatibles = len(compatible)
+    pares_seleccionados = compatible[:MAX_PARES] if MAX_PARES > 0 else compatible
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO TURBO OTC | disponibles_confirmados=%s | limite_analisis=%s | "
-        "pares_seleccionados=%s | pares=%s",
-        total_disponibles, MAX_PARES, len(pares_seleccionados), pares_seleccionados
+        "UNIVERSO OTC UTILIZABLE | TURBO_abiertos=%s | reconocidos_por_api=%s | "
+        "limite_analisis=%s | seleccionados=%s | pares=%s",
+        total_turbo, total_compatibles, MAX_PARES, len(pares_seleccionados), pares_seleccionados
     )
+    if not pares_seleccionados:
+        logging.error("No hay pares OTC que estén abiertos en TURBO y reconocidos por iqoptionapi.")
     return pares_seleccionados
 
 
@@ -1171,7 +1183,7 @@ def run():
         redis_connect()
 
     logging.info(
-        "Bot listo: un solo par OTC por minuto, rotando entre hasta 30 disponibles; estrategia OHLC de 5 velas cerradas + soporte para CALL y continuidad bajista para PUT, "
+        "Bot listo: un solo par OTC por minuto, rotando entre hasta 30 pares TURBO reconocidos por iqoptionapi; estrategia OHLC de 5 velas cerradas + soporte para CALL y continuidad bajista para PUT, "
         "entrada durante la sexta vela, cuenta PRACTICE y expiración %s minuto.",
         EXPIRATION
     )
