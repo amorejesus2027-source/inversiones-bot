@@ -1510,7 +1510,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
             f"Estrategia: {strategy_name}\n"
             f"Índice interno del análisis: {float(force):.0f}/100"
         )
-        signal_text += "\nDecisión basada en presión ponderada de cinco velas cerradas. El índice no es una probabilidad de acierto."
+        signal_text += "\nLógica adaptativa elegida según la última vela cerrada y su contexto OHLC. El índice no es una probabilidad de acierto."
     else:
         razones = (diagnostico or {}).get("reasons", [])
         if razones:
@@ -1526,7 +1526,14 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
                 f"{diagnostico.get('bearish_count', 0)}/"
                 f"{diagnostico.get('doji_count', 0)}"
                 f"\nFuerza última vela: {float(diagnostico.get('last_force_pct', 0)):.1f}%"
+                f"\nLógica seleccionada: {diagnostico.get('selected_logic') or 'NINGUNA'}"
             )
+            candidates = diagnostico.get("candidates") or []
+            if candidates:
+                signal_text += "\nLógicas evaluadas: " + " | ".join(
+                    f"{item.get('logic')} {str(item.get('direction', '')).upper()} {float(item.get('score', 0)):.1f}"
+                    for item in candidates[:4]
+                )
 
     message = (
         f"📊 ANÁLISIS M1 | {pair}\n"
@@ -1614,7 +1621,7 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis exclusivo de %s pares configurados (si están abiertos) | "
-        "máximo %s orden por minuto | PRACTICE | expiración %s minuto | aprendizaje evolutivo=%s.",
+        "máximo %s orden por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | expiración %s minuto | aprendizaje evolutivo=%s.",
         MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
