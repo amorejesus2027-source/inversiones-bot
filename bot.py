@@ -1,6 +1,7 @@
 import time
 import os
 import logging
+import math
 import queue
 import threading
 from decimal import Decimal
@@ -47,7 +48,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "200"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -567,6 +568,44 @@ def get_pair_win_rate(pair):
     return rate
 
 
+def _extract_iqoption_profit(result):
+    """Normalize IQ Option check_win_v4 output to a numeric net profit.
+
+    The iqoptionapi implementation returns a tuple (status, net_profit),
+    for example ("win", 89.78), ("loose", -189.0), or ("equal", 0).
+    Older/custom wrappers may return a numeric scalar or a dictionary.
+    Unknown/pending formats return None so they are never misclassified.
+    """
+    value = None
+
+    if isinstance(result, (tuple, list)):
+        if len(result) < 2:
+            return None
+        # check_win_v4 / check_win_v3: (win_status, net_profit)
+        value = result[1]
+    elif isinstance(result, dict):
+        for key in ("net_profit", "profit", "result_profit", "profit_amount"):
+            if key in result:
+                value = result[key]
+                break
+        if value is None:
+            return None
+    else:
+        value = result
+
+    if value is None or isinstance(value, bool):
+        return None
+
+    try:
+        profit = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if not math.isfinite(profit):
+        return None
+    return profit
+
+
 def settle_pending_trades():
     """Poll accepted 1-minute orders and persist final outcomes in PostgreSQL."""
     global LAST_RESULT_CHECK
@@ -610,10 +649,14 @@ def settle_pending_trades():
                 age = (datetime.now(timezone.utc) - created).total_seconds()
                 if age < (EXPIRATION * 60 + 5):
                     continue
-            profit = iq.check_win_v4(int(order_id))
+            raw_result = iq.check_win_v4(int(order_id))
+            profit = _extract_iqoption_profit(raw_result)
             if profit is None:
+                logging.warning(
+                    "Resultado aún no interpretable | id=%s | tipo=%s | valor=%r",
+                    order_id, type(raw_result).__name__, raw_result
+                )
                 continue
-            profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
             closed_at = datetime.now(timezone.utc)
             if db_execute(
