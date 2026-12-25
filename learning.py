@@ -129,3 +129,69 @@ def shadow_pair_stats(conn, pair):
     except Exception:
         conn.rollback()
         return {"samples": 0, "wins": 0, "losses": 0, "draws": 0, "win_rate": None}
+
+
+def automatic_learning_decision(conn, pair, direction, candle_body_pct,
+                                min_samples=30, min_win_rate=50.0):
+    """Decide si una combinación par/dirección/rango puede operar.
+
+    Con pocas muestras permite operar (modo exploración). Cuando hay evidencia
+    suficiente, pausa automáticamente los rangos cuyo acierto queda bajo el
+    mínimo configurado. Solo consulta señales sombra ya resueltas.
+    """
+    try:
+        body = float(candle_body_pct)
+        body = max(0.0, min(100.0, body))
+    except (TypeError, ValueError):
+        return {"allowed": True, "reason": "fuerza no disponible", "samples": 0, "win_rate": None}
+
+    if conn is None:
+        return {"allowed": True, "reason": "base de datos no disponible; no se aplica filtro", "samples": 0, "win_rate": None}
+
+    if body < 50:
+        band = (0, 49)
+    elif body < 60:
+        band = (50, 59)
+    elif body < 70:
+        band = (60, 69)
+    elif body < 80:
+        band = (70, 79)
+    elif body < 90:
+        band = (80, 89)
+    else:
+        band = (90, 100)
+    lower, upper = band
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT COUNT(*),
+                       COUNT(*) FILTER (WHERE outcome='win'),
+                       COUNT(*) FILTER (WHERE outcome='loss')
+                FROM learning_shadow
+                WHERE pair=%s AND direction=%s AND status='resolved'
+                  AND candle_body_pct IS NOT NULL
+                  AND candle_body_pct >= %s
+                  AND candle_body_pct < %s
+            """, (str(pair), str(direction).lower(), float(lower), float(upper + 1)))
+            total, wins, losses = cur.fetchone()
+        total, wins, losses = int(total or 0), int(wins or 0), int(losses or 0)
+        decided = wins + losses
+        rate = (100.0 * wins / decided) if decided else None
+        if total < int(min_samples) or decided < int(min_samples):
+            return {"allowed": True, "reason": "muestras insuficientes; modo exploración",
+                    "samples": total, "decided": decided, "wins": wins, "losses": losses,
+                    "win_rate": round(rate, 2) if rate is not None else None,
+                    "band": f"{lower:02d}-{upper:02d}"}
+        allowed = rate >= float(min_win_rate)
+        reason = ("rendimiento histórico aceptable" if allowed
+                  else "pausado automáticamente por bajo rendimiento histórico")
+        return {"allowed": allowed, "reason": reason, "samples": total,
+                "decided": decided, "wins": wins, "losses": losses,
+                "win_rate": round(rate, 2), "band": f"{lower:02d}-{upper:02d}"}
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return {"allowed": True, "reason": f"error estadístico; se permite sin filtro ({type(exc).__name__})",
+                "samples": 0, "win_rate": None}
