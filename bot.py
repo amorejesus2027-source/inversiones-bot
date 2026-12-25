@@ -49,7 +49,16 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
+# Importe fijo solicitado: 500 en PRACTICE. No existe progresión ni martingala.
+# Se ignora cualquier BASE_AMOUNT diferente definido accidentalmente en Railway.
+BASE_AMOUNT = 500.0
+_env_amount = os.getenv("BASE_AMOUNT")
+if _env_amount is not None:
+    try:
+        if float(_env_amount) != BASE_AMOUNT:
+            logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 500.", _env_amount)
+    except (TypeError, ValueError):
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 500.")
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -57,10 +66,10 @@ ENTRY_END = 2
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 
-# Universo dinámico: todos los activos OTC que IQ Option confirme abiertos en TURBO.
-# TURBO corresponde a opciones binarias de 1 minuto; se consulta en cada ciclo M1.
-PARES_PREFERIDOS = []
-MAX_PARES = 50  # Analiza hasta 50 pares OTC compatibles por ciclo M1.
+# Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
+# Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
+PARES_PREFERIDOS = ["EURUSD-OTC", "GBPUSD-OTC"]
+MAX_PARES = 2  # Exactamente estos dos pares como máximo por ciclo M1.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -111,6 +120,8 @@ LAST_HEARTBEAT = 0.0
 LAST_WAIT_LOG = 0.0
 SETTLEMENT_THREAD_LOCK = threading.Lock()
 SETTLEMENT_THREAD_RUNNING = False
+BETINFO_REQUEST_LOCK = threading.Lock()
+BETINFO_INFLIGHT = threading.Event()
 DAILY_STATS_THREAD_LOCK = threading.Lock()
 DAILY_STATS_THREAD_RUNNING = False
 CANDLE_CALL_LOCK = threading.Lock()
@@ -740,11 +751,11 @@ def _extract_betinfo_profit(response, order_id):
 
 
 def _get_betinfo_bounded(order_id, timeout=None):
-    """Consulta el canal de bajo nivel con timeout finito.
+    """Consulta betinfo con espera acotada sin bloquear el hilo M1.
 
-    No usa IQ_Option.get_betinfo(): en la versión habitual de iqoptionapi ese
-    wrapper contiene un while True y reconecta/reintenta indefinidamente. Aquí
-    se envía una sola petición y se observa la respuesta durante un plazo acotado.
+    La llamada de bajo nivel puede bloquearse dentro de algunos forks. Se ejecuta
+    en un hilo daemon y se serializa: si una petición queda colgada, no se lanzan
+    peticiones concurrentes sobre el objeto game_betinfo compartido.
     """
     timeout = float(timeout or BETINFO_TIMEOUT_SECONDS)
     api = getattr(iq, "api", None)
@@ -754,29 +765,45 @@ def _get_betinfo_bounded(order_id, timeout=None):
         logging.error("La versión instalada de iqoptionapi no expone api.game_betinfo/get_betinfo.")
         return None
 
-    try:
-        game_betinfo.isSuccessful = None
-        # Evita leer el diccionario de la consulta anterior mientras llega la nueva.
-        if hasattr(game_betinfo, "dict"):
-            game_betinfo.dict = None
-        request(int(order_id))
-    except Exception:
-        logging.exception("No se pudo enviar consulta histórica de betinfo | id=%s", order_id)
+    if not BETINFO_REQUEST_LOCK.acquire(timeout=min(0.25, timeout)):
+        logging.warning("BETINFO_BUSY | id=%s | existe una consulta anterior sin terminar.", order_id)
         return None
 
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        state = getattr(game_betinfo, "isSuccessful", None)
-        if state is not None:
-            payload = getattr(game_betinfo, "dict", None)
-            return (state, payload)
-        time.sleep(0.10)
+    completed = threading.Event()
+    result = {"value": None, "error": None}
 
-    logging.warning(
-        "BETINFO_TIMEOUT | id=%s | espera=%.1fs | se conserva pendiente; no se fuerza reconexión.",
-        order_id, timeout
-    )
-    return None
+    def request_worker():
+        try:
+            game_betinfo.isSuccessful = None
+            if hasattr(game_betinfo, "dict"):
+                game_betinfo.dict = None
+            request(int(order_id))
+            state = getattr(game_betinfo, "isSuccessful", None)
+            payload = getattr(game_betinfo, "dict", None)
+            if state is not None:
+                result["value"] = (state, payload)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            completed.set()
+            BETINFO_REQUEST_LOCK.release()
+
+    threading.Thread(
+        target=request_worker,
+        name=f"betinfo-{order_id}",
+        daemon=True,
+    ).start()
+
+    if not completed.wait(timeout):
+        logging.warning(
+            "BETINFO_TIMEOUT | id=%s | espera=%.1fs | petición aislada; se conserva pendiente.",
+            order_id, timeout
+        )
+        return None
+    if result["error"] is not None:
+        logging.error("BETINFO_ERROR | id=%s | %s", order_id, result["error"])
+        return None
+    return result["value"]
 
 
 def settle_pending_trades():
@@ -899,6 +926,7 @@ def _settlement_worker():
     finally:
         with SETTLEMENT_THREAD_LOCK:
             SETTLEMENT_THREAD_RUNNING = False
+BETINFO_REQUEST_LOCK = threading.Lock()
 DAILY_STATS_THREAD_LOCK = threading.Lock()
 DAILY_STATS_THREAD_RUNNING = False
 
@@ -1381,11 +1409,13 @@ def get_all_available_pairs():
         PARES = []
         return []
 
-    normalized = sorted({
+    opened_normalized = {
         str(x).strip().upper().removeprefix("FRONT.")
         for x in opened
         if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
-    })
+    }
+    # Intersección estricta: aunque haya otros OTC abiertos, se ignoran.
+    normalized = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized]
 
     supported = get_supported_const_pairs()
     if supported is None:
@@ -1407,8 +1437,8 @@ def get_all_available_pairs():
     PARES = pares_seleccionados
     logging.info(
         "UNIVERSO OTC UTILIZABLE | TURBO_abiertos=%s | reconocidos_por_api=%s | "
-        "limite_analisis=%s | seleccionados=%s | pares=%s",
-        total_turbo, total_compatibles, MAX_PARES, len(pares_seleccionados), pares_seleccionados
+        "lista_fija=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
+        total_turbo, total_compatibles, PARES_PREFERIDOS, MAX_PARES, len(pares_seleccionados), pares_seleccionados
     )
     if not pares_seleccionados:
         logging.error("No hay pares OTC que estén abiertos en TURBO y reconocidos por iqoptionapi.")
@@ -1583,12 +1613,12 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis de hasta %s pares por minuto | "
+        "Bot listo | OTC TURBO | análisis exclusivo de %s pares configurados (si están abiertos) | "
         "máximo %s orden por minuto | PRACTICE | expiración %s minuto | aprendizaje evolutivo=%s.",
         MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       f"Análisis: hasta {MAX_PARES} pares por minuto\n"
+       f"Pares permitidos: {', '.join(PARES_PREFERIDOS)}\n"
        "Aprendizaje: sombra separada + evolución basada en operaciones reales liquidadas.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
