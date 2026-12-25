@@ -48,7 +48,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "200"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "250"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -83,6 +83,19 @@ REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
+
+# Consulta de catálogo con timeout: algunas versiones de iqoptionapi dejan
+# get_all_init_v2() esperando indefinidamente. Un hilo daemon evita congelar
+# el ciclo M1; solo se permite una consulta simultánea.
+_INIT_V2_LOCK = threading.Lock()
+_INIT_V2_READY = threading.Event()
+_INIT_V2_BUSY = False
+_INIT_V2_RESULT = None
+_INIT_V2_ERROR = None
+_INIT_V2_FETCHED_AT = 0.0
+_INIT_V2_CACHE_SECONDS = 20.0
+_INIT_V2_TIMEOUT_SECONDS = 8.0
+LAST_HEARTBEAT = 0.0
 
 
 def redis_connect():
@@ -569,41 +582,41 @@ def get_pair_win_rate(pair):
 
 
 def _extract_iqoption_profit(result):
-    """Normalize IQ Option check_win_v4 output to a numeric net profit.
+    """Extrae beneficio neto de respuestas IQ Option escalares o anidadas.
 
-    The iqoptionapi implementation returns a tuple (status, net_profit),
-    for example ("win", 89.78), ("loose", -189.0), or ("equal", 0).
-    Older/custom wrappers may return a numeric scalar or a dictionary.
-    Unknown/pending formats return None so they are never misclassified.
+    Algunas versiones/forks devuelven (estado, beneficio), otras anidan el
+    beneficio en otra tupla/lista/dict. Nunca convierte una tupla completa a
+    float ni interpreta estados desconocidos como una pérdida.
     """
-    value = None
-
-    if isinstance(result, (tuple, list)):
-        if len(result) < 2:
+    def numeric(value, depth=0):
+        if depth > 5 or value is None or isinstance(value, bool):
             return None
-        # check_win_v4 / check_win_v3: (win_status, net_profit)
-        value = result[1]
-    elif isinstance(result, dict):
-        for key in ("net_profit", "profit", "result_profit", "profit_amount"):
-            if key in result:
-                value = result[key]
-                break
-        if value is None:
+        if isinstance(value, dict):
+            for key in ("net_profit", "profit", "result_profit", "profit_amount", "amount"):
+                if key in value:
+                    found = numeric(value[key], depth + 1)
+                    if found is not None:
+                        return found
             return None
-    else:
-        value = result
+        if isinstance(value, (tuple, list)):
+            # Formato habitual: ("win"|"loose"|"equal", valor).
+            if len(value) >= 2:
+                found = numeric(value[1], depth + 1)
+                if found is not None:
+                    return found
+            # Compatibilidad con tuplas anidadas de wrappers alternativos.
+            for item in reversed(value):
+                found = numeric(item, depth + 1)
+                if found is not None:
+                    return found
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
 
-    if value is None or isinstance(value, bool):
-        return None
-
-    try:
-        profit = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-    if not math.isfinite(profit):
-        return None
-    return profit
+    return numeric(result)
 
 
 def settle_pending_trades():
@@ -836,8 +849,12 @@ def maybe_send_daily_statistics():
 
 
 def connect():
-    global iq
+    global iq, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
     iq = IQ_Option(EMAIL, PASSWORD)
+    with _INIT_V2_LOCK:
+        _INIT_V2_RESULT = None
+        _INIT_V2_ERROR = None
+        _INIT_V2_FETCHED_AT = 0.0
 
     # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
     # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
@@ -882,6 +899,53 @@ def get_df(par, server_time):
 
 
 
+def _init_v2_fetch_worker():
+    """Obtiene catálogo IQ Option en segundo plano y publica el resultado."""
+    global _INIT_V2_BUSY, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
+    try:
+        result = iq.get_all_init_v2()
+        error = None
+    except Exception as exc:
+        result = None
+        error = exc
+    with _INIT_V2_LOCK:
+        _INIT_V2_RESULT = result
+        _INIT_V2_ERROR = error
+        _INIT_V2_FETCHED_AT = time.monotonic()
+        _INIT_V2_BUSY = False
+        _INIT_V2_READY.set()
+
+
+def _get_init_v2_with_timeout():
+    """Devuelve catálogo cacheado o espera como máximo 8 s por IQ Option."""
+    global _INIT_V2_BUSY
+    with _INIT_V2_LOCK:
+        fresh = (_INIT_V2_RESULT is not None and
+                 time.monotonic() - _INIT_V2_FETCHED_AT < _INIT_V2_CACHE_SECONDS)
+        if fresh:
+            return _INIT_V2_RESULT
+        if not _INIT_V2_BUSY:
+            _INIT_V2_BUSY = True
+            _INIT_V2_READY.clear()
+            threading.Thread(
+                target=_init_v2_fetch_worker,
+                name="iqoption-init-v2",
+                daemon=True,
+            ).start()
+    if not _INIT_V2_READY.wait(_INIT_V2_TIMEOUT_SECONDS):
+        logging.error(
+            "TIMEOUT consultando catálogo TURBO de IQ Option (%ss). "
+            "El Worker sigue vivo; se omiten compras hasta confirmar activos.",
+            _INIT_V2_TIMEOUT_SECONDS,
+        )
+        return None
+    with _INIT_V2_LOCK:
+        if _INIT_V2_ERROR is not None:
+            logging.error("Error obteniendo catálogo TURBO: %s", _INIT_V2_ERROR)
+            return None
+        return _INIT_V2_RESULT
+
+
 def get_open_turbo_assets(server_minute=None):
     """Obtiene activos TURBO desde init_v2 sin invocar get_all_open_time/Digital.
 
@@ -892,7 +956,10 @@ def get_open_turbo_assets(server_minute=None):
         if not hasattr(iq, "get_all_init_v2"):
             raise RuntimeError("Esta versión de iqoptionapi no ofrece get_all_init_v2().")
 
-        payload = iq.get_all_init_v2()
+        logging.info("Consultando catálogo de activos OTC TURBO en IQ Option...")
+        payload = _get_init_v2_with_timeout()
+        if payload is None:
+            return None
         if isinstance(payload, str):
             import json
             payload = json.loads(payload)
@@ -1218,6 +1285,10 @@ def run():
 
     while True:
         try:
+            global LAST_HEARTBEAT
+            if time.monotonic() - LAST_HEARTBEAT >= 30:
+                logging.info("HEARTBEAT | Worker activo | esperando/análisis M1 habilitado.")
+                LAST_HEARTBEAT = time.monotonic()
             maybe_send_daily_statistics()
             settle_pending_trades()
             if REDIS_URL and redis_client is None:
@@ -1228,8 +1299,10 @@ def run():
             seconds = server_time % 60
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
+                logging.info("INICIO CICLO M1 | minuto_servidor=%s | segundo=%s", current_minute, seconds)
                 ULTIMA_VELA_ANALIZADA = current_minute
                 pairs = get_all_available_pairs()
+                logging.info("FIN DESCUBRIMIENTO OTC | pares_confirmados=%s", len(pairs))
                 if not pairs:
                     logging.warning("No hay pares OTC confirmados y compatibles para analizar.")
                     time.sleep(0.2)
