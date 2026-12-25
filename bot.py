@@ -1,3 +1,4 @@
+
 import time
 import os
 import logging
@@ -47,7 +48,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "350"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "360"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -1207,30 +1208,56 @@ def run():
     while True:
         try:
             global LAST_HEARTBEAT, LAST_IQ_RECONNECT_ATTEMPT
-            if iq is None or not iq.check_connect():
+            # Emitir latido ANTES de cualquier llamada de red. Así Railway muestra
+            # exactamente la última etapa alcanzada incluso si el socket de IQ Option
+            # se queda esperando una respuesta.
+            loop_now = time.time()
+            if loop_now - LAST_HEARTBEAT >= 10:
+                logging.info("BOT HEARTBEAT | etapa=entrada_bucle | iq_objeto=%s | pares_configurados=%s",
+                             iq is not None, len(PARES))
+                LAST_HEARTBEAT = loop_now
+
+            if iq is None:
+                logging.warning("IQ Option no tiene objeto de conexión; se intentará conectar.")
                 if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
-                    logging.warning("Conexión IQ Option perdida; intentando reconectar.")
                     connect()
-                time.sleep(0.5)
+                time.sleep(1.0)
                 continue
 
+            logging.info("DIAGNOSTICO | comprobando_estado_conexion_iq")
+            try:
+                connected = bool(iq.check_connect())
+            except Exception:
+                logging.exception("DIAGNOSTICO | check_connect lanzó una excepción.")
+                connected = False
+
+            if not connected:
+                logging.warning("Conexión IQ Option no confirmada; se intentará reconectar.")
+                if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
+                    connect()
+                time.sleep(1.0)
+                continue
+            logging.info("DIAGNOSTICO | conexion_iq_confirmada")
+
+            logging.info("DIAGNOSTICO | iniciando_tareas_auxiliares")
             maybe_send_daily_statistics()
             settle_pending_trades()
             if REDIS_URL and redis_client is None:
                 redis_connect()
+            logging.info("DIAGNOSTICO | tareas_auxiliares_finalizadas")
 
+            logging.info("DIAGNOSTICO | solicitando_hora_servidor_iq")
             server_time = get_server_timestamp_safe()
-            if time.time() - LAST_HEARTBEAT >= 30:
-                logging.info("BOT HEARTBEAT | conectado_iq=%s | minuto_servidor=%s | pares_configurados=%s",
-                             bool(iq and iq.check_connect()), server_time // 60, len(PARES))
-                LAST_HEARTBEAT = time.time()
+            logging.info("DIAGNOSTICO | hora_servidor_obtenida=%s", server_time)
             current_minute = server_time // 60
             seconds = server_time % 60
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
                 logging.info("INICIO CICLO M1 | minuto=%s | segundo=%s", current_minute, seconds)
                 ULTIMA_VELA_ANALIZADA = current_minute
+                logging.info("DIAGNOSTICO | consultando_universo_otc_turbo")
                 pairs = get_all_available_pairs()
+                logging.info("DIAGNOSTICO | universo_otc_consultado | pares=%s", len(pairs or []))
                 if not pairs:
                     logging.warning("No hay pares OTC confirmados y compatibles para analizar.")
                     time.sleep(0.2)
@@ -1255,11 +1282,13 @@ def run():
                         break
 
                     try:
+                        logging.info("DIAGNOSTICO | descargando_velas_m1 | par=%s", pair)
                         df = get_df(pair, now)
                         if df is None or len(df) < 5:
                             logging.info("%s: se omite; faltan velas M1 cerradas válidas.", pair)
                             continue
 
+                        logging.info("DIAGNOSTICO | velas_m1_recibidas | par=%s | cantidad=%s", pair, len(df))
                         save_candles(pair, df)
                         analyzed += 1
                         diag = get_reversal_diagnostics(df) or {}
