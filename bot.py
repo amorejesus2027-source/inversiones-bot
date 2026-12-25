@@ -150,7 +150,7 @@ def claim_signal_once(signal_key):
 
 
 def telegram_worker():
-    """Envía mensajes en cola y registra la respuesta real de Telegram."""
+    """Envía mensajes en cola; un timeout de Telegram nunca debe detener el bot."""
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
         logging.error(
             "TELEGRAM DESACTIVADO: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID. "
@@ -163,17 +163,25 @@ def telegram_worker():
         "configurado" if TELEGRAM_TOKEN else "ausente",
         "configurado" if TELEGRAM_CHAT_ID else "ausente",
     )
+
     session = requests.Session()
+    session.headers.update({"Connection": "keep-alive"})
 
     while not TG_STOP.is_set():
         try:
             message = TG_QUEUE.get(timeout=1)
         except queue.Empty:
             continue
+        except Exception:
+            logging.exception("Error inesperado leyendo la cola de Telegram.")
+            time.sleep(1)
+            continue
 
         sent = False
         try:
-            for attempt in range(1, 4):
+            # Cuatro intentos como máximo. Los errores de red son aislados aquí:
+            # no se propagan al hilo principal ni detienen el análisis M1.
+            for attempt in range(1, 5):
                 try:
                     response = session.post(
                         TELEGRAM_API,
@@ -182,7 +190,7 @@ def telegram_worker():
                             "text": message,
                             "disable_web_page_preview": True,
                         },
-                        timeout=20,
+                        timeout=(8, 15),  # conexión, lectura
                     )
 
                     try:
@@ -191,15 +199,29 @@ def telegram_worker():
                         payload = {}
 
                     if response.status_code == 429:
-                        wait_seconds = float(
-                            payload.get("parameters", {}).get("retry_after", 3)
-                        )
+                        retry_after = payload.get("parameters", {}).get("retry_after", 5)
+                        try:
+                            wait_seconds = float(retry_after)
+                        except (TypeError, ValueError):
+                            wait_seconds = 5.0
                         logging.warning(
-                            "Telegram limitó el envío (429). Reintento en %.1f s.",
+                            "Telegram respondió 429. Espera indicada: %.1f s.",
                             wait_seconds,
                         )
-                        time.sleep(min(max(wait_seconds, 1), 30))
-                        continue
+                        if attempt < 4:
+                            time.sleep(min(max(wait_seconds, 1.0), 60.0))
+                            continue
+                        break
+
+                    if response.status_code >= 500:
+                        logging.warning(
+                            "Telegram temporalmente no disponible (HTTP %s), intento %s/4.",
+                            response.status_code, attempt,
+                        )
+                        if attempt < 4:
+                            time.sleep(min(2 ** attempt, 12))
+                            continue
+                        break
 
                     if response.status_code >= 400 or not payload.get("ok"):
                         description = payload.get(
@@ -207,15 +229,10 @@ def telegram_worker():
                         )
                         logging.error(
                             "Telegram rechazó el mensaje. HTTP=%s; detalle=%s",
-                            response.status_code,
-                            description,
+                            response.status_code, description,
                         )
-                        # Errores de configuración/chat no se arreglan reintentando.
-                        if response.status_code in (400, 401, 403):
-                            break
-                        if attempt < 3:
-                            time.sleep(2 * attempt)
-                        continue
+                        # Token/chat/permisos incorrectos requieren corregir Variables.
+                        break
 
                     sent = True
                     logging.info(
@@ -224,22 +241,46 @@ def telegram_worker():
                     )
                     break
 
-                except requests.RequestException as exc:
-                    logging.exception(
-                        "Error de red enviando a Telegram (intento %s/3): %s",
-                        attempt,
-                        exc,
+                except requests.Timeout as exc:
+                    logging.warning(
+                        "Timeout de Telegram (intento %s/4): %s",
+                        attempt, exc,
                     )
-                    if attempt < 3:
-                        time.sleep(2 * attempt)
+                    if attempt < 4:
+                        time.sleep(min(2 ** attempt, 12))
+                except requests.ConnectionError as exc:
+                    logging.warning(
+                        "No se pudo conectar con Telegram (intento %s/4): %s",
+                        attempt, exc,
+                    )
+                    if attempt < 4:
+                        time.sleep(min(2 ** attempt, 12))
+                except requests.RequestException as exc:
+                    logging.warning(
+                        "Error HTTP de Telegram (intento %s/4): %s",
+                        attempt, exc,
+                    )
+                    if attempt < 4:
+                        time.sleep(min(2 ** attempt, 12))
+                except Exception:
+                    # Protege el worker ante respuestas inesperadas o errores de código.
+                    logging.exception(
+                        "Error inesperado en envío Telegram (intento %s/4).",
+                        attempt,
+                    )
+                    if attempt < 4:
+                        time.sleep(min(2 ** attempt, 12))
 
             if not sent:
                 logging.error(
-                    "Telegram: mensaje NO entregado después de los reintentos."
+                    "Telegram: mensaje no confirmado tras los reintentos; "
+                    "el bot de trading continúa funcionando."
                 )
         finally:
             TG_QUEUE.task_done()
             time.sleep(TG_MIN_INTERVAL)
+
+    session.close()
 
 
 def tg(message):
