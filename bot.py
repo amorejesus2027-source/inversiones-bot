@@ -14,7 +14,8 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
-from learning import init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats
+from learning import (init_learning, record_shadow_signal, resolve_shadow_signals,
+                      shadow_pair_stats, automatic_learning_decision)
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -48,7 +49,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "350"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -81,6 +82,9 @@ redis_client = None
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
+AUTO_LEARNING_ENABLED = os.getenv("AUTO_LEARNING_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+AUTO_LEARNING_MIN_SAMPLES = max(10, int(os.getenv("AUTO_LEARNING_MIN_SAMPLES", "30")))
+AUTO_LEARNING_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("AUTO_LEARNING_MIN_WIN_RATE", "55"))))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
 
@@ -1520,6 +1524,34 @@ def run():
                             logging.info("Señal repetida omitida: %s", key)
                             continue
                         save_signal(pair, df, direction, force, strategy_name)
+
+                        # Aprendizaje automático: pausa solo combinaciones con suficientes
+                        # señales sombra resueltas y rendimiento inferior al umbral.
+                        if AUTO_LEARNING_ENABLED:
+                            body_pct = float(diag.get("last_force_pct", 0.0) or 0.0)
+                            decision = automatic_learning_decision(
+                                db_conn, pair, direction, body_pct,
+                                min_samples=AUTO_LEARNING_MIN_SAMPLES,
+                                min_win_rate=AUTO_LEARNING_MIN_WIN_RATE,
+                            )
+                            logging.info(
+                                "APRENDIZAJE AUTOMÁTICO | %s | %s | cuerpo=%s%% | rango=%s | "
+                                "muestras=%s | acierto=%s | permitido=%s | %s",
+                                pair, direction.upper(), round(body_pct, 1),
+                                decision.get("band", "N/D"), decision.get("samples", 0),
+                                decision.get("win_rate"), decision.get("allowed"),
+                                decision.get("reason", ""),
+                            )
+                            if not decision.get("allowed", True):
+                                tg(
+                                    f"🧠 APRENDIZAJE AUTOMÁTICO | ENTRADA PAUSADA\n"
+                                    f"Par: {pair} | Dirección: {direction.upper()}\n"
+                                    f"Fuerza cuerpo: {body_pct:.1f}% | Rango: {decision.get('band', 'N/D')}\n"
+                                    f"Muestras: {decision.get('samples', 0)} | "
+                                    f"Acierto histórico: {decision.get('win_rate')}%\n"
+                                    f"Motivo: {decision.get('reason')}"
+                                )
+                                continue
 
                         if trades_this_minute >= MAX_TRADES_PER_MINUTE:
                             logging.info("Señal %s detectada; límite de órdenes alcanzado.", pair)
