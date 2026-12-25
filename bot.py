@@ -16,6 +16,7 @@ from iqoptionapi.stable_api import IQ_Option
 from strategy import get_reversal_signal, get_reversal_diagnostics
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
+from candle_memory import init_candle_memory, record_candle_sequence
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -52,6 +53,10 @@ TELEGRAM_API = (
 # Importe fijo solicitado: 500 en PRACTICE. No existe progresión ni martingala.
 # Se ignora cualquier BASE_AMOUNT diferente definido accidentalmente en Railway.
 BASE_AMOUNT = 500.0
+
+# Seguridad: por defecto solo analiza y aprende en modo sombra; no envia ordenes.
+# Para habilitar operaciones en PRACTICE se requiere TRADING_ENABLED=true en Railway.
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 _env_amount = os.getenv("BASE_AMOUNT")
 if _env_amount is not None:
     try:
@@ -68,8 +73,8 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
-PARES_PREFERIDOS = ["EURUSD-OTC", "GBPUSD-OTC"]
-MAX_PARES = 2  # Exactamente estos dos pares como máximo por ciclo M1.
+PARES_PREFERIDOS = ["GBPUSD-OTC"]
+MAX_PARES = 1  # Solo GBPUSD-OTC; no se analiza ni sustituye otro par.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -92,7 +97,7 @@ REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
 MIN_REAL_TRADES_PER_PAIR = max(20, int(os.getenv("MIN_REAL_TRADES_PER_PAIR", "40")))
-ADAPTIVE_LEARNING_ENABLED = os.getenv("ADAPTIVE_LEARNING_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+ADAPTIVE_LEARNING_ENABLED = False  # Aprendizaje solo en observación; no autoriza cambios operativos.
 ADAPTIVE_WINDOW = max(1, int(os.getenv("ADAPTIVE_WINDOW", "20")))
 ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
 ADAPTIVE_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("ADAPTIVE_MIN_WIN_RATE", "65"))))
@@ -475,9 +480,11 @@ def init_database():
 
     if not init_learning(db_conn):
         logging.warning("Aprendizaje sombra no disponible.")
+    if not init_candle_memory(db_conn):
+        logging.warning("Memoria secuencial de velas no disponible.")
     if not init_evolution(db_conn):
         logging.warning("Motor evolutivo no disponible; se usarán parámetros base.")
-    logging.info("PostgreSQL, aprendizaje sombra y motor evolutivo inicializados.")
+    logging.info("PostgreSQL, memoria vela-a-vela, aprendizaje sombra y motor evolutivo inicializados.")
 
 
 def candle_epoch(row):
@@ -529,6 +536,10 @@ def save_candles(pair, df):
             """,
             many=rows,
         )
+        try:
+            record_candle_sequence(db_conn, pair, df)
+        except Exception:
+            logging.exception("No se pudo guardar la secuencia vela-a-vela de %s.", pair)
 
 
 def save_signal(pair, df, direction, force, strategy_name):
@@ -1560,6 +1571,10 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
+    if not TRADING_ENABLED:
+        logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
+        tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
+        return False
     try:
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
@@ -1620,13 +1635,14 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis exclusivo de %s pares configurados (si están abiertos) | "
-        "máximo %s orden por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | expiración %s minuto | aprendizaje evolutivo=%s.",
-        MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION, EVOLUTION_ENABLED
+        "Bot listo | OTC TURBO | análisis exclusivo de GBPUSD-OTC (si está abierto) | "
+        "máximo %s orden por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto | aprendizaje evolutivo=%s.",
+        MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       f"Pares permitidos: {', '.join(PARES_PREFERIDOS)}\n"
-       "Aprendizaje: sombra separada + evolución basada en operaciones reales liquidadas.\n"
+       "Único par permitido: GBPUSD-OTC\n"
+       "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
+       f"Trading habilitado: {TRADING_ENABLED} (por defecto False).\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
     while True:
