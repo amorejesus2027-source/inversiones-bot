@@ -46,7 +46,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 189
+BASE_AMOUNT = 333
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -57,7 +57,7 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Universo dinámico: todos los activos OTC que IQ Option confirme abiertos en TURBO.
 # TURBO corresponde a opciones binarias de 1 minuto; se consulta en cada ciclo M1.
 PARES_PREFERIDOS = []
-MAX_PARES = 0  # 0 = sin límite: analizar todos los pares disponibles.
+MAX_PARES = 30  # Máximo 30 pares OTC abiertos y confirmados en TURBO por ciclo M1.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
@@ -833,7 +833,7 @@ def connect():
 
 def get_df(par, server_time):
     """Fetch candles and keep only fully closed M1 candles."""
-    candles = iq.get_candles(par, TIMEFRAME, 50, server_time)
+    candles = iq.get_candles(par, TIMEFRAME, 120, server_time)
     df = pd.DataFrame(candles)
     if df.empty:
         return df
@@ -949,12 +949,15 @@ def get_all_available_pairs():
         for x in opened
         if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     })
-    PARES = normalized
+    total_disponibles = len(normalized)
+    pares_seleccionados = normalized[:MAX_PARES] if MAX_PARES > 0 else normalized
+    PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO TURBO | pares_abiertos_confirmados=%s | pares=%s",
-        len(normalized), normalized
+        "UNIVERSO TURBO OTC | disponibles_confirmados=%s | limite_analisis=%s | "
+        "pares_seleccionados=%s | pares=%s",
+        total_disponibles, MAX_PARES, len(pares_seleccionados), pares_seleccionados
     )
-    return normalized
+    return pares_seleccionados
 
 
 def candle_metrics(row):
@@ -1020,15 +1023,26 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         signal_text = (
             f"🚨 SEÑAL DETECTADA: {direction.upper()}\n"
             f"Estrategia: {strategy_name}\n"
-            f"Confirmaciones del patrón: {float(force):.0f}/5"
+            f"Índice interno del análisis: {float(force):.0f}/100"
         )
-        signal_text += "\nLa decisión se basa en el patrón de velas y la distancia a zonas; no en porcentajes."
+        signal_text += "\nDecisión basada en continuidad de 5 velas y filtro de agotamiento. El índice no es una probabilidad de acierto."
     else:
         razones = (diagnostico or {}).get("reasons", [])
         if razones:
             signal_text = "ℹ️ SIN SEÑAL VÁLIDA\nMotivos:\n" + "\n".join(f"• {r}" for r in razones)
         else:
             signal_text = "ℹ️ SIN SEÑAL VÁLIDA\nLa estrategia no encontró una condición completa."
+        if diagnostico:
+            signal_text += (
+                f"\nPresión ponderada: {float(diagnostico.get('score', 0)):.3f}"
+                f"\nAvance neto: {float(diagnostico.get('net_progress', 0)):.3f}"
+                f"\nVelas alcistas/bajistas/doji: "
+                f"{diagnostico.get('bullish_count', 0)}/"
+                f"{diagnostico.get('bearish_count', 0)}/"
+                f"{diagnostico.get('doji_count', 0)}"
+                f"\nFuerza última vela: {float(diagnostico.get('last_force_pct', 0)):.1f}%"
+                f"\nFiltro agotamiento: {'SÍ' if diagnostico.get('exhaustion') else 'NO'}"
+            )
 
     message = (
         f"📊 ANÁLISIS M1 | {pair}\n"
@@ -1115,7 +1129,7 @@ def run():
         redis_connect()
 
     logging.info(
-        "Bot listo: todos los pares OTC abiertos detectados en TURBO; modo inteligente M1 basado en las 5 velas cerradas anteriores, "
+        "Bot listo: máximo 30 pares OTC abiertos detectados en TURBO; estrategia de 5 velas cerradas + soporte para CALL y continuidad bajista para PUT, "
         "entrada durante la sexta vela, cuenta PRACTICE y expiración %s minuto.",
         EXPIRATION
     )
@@ -1244,11 +1258,11 @@ def run():
                                 "Entrada aceptada para %s; se continúa analizando los demás OTC disponibles.",
                                 par
                             )
-
-                        logging.warning(
-                            "IQ Option rechazó %s; se continúa con el siguiente par.",
-                            par
-                        )
+                        else:
+                            logging.warning(
+                                "IQ Option rechazó %s; se continúa con el siguiente par.",
+                                par
+                            )
 
                     except Exception:
                         logging.exception("Error analizando/operando %s.", par)
