@@ -130,11 +130,20 @@ def run_evolution(conn, min_samples=40):
         # La configuración solo se versiona si hay evidencia; ejecución y riesgo quedan fijos.
         changed=candidate!=current
         if changed:
+            # Los candidatos quedan INACTIVOS. La estrategia activa solo cambia
+            # mediante aprobación explícita y una activación manual/versionada.
+            encoded = json.dumps(candidate)
             with conn.cursor() as cur:
-                cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
-                cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config"); version=cur.fetchone()[0]
-                cur.execute("INSERT INTO evolution_config(version,config,source,metrics,active) VALUES(%s,%s::jsonb,'real_trade_walk_forward',%s::jsonb,TRUE)",(version,json.dumps(candidate),json.dumps(details,default=str)))
-            details["version"]=version; details["status"]="UPDATED"
+                cur.execute("SELECT version FROM evolution_config WHERE active=FALSE AND config=%s::jsonb ORDER BY version DESC LIMIT 1", (encoded,))
+                existing = cur.fetchone()
+                if existing:
+                    version = existing[0]
+                    details["status"] = "PROPOSAL_EXISTS"
+                else:
+                    cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config"); version=cur.fetchone()[0]
+                    cur.execute("INSERT INTO evolution_config(version,config,source,metrics,active) VALUES(%s,%s::jsonb,'real_trade_proposal',%s::jsonb,FALSE)",(version,encoded,json.dumps(details,default=str)))
+                    details["status"] = "PROPOSAL_ONLY"
+            details["version"]=version
         else: details["status"]="NO_CHANGE"
         with conn.cursor() as cur: cur.execute("INSERT INTO evolution_runs(status,details) VALUES(%s,%s::jsonb)",(details["status"],json.dumps(details,default=str)))
         conn.commit(); return details
