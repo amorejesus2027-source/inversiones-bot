@@ -49,7 +49,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "1200"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -87,8 +87,10 @@ ADAPTIVE_LEARNING_ENABLED = os.getenv("ADAPTIVE_LEARNING_ENABLED", "true").lower
 ADAPTIVE_WINDOW = max(1, int(os.getenv("ADAPTIVE_WINDOW", "20")))
 ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
 ADAPTIVE_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("ADAPTIVE_MIN_WIN_RATE", "65"))))
-RESULT_CHECK_INTERVAL = 3.0
+RESULT_CHECK_INTERVAL = 10.0
 LAST_RESULT_CHECK = 0.0
+BETINFO_TIMEOUT_SECONDS = max(3.0, float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
+MAX_SETTLEMENTS_PER_PASS = max(1, int(os.getenv("MAX_SETTLEMENTS_PER_PASS", "10")))
 LAST_EVOLUTION_CHECK = 0.0
 EVOLUTION_ENABLED = os.getenv("EVOLUTION_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 EVOLUTION_INTERVAL = max(300, int(os.getenv("EVOLUTION_INTERVAL", "900")))
@@ -714,14 +716,16 @@ def count_pending_trades():
 
 
 def _extract_betinfo_profit(response, order_id):
-    """Extrae P&L neto de get_betinfo() sin asumir que la operación ya cerró."""
+    """Extrae P&L neto solo de una respuesta terminal y reconocida del broker."""
     if not isinstance(response, (tuple, list)) or len(response) < 2:
         return None
     successful, payload = response[0], response[1]
-    if not successful or not isinstance(payload, dict):
+    if successful is not True or not isinstance(payload, dict):
         return None
     try:
-        item = payload.get("result", {}).get("data", {}).get(str(order_id))
+        result = payload.get("result") or {}
+        data = result.get("data") or {}
+        item = data.get(str(order_id)) or data.get(int(order_id))
         if not isinstance(item, dict):
             return None
         win_state = str(item.get("win", "")).strip().lower()
@@ -730,11 +734,49 @@ def _extract_betinfo_profit(response, order_id):
         profit = float(item["profit"])
         deposit = float(item["deposit"])
         net = profit - deposit
-        if not math.isfinite(net):
-            return None
-        return net
+        return net if math.isfinite(net) else None
     except (KeyError, TypeError, ValueError, OverflowError):
         return None
+
+
+def _get_betinfo_bounded(order_id, timeout=None):
+    """Consulta el canal de bajo nivel con timeout finito.
+
+    No usa IQ_Option.get_betinfo(): en la versión habitual de iqoptionapi ese
+    wrapper contiene un while True y reconecta/reintenta indefinidamente. Aquí
+    se envía una sola petición y se observa la respuesta durante un plazo acotado.
+    """
+    timeout = float(timeout or BETINFO_TIMEOUT_SECONDS)
+    api = getattr(iq, "api", None)
+    game_betinfo = getattr(api, "game_betinfo", None)
+    request = getattr(api, "get_betinfo", None)
+    if api is None or game_betinfo is None or not callable(request):
+        logging.error("La versión instalada de iqoptionapi no expone api.game_betinfo/get_betinfo.")
+        return None
+
+    try:
+        game_betinfo.isSuccessful = None
+        # Evita leer el diccionario de la consulta anterior mientras llega la nueva.
+        if hasattr(game_betinfo, "dict"):
+            game_betinfo.dict = None
+        request(int(order_id))
+    except Exception:
+        logging.exception("No se pudo enviar consulta histórica de betinfo | id=%s", order_id)
+        return None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        state = getattr(game_betinfo, "isSuccessful", None)
+        if state is not None:
+            payload = getattr(game_betinfo, "dict", None)
+            return (state, payload)
+        time.sleep(0.10)
+
+    logging.warning(
+        "BETINFO_TIMEOUT | id=%s | espera=%.1fs | se conserva pendiente; no se fuerza reconexión.",
+        order_id, timeout
+    )
+    return None
 
 
 def settle_pending_trades():
@@ -761,7 +803,8 @@ def settle_pending_trades():
                    FROM trade_history
                    WHERE status='accepted' AND outcome IS NULL
                      AND iq_order_id IS NOT NULL
-                   ORDER BY created_at LIMIT 100"""
+                   ORDER BY created_at LIMIT %s""",
+                (MAX_SETTLEMENTS_PER_PASS,)
             )
             pending = [
                 {"order_id": row[0], "pair": row[1], "created_at": row[2]}
@@ -790,10 +833,9 @@ def settle_pending_trades():
                     age = (datetime.now(timezone.utc) - created).total_seconds()
                     if age < (EXPIRATION * 60 + 5):
                         continue
-                # check_win_v4() espera en un bucle infinito si el evento websocket
-                # socket_option_closed no existe (frecuente tras reinicios del proceso).
-                # Solo leerlo cuando el evento ya está disponible; si no, consultar
-                # el historial de la orden con get_betinfo(), que también sirve para IDs antiguos.
+                # check_win_v4() y el wrapper estable get_betinfo() pueden esperar
+                # indefinidamente. Solo se lee el evento si ya llegó; en otro caso
+                # se usa la petición de bajo nivel con espera finita.
                 raw_result = None
                 socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
                 cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
@@ -808,7 +850,9 @@ def settle_pending_trades():
                                   else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
                         )
                 if raw_result is None:
-                    raw_result = iq.get_betinfo(int(order_id))
+                    raw_result = _get_betinfo_bounded(int(order_id))
+                    if raw_result is None:
+                        continue
                     profit = _extract_betinfo_profit(raw_result, order_id)
                 else:
                     profit = _extract_iqoption_profit(raw_result)
@@ -860,7 +904,7 @@ DAILY_STATS_THREAD_RUNNING = False
 
 
 def schedule_settlement_check():
-    """No permite que check_win_v4 bloquee el análisis M1."""
+    """Programa liquidación aislada; cada consulta de betinfo tiene timeout finito."""
     global SETTLEMENT_THREAD_RUNNING
     with SETTLEMENT_THREAD_LOCK:
         if SETTLEMENT_THREAD_RUNNING:
