@@ -47,7 +47,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "399"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "350"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -82,6 +82,9 @@ REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
+LAST_IQ_RECONNECT_ATTEMPT = 0.0
+LAST_HEARTBEAT = 0.0
+IQ_RECONNECT_INTERVAL = max(5.0, float(os.getenv("IQ_RECONNECT_INTERVAL", "15")))
 
 
 def redis_connect():
@@ -613,6 +616,13 @@ def settle_pending_trades():
             profit = iq.check_win_v4(int(order_id))
             if profit is None:
                 continue
+            # Algunas versiones/forks devuelven (beneficio, metadatos).
+            if isinstance(profit, (tuple, list)):
+                if not profit:
+                    continue
+                profit = profit[0]
+            if profit is None:
+                continue
             profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
             closed_at = datetime.now(timezone.utc)
@@ -793,24 +803,43 @@ def maybe_send_daily_statistics():
 
 
 def connect():
-    global iq
-    iq = IQ_Option(EMAIL, PASSWORD)
+    """Conecta IQ Option y fija PRACTICE; nunca cambia a cuenta REAL."""
+    global iq, LAST_IQ_RECONNECT_ATTEMPT
+    LAST_IQ_RECONNECT_ATTEMPT = time.time()
+    candidate = IQ_Option(EMAIL, PASSWORD)
 
-    # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
-    # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
-    # get_all_open_time(). Devolvemos una estructura vacía compatible.
+    # Este bot opera Binary/Turbo; no necesita datos Digital.
     def safe_digital_underlying_data(*args, **kwargs):
         return {"underlying": []}
 
-    iq.get_digital_underlying_list_data = safe_digital_underlying_data
-    iq.connect()
+    candidate.get_digital_underlying_list_data = safe_digital_underlying_data
+    result = candidate.connect()
+    if isinstance(result, tuple) and result and result[0] is False:
+        raise ConnectionError(f"IQ Option rechazó la conexión: {result}")
+    if not candidate.check_connect():
+        raise ConnectionError("IQ Option no confirmó la conexión.")
 
-    if iq.check_connect():
-        iq.change_balance("PRACTICE")
-        logging.info("Conectado a IQ Option en cuenta PRACTICE.")
-        tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
-    else:
-        raise ConnectionError("No se pudo conectar a IQ Option.")
+    balance_result = candidate.change_balance("PRACTICE")
+    if balance_result is False:
+        raise ConnectionError("No se pudo seleccionar la cuenta PRACTICE.")
+    iq = candidate
+    logging.info("Conectado a IQ Option en cuenta PRACTICE.")
+    tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
+
+
+def get_server_timestamp_safe():
+    """Obtiene hora del servidor; usa reloj local como respaldo temporal."""
+    try:
+        value = iq.get_server_timestamp()
+        if value is not None:
+            stamp = int(float(value))
+            if stamp > 0:
+                return stamp
+    except Exception:
+        logging.exception("No se pudo leer la hora del servidor IQ Option.")
+    fallback = int(time.time())
+    logging.warning("Usando hora local temporalmente para el ciclo M1: %s", fallback)
+    return fallback
 
 
 def get_df(par, server_time):
@@ -884,7 +913,9 @@ def get_open_turbo_assets(server_minute=None):
 
             enabled = info.get("enabled", info.get("is_enabled"))
             suspended = info.get("is_suspended", info.get("suspended", False))
-            if enabled not in (True, 1, "1") or suspended in (True, 1, "1"):
+            enabled_ok = enabled is True or enabled == 1 or str(enabled).strip().lower() in ("1", "true", "yes")
+            suspended_yes = suspended is True or suspended == 1 or str(suspended).strip().lower() in ("1", "true", "yes")
+            if not enabled_ok or suspended_yes:
                 continue
 
             name = (
@@ -1175,16 +1206,29 @@ def run():
 
     while True:
         try:
+            global LAST_HEARTBEAT, LAST_IQ_RECONNECT_ATTEMPT
+            if iq is None or not iq.check_connect():
+                if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
+                    logging.warning("Conexión IQ Option perdida; intentando reconectar.")
+                    connect()
+                time.sleep(0.5)
+                continue
+
             maybe_send_daily_statistics()
             settle_pending_trades()
             if REDIS_URL and redis_client is None:
                 redis_connect()
 
-            server_time = int(iq.get_server_timestamp())
+            server_time = get_server_timestamp_safe()
+            if time.time() - LAST_HEARTBEAT >= 30:
+                logging.info("BOT HEARTBEAT | conectado_iq=%s | minuto_servidor=%s | pares_configurados=%s",
+                             bool(iq and iq.check_connect()), server_time // 60, len(PARES))
+                LAST_HEARTBEAT = time.time()
             current_minute = server_time // 60
             seconds = server_time % 60
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
+                logging.info("INICIO CICLO M1 | minuto=%s | segundo=%s", current_minute, seconds)
                 ULTIMA_VELA_ANALIZADA = current_minute
                 pairs = get_all_available_pairs()
                 if not pairs:
@@ -1290,13 +1334,14 @@ def run():
             time.sleep(0.15)
 
         except Exception:
-            logging.exception("Error en el ciclo principal.")
+            logging.exception("Error en el ciclo principal; el proceso seguirá vivo y reintentará.")
             time.sleep(2)
-            try:
-                connect()
-            except Exception:
-                logging.exception("No se pudo restablecer IQ Option.")
-                time.sleep(5)
+            if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
+                try:
+                    connect()
+                except Exception:
+                    logging.exception("No se pudo restablecer IQ Option; se reintentará más tarde.")
+                    time.sleep(5)
             if REDIS_URL and redis_client is None:
                 redis_connect()
 
