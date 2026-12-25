@@ -3,8 +3,7 @@ import os
 import logging
 import queue
 import threading
-import sqlite3
-from pathlib import Path
+from decimal import Decimal
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -14,11 +13,21 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
+from learning import init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats
 
-from learning import (
-    init_learning, execute_learning_trade, settle_learning_trades,
-    learning_daily_stats, learning_can_trade, recommend_learning, learning_should_trade,
-)
+# Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
+try:
+    import redis
+except ImportError:
+    redis = None
+
+# PostgreSQL stores candle history, accepted orders, and settled outcomes used by per-pair learning.
+try:
+    import psycopg2
+    from psycopg2.extras import execute_values
+except ImportError:
+    psycopg2 = None
+    execute_values = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,7 +36,8 @@ logging.basicConfig(
 
 EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
-DB_PATH = os.getenv("SQLITE_PATH", "/data/iqbot.sqlite3")
+DATABASE_URL = os.getenv("DATABASE_URL")
+REDIS_URL = os.getenv("REDIS_URL")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
@@ -36,10 +46,8 @@ TELEGRAM_API = (
     if TELEGRAM_TOKEN else None
 )
 
-# ÚNICO sistema autorizado a comprar: motor adaptativo en PRACTICE.
-# La compra original de 189 USD queda desactivada.
-LEARNING_AMOUNT = float(os.getenv("LEARNING_AMOUNT", "90"))
-BASE_AMOUNT = 0.0  # Solo compatibilidad con reportes históricos; no hay función de compra original.
+# Preserve the trading configuration received from the user.
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -50,8 +58,9 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Universo dinámico: todos los activos OTC que IQ Option confirme abiertos en TURBO.
 # TURBO corresponde a opciones binarias de 1 minuto; se consulta en cada ciclo M1.
 PARES_PREFERIDOS = []
-MAX_PARES = 30  # Universo máximo; se analiza un solo par por minuto.
-PAIR_ROTATION_INDEX = 0  # Rotación round-robin entre los pares OTC disponibles.
+MAX_PARES = 50  # Analiza hasta 50 pares OTC compatibles por ciclo M1.
+MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
+PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
@@ -67,33 +76,78 @@ db_conn = None
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
+redis_client = None
+REDIS_ENABLED = bool(REDIS_URL)
+REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
 
 
-def claim_signal_once(signal_key):
-    """Reserva cada señal en SQLite para impedir compras duplicadas tras reinicios."""
-    if signal_key in PROCESSED_SIGNAL_KEYS:
+def redis_connect():
+    """Connect to Railway Redis. If REDIS_URL is configured, fail closed on errors."""
+    global redis_client, REDIS_LAST_ATTEMPT
+    if not REDIS_URL:
         return False
-    if not db_connect():
-        logging.error("Compra bloqueada: SQLite no está disponible para deduplicar señales.")
+    if time.time() - REDIS_LAST_ATTEMPT < 15:
+        return redis_client is not None
+    REDIS_LAST_ATTEMPT = time.time()
+    if redis is None:
+        logging.error(
+            "REDIS_URL está configurada, pero falta la dependencia 'redis'. "
+            "Agrega redis>=5,<7 a requirements.txt."
+        )
+        redis_client = None
         return False
     try:
-        with db_conn:
-            db_conn.execute(
-                "INSERT INTO processed_signals(signal_key, created_at) VALUES (?, ?)",
-                ("|".join(map(str, signal_key)), datetime.now(timezone.utc).isoformat()),
-            )
-        PROCESSED_SIGNAL_KEYS.add(signal_key)
+        client = redis.Redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+            health_check_interval=30,
+        )
+        client.ping()
+        redis_client = client
+        logging.info("Redis conectado y verificado mediante PING.")
         return True
-    except sqlite3.IntegrityError:
-        logging.info("Señal ya procesada; se omite: %s", signal_key)
-        PROCESSED_SIGNAL_KEYS.add(signal_key)
-        return False
     except Exception:
-        logging.exception("No se pudo reservar la señal en SQLite; compra bloqueada.")
+        redis_client = None
+        logging.exception("No se pudo conectar a Railway Redis.")
         return False
+
+
+def claim_signal_once(signal_key):
+    """Atomically reserve a signal so two processes/restarts cannot buy it twice."""
+    if signal_key in PROCESSED_SIGNAL_KEYS:
+        return False
+
+    if REDIS_URL:
+        if redis_client is None:
+            logging.error(
+                "Compra bloqueada: REDIS_URL está configurada, pero Redis no está conectado."
+            )
+            return False
+        try:
+            # A day-long TTL preserves idempotency across Worker restarts.
+            claimed = redis_client.set(
+                "iqbot:m1:signal:" + "|".join(map(str, signal_key)),
+                "claimed",
+                nx=True,
+                ex=86400,
+            )
+            if not claimed:
+                logging.info("Señal ya reservada en Redis; se omite: %s", signal_key)
+                PROCESSED_SIGNAL_KEYS.add(signal_key)
+                return False
+        except Exception:
+            logging.exception(
+                "Compra bloqueada: no se pudo reservar la señal en Redis."
+            )
+            return False
+
+    PROCESSED_SIGNAL_KEYS.add(signal_key)
+    return True
 
 
 
@@ -191,20 +245,13 @@ def telegram_worker():
 
 
 def tg(message):
-    """Telegram muestra únicamente señales válidas y entradas aceptadas."""
-    text_message = str(message)
-    allowed_prefixes = ("✅ ENTRADA EJECUTADA\n", "🧠 ENTRADA APRENDIZAJE\n", "🤖 BOT IQ OPTION M1 INICIADO\n", "🟢 Conexión con IQ Option establecida.")
-    if not text_message.startswith(allowed_prefixes):
-        # Los análisis, avisos, rechazos y resúmenes no se envían a Telegram.
+    """Encola mensajes de análisis, señales, operaciones y avisos en Telegram."""
+    text_message = str(message).strip()
+    if not text_message:
         return False
-
     if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.error(
-            "Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID."
-        )
+        logging.error("Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID.")
         return False
-
-    # Telegram permite hasta 4096 caracteres; dejamos margen de seguridad.
     chunks = []
     remaining = text_message
     while len(remaining) > 3900:
@@ -213,28 +260,20 @@ def tg(message):
             cut = 3900
         chunks.append(remaining[:cut])
         remaining = remaining[cut:].lstrip("\n")
-    chunks.append(remaining or "")
-
-    queued = 0
+    chunks.append(remaining)
     for chunk in chunks:
         try:
             TG_QUEUE.put_nowait(chunk)
-            queued += 1
         except queue.Full:
-            logging.error(
-                "Cola Telegram llena: se encolaron %s de %s bloques.",
-                queued, len(chunks)
-            )
+            logging.error("Cola Telegram llena; se descartó un mensaje.")
             return False
-
-    logging.info(
-        "Telegram: %s bloque(s) agregado(s) a la cola. Pendientes=%s.",
-        queued, TG_QUEUE.qsize()
-    )
+    logging.info("Telegram: %s bloque(s) agregado(s) a la cola.", len(chunks))
     return True
 
 
 def start_telegram():
+    if getattr(start_telegram, "started", False):
+        return
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
         logging.error(
             "FALTAN VARIABLES DE TELEGRAM. Configura TELEGRAM_TOKEN y "
@@ -248,74 +287,146 @@ def start_telegram():
         daemon=True,
     )
     worker.start()
-
-    tg(
-        "🤖 BOT IQ OPTION M1 INICIADO\n"
-        "Cuenta: PRACTICE\n"
-        f"Pares: {', '.join(PARES)}\n"
-        "PRUEBA DE TELEGRAM: si recibes este mensaje, la conexión funciona.\n"
-        "Mercado: OTC Binary/TURBO | universo dinámico según disponibilidad del broker.\n"
-        "Sistema original: 189 USD | aprendizaje: 90 USD por señal elegible."
-    )
+    start_telegram.started = True
 
 
 def db_connect():
-    """Abre SQLite local; en Railway usar un volumen montado en /data."""
+    """Connect/reconnect to Railway PostgreSQL. Does not affect IQ connection."""
     global db_conn
+    if not DATABASE_URL or psycopg2 is None:
+        return False
+
     try:
-        if db_conn is not None:
-            db_conn.execute("SELECT 1")
+        if db_conn is not None and db_conn.closed == 0:
             return True
-        db_file = Path(DB_PATH)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        db_conn = sqlite3.connect(str(db_file), timeout=30, check_same_thread=False)
-        db_conn.row_factory = sqlite3.Row
-        db_conn.execute("PRAGMA journal_mode=WAL")
-        db_conn.execute("PRAGMA synchronous=FULL")
-        db_conn.execute("PRAGMA busy_timeout=30000")
-        logging.info("SQLite conectado: %s", db_file)
+        db_conn = psycopg2.connect(
+            DATABASE_URL,
+            connect_timeout=5,
+            sslmode=os.getenv("PGSSLMODE", "require"),
+        )
+        db_conn.autocommit = False
+        logging.info("PostgreSQL conectado.")
         return True
     except Exception:
-        logging.exception("No se pudo abrir SQLite en %s.", DB_PATH)
+        logging.exception("No se pudo conectar a PostgreSQL.")
         db_conn = None
         return False
 
 
 def db_execute(query, params=None, many=None):
-    """Ejecuta SQL compatible con SQLite y confirma cada escritura."""
+    """Run a database operation; log failures without stopping the bot."""
+    global db_conn
     if not db_connect():
         return False
     try:
-        with db_conn:
+        with db_conn.cursor() as cur:
             if many is not None:
-                if "VALUES %s" in query:
-                    width = len(many[0]) if many else 0
-                    sql = query.replace("VALUES %s", "VALUES (" + ",".join("?" for _ in range(width)) + ")")
-                else:
-                    sql = query.replace("%s", "?")
-                db_conn.executemany(sql, many)
+                execute_values(cur, query, many)
             else:
-                db_conn.execute(query.replace("%s", "?"), params or ())
+                cur.execute(query, params)
+        db_conn.commit()
         return True
     except Exception:
-        logging.exception("Error guardando datos en SQLite.")
+        logging.exception("Error guardando datos en PostgreSQL.")
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        try:
+            db_conn.close()
+        except Exception:
+            pass
+        db_conn = None
         return False
 
 
 def init_database():
+    if not DATABASE_URL:
+        logging.error("DATABASE_URL no está configurada. El aprendizaje y el historial no funcionarán.")
+        return
+    if psycopg2 is None:
+        logging.error("Falta psycopg2. Agrega psycopg2-binary>=2.9,<3 a requirements.txt.")
+        return
     if not db_connect():
-        raise RuntimeError("SQLite no está disponible; el bot no iniciará operaciones sin historial persistente.")
+        logging.error("PostgreSQL no disponible; no se puede habilitar el aprendizaje por par.")
+        return
+
     statements = [
-        "CREATE TABLE IF NOT EXISTS candle_history (pair TEXT NOT NULL, candle_from INTEGER NOT NULL, candle_to INTEGER, open REAL, high REAL, low REAL, close REAL, volume REAL, saved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(pair,candle_from))",
-        "CREATE TABLE IF NOT EXISTS signal_history (id INTEGER PRIMARY KEY AUTOINCREMENT, pair TEXT NOT NULL, candle_from INTEGER, signal_direction TEXT NOT NULL, execution_direction TEXT, force REAL, strategy TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(pair,candle_from,signal_direction,strategy))",
-        "CREATE TABLE IF NOT EXISTS trade_history (id INTEGER PRIMARY KEY AUTOINCREMENT, iq_order_id TEXT UNIQUE, pair TEXT NOT NULL, signal_direction TEXT, execution_direction TEXT NOT NULL, amount REAL NOT NULL, expiration_minutes INTEGER NOT NULL, force REAL, strategy TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, result_profit REAL, outcome TEXT, closed_at TEXT, reject_reason TEXT)",
-        "CREATE TABLE IF NOT EXISTS processed_signals (signal_key TEXT PRIMARY KEY, created_at TEXT NOT NULL)",
+        """
+        CREATE TABLE IF NOT EXISTS candle_history (
+            pair TEXT NOT NULL,
+            candle_from BIGINT NOT NULL,
+            candle_to BIGINT,
+            open DOUBLE PRECISION,
+            high DOUBLE PRECISION,
+            low DOUBLE PRECISION,
+            close DOUBLE PRECISION,
+            volume DOUBLE PRECISION,
+            saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (pair, candle_from)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS signal_history (
+            id BIGSERIAL PRIMARY KEY,
+            pair TEXT NOT NULL,
+            candle_from BIGINT,
+            signal_direction TEXT NOT NULL,
+            execution_direction TEXT,
+            force DOUBLE PRECISION,
+            strategy TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (pair, candle_from, signal_direction, strategy)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS trade_history (
+            id BIGSERIAL PRIMARY KEY,
+            iq_order_id TEXT UNIQUE,
+            pair TEXT NOT NULL,
+            signal_direction TEXT,
+            execution_direction TEXT NOT NULL,
+            amount NUMERIC(18, 4) NOT NULL,
+            expiration_minutes INTEGER NOT NULL,
+            force DOUBLE PRECISION,
+            strategy TEXT,
+            status TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """,
     ]
     for statement in statements:
         if not db_execute(statement):
-            raise RuntimeError("No se pudo crear el esquema SQLite.")
-    init_learning(DB_PATH)
-    logging.info("SQLite y tablas de aprendizaje listas; PostgreSQL y MongoDB no se usan.")
+            logging.error("No se pudo inicializar el esquema PostgreSQL.")
+            return
+
+    # Migraciones compatibles con tablas existentes: no borran el historial.
+    migrations = [
+        "ALTER TABLE signal_history ADD COLUMN IF NOT EXISTS execution_direction TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS result_profit NUMERIC(18, 4)",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS outcome TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS reject_reason TEXT",
+    ]
+    for statement in migrations:
+        if not db_execute(statement):
+            logging.error("No se pudo actualizar el esquema de estadísticas PostgreSQL.")
+            return
+
+    index_statements = [
+        "CREATE INDEX IF NOT EXISTS idx_signal_history_created_at ON signal_history (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_signal_history_pair_created ON signal_history (pair, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_trade_history_created_at ON trade_history (created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_trade_history_pair_status ON trade_history (pair, status)",
+    ]
+    for statement in index_statements:
+        if not db_execute(statement):
+            logging.error("No se pudo crear un índice de estadísticas PostgreSQL.")
+            return
+
+    if not init_learning(db_conn):
+        logging.warning("Aprendizaje en observación no disponible; el bot seguirá sin modificar la estrategia.")
+    logging.info("Tablas PostgreSQL, estadísticas y aprendizaje en observación listas.")
 
 
 def candle_epoch(row):
@@ -337,37 +448,127 @@ def save_candles(pair, df):
         if epoch is None:
             continue
         try:
-            rows.append((pair, epoch, int(row["to"]) if pd.notna(row.get("to")) else None,
-                         float(row["open"]), float(row["high"]), float(row["low"]),
-                         float(row["close"]), float(row["volume"]) if pd.notna(row.get("volume")) else None))
+            rows.append((
+                pair,
+                epoch,
+                int(row["to"]) if pd.notna(row.get("to")) else None,
+                float(row["open"]),
+                float(row["high"]),
+                float(row["low"]),
+                float(row["close"]),
+                float(row["volume"]) if pd.notna(row.get("volume")) else None,
+            ))
         except (KeyError, TypeError, ValueError):
             continue
+
     if rows:
-        db_execute("INSERT INTO candle_history(pair,candle_from,candle_to,open,high,low,close,volume) VALUES %s ON CONFLICT(pair,candle_from) DO UPDATE SET candle_to=excluded.candle_to,open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,volume=excluded.volume,saved_at=CURRENT_TIMESTAMP", many=rows)
+        db_execute(
+            """
+            INSERT INTO candle_history
+                (pair, candle_from, candle_to, open, high, low, close, volume)
+            VALUES %s
+            ON CONFLICT (pair, candle_from) DO UPDATE SET
+                candle_to = EXCLUDED.candle_to,
+                open = EXCLUDED.open,
+                high = EXCLUDED.high,
+                low = EXCLUDED.low,
+                close = EXCLUDED.close,
+                volume = EXCLUDED.volume,
+                saved_at = NOW()
+            """,
+            many=rows,
+        )
 
 
 def save_signal(pair, df, direction, force, strategy_name):
     epoch = candle_epoch(df.iloc[-1]) if df is not None and not df.empty else None
-    db_execute("INSERT INTO signal_history(pair,candle_from,signal_direction,execution_direction,force,strategy) VALUES(?,?,?,?,?,?) ON CONFLICT(pair,candle_from,signal_direction,strategy) DO UPDATE SET execution_direction=excluded.execution_direction", (pair, epoch, direction.upper(), direction.lower(), float(force), strategy_name))
+    signal_doc = {"pair": pair, "candle_from": epoch, "direction": direction.upper(),
+                  "execution_direction": direction.lower(), "force": float(force),
+                  "strategy": strategy_name, "created_at": datetime.now(timezone.utc)}
+    db_execute(
+        """
+        INSERT INTO signal_history
+            (pair, candle_from, signal_direction, execution_direction, force, strategy)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (pair, candle_from, signal_direction, strategy) DO UPDATE
+            SET execution_direction = EXCLUDED.execution_direction
+        """,
+        (
+            pair, epoch, direction,
+            direction.lower(),
+            float(force), strategy_name
+        ),
+    )
 
 
-def save_trade(order_id, pair, signal_direction, execution_direction, force, strategy_name, accepted, reject_reason=None, amount=None):
-    stake = BASE_AMOUNT if amount is None else float(amount)
-    db_execute("INSERT OR IGNORE INTO trade_history(iq_order_id,pair,signal_direction,execution_direction,amount,expiration_minutes,force,strategy,status,reject_reason) VALUES(?,?,?,?,?,?,?,?,?,?)", (str(order_id) if order_id is not None else None, pair, signal_direction, execution_direction, stake, EXPIRATION, float(force), strategy_name, "accepted" if accepted else "rejected", str(reject_reason)[:500] if reject_reason else None))
+def save_trade(
+    order_id, pair, signal_direction, execution_direction,
+    force, strategy_name, accepted, reject_reason=None
+):
+    db_execute(
+        """
+        INSERT INTO trade_history
+            (iq_order_id, pair, signal_direction, execution_direction,
+             amount, expiration_minutes, force, strategy, status, reject_reason)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (iq_order_id) DO NOTHING
+        """,
+        (
+            str(order_id) if order_id is not None else None,
+            pair,
+            signal_direction,
+            execution_direction,
+            Decimal(str(BASE_AMOUNT)),
+            EXPIRATION,
+            float(force),
+            strategy_name,
+            "accepted" if accepted else "rejected",
+            str(reject_reason)[:500] if reject_reason else None,
+        ),
+    )
 
 
 def get_pair_win_rate(pair):
+    """Win rate calculated only from resolved accepted trades in PostgreSQL."""
     if not db_connect():
+        logging.warning("Aprendizaje bloqueado: PostgreSQL no está disponible para %s.", pair)
         return None
-    row = db_conn.execute("SELECT SUM(outcome='win'),SUM(outcome='loss') FROM trade_history WHERE pair=? AND status='accepted'", (pair,)).fetchone()
-    wins, losses = int(row[0] or 0), int(row[1] or 0)
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*) FILTER (WHERE outcome='win'),
+                          COUNT(*) FILTER (WHERE outcome='loss')
+                   FROM trade_history
+                   WHERE pair=%s AND status='accepted'""",
+                (pair,),
+            )
+            wins, losses = cur.fetchone()
+    except Exception:
+        logging.exception("No se pudo consultar el aprendizaje PostgreSQL para %s.", pair)
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        return None
+
+    wins, losses = int(wins or 0), int(losses or 0)
     total = wins + losses
     if total < LEARNING_MIN_TRADES:
+        logging.info(
+            "APRENDIZAJE %s: muestra insuficiente %s/%s operaciones resueltas.",
+            pair, total, LEARNING_MIN_TRADES
+        )
         return None
-    return round(100 * wins / total)
+    rate = round((wins / total) * 100)
+    logging.info(
+        "APRENDIZAJE %s | ganadas=%s perdidas=%s | tasa=%s%% | muestra=%s",
+        pair, wins, losses, rate, total
+    )
+    return rate
 
 
 def settle_pending_trades():
+    """Poll accepted 1-minute orders and persist final outcomes in PostgreSQL."""
     global LAST_RESULT_CHECK
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
@@ -375,64 +576,219 @@ def settle_pending_trades():
     LAST_RESULT_CHECK = now
     if iq is None or not db_connect():
         return
-    pending = db_conn.execute("SELECT iq_order_id,pair,created_at FROM trade_history WHERE status='accepted' AND outcome IS NULL AND iq_order_id IS NOT NULL ORDER BY created_at LIMIT 100").fetchall()
-    for trade in pending:
+
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """SELECT iq_order_id, pair, created_at
+                   FROM trade_history
+                   WHERE status='accepted' AND outcome IS NULL
+                     AND iq_order_id IS NOT NULL
+                   ORDER BY created_at LIMIT 100"""
+            )
+            pending = [
+                {"order_id": row[0], "pair": row[1], "created_at": row[2]}
+                for row in cur.fetchall()
+            ]
+    except Exception:
+        logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
         try:
-            created = datetime.fromisoformat(str(trade["created_at"]).replace("Z", "+00:00"))
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if (datetime.now(timezone.utc) - created).total_seconds() < EXPIRATION * 60 + 5:
-                continue
-            profit = iq.check_win_v4(int(trade["iq_order_id"]))
+            db_conn.rollback()
+        except Exception:
+            pass
+        return
+
+    for trade in pending:
+        order_id = trade.get("order_id")
+        if order_id is None:
+            continue
+        created = trade.get("created_at")
+        try:
+            if created is not None:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - created).total_seconds()
+                if age < (EXPIRATION * 60 + 5):
+                    continue
+            profit = iq.check_win_v4(int(order_id))
             if profit is None:
                 continue
             profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
-            db_execute("UPDATE trade_history SET outcome=?,result_profit=?,closed_at=? WHERE iq_order_id=? AND outcome IS NULL", (outcome, profit, datetime.now(timezone.utc).isoformat(), str(trade["iq_order_id"])))
-            logging.info("OPERACIÓN ORIGINAL CERRADA | %s | %s | beneficio=%s", trade["pair"], outcome, profit)
+            closed_at = datetime.now(timezone.utc)
+            if db_execute(
+                """UPDATE trade_history
+                   SET outcome=%s, result_profit=%s, closed_at=%s
+                   WHERE iq_order_id=%s AND outcome IS NULL""",
+                (outcome, profit, closed_at, str(order_id)),
+            ):
+                logging.info(
+                    "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
+                    order_id, trade.get("pair"), outcome, profit
+                )
         except Exception:
-            logging.exception("No se pudo liquidar la operación original %s", trade["iq_order_id"])
-    settle_learning_trades(iq)
+            logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
 
 
 def get_daily_statistics(report_date):
+    """Return operational statistics for a date in the Bogota timezone."""
     if not db_connect():
         return None
-    day = report_date.isoformat()
-    signals = db_conn.execute("SELECT pair,COUNT(*),AVG(force) FROM signal_history WHERE substr(created_at,1,10)=? GROUP BY pair ORDER BY pair", (day,)).fetchall()
-    trades = db_conn.execute("SELECT pair,COUNT(*),SUM(status='accepted'),SUM(status='rejected'),SUM(status='accepted' AND outcome IS NULL),SUM(outcome='win'),SUM(outcome='loss'),SUM(outcome='draw'),SUM(CASE WHEN status='accepted' THEN amount ELSE 0 END),SUM(COALESCE(result_profit,0)) FROM trade_history WHERE substr(created_at,1,10)=? GROUP BY pair ORDER BY pair", (day,)).fetchall()
-    return {"signals": signals, "trades": trades, "rejects": []}
+
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT pair, COUNT(*) AS signals,
+                       ROUND(AVG(force)::numeric, 2) AS avg_force
+                FROM signal_history
+                WHERE (to_timestamp(candle_from) AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY pair ORDER BY pair
+                """,
+                (report_date,),
+            )
+            signal_rows = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT pair,
+                       COUNT(*) AS attempts,
+                       COUNT(*) FILTER (WHERE status = 'accepted') AS accepted,
+                       COUNT(*) FILTER (WHERE status = 'rejected') AS rejected,
+                       COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                       COUNT(*) FILTER (WHERE outcome = 'win') AS wins,
+                       COUNT(*) FILTER (WHERE outcome = 'loss') AS losses,
+                       COUNT(*) FILTER (WHERE outcome = 'draw') AS draws,
+                       COALESCE(SUM(amount) FILTER (WHERE status = 'accepted'), 0) AS invested,
+                       COALESCE(SUM(result_profit), 0) AS net_profit
+                FROM trade_history
+                WHERE (created_at AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY pair ORDER BY pair
+                """,
+                (report_date,),
+            )
+            trade_rows = cur.fetchall()
+
+            cur.execute(
+                """
+                SELECT COALESCE(NULLIF(reject_reason, ''), 'Motivo no informado') AS reason,
+                       COUNT(*) AS occurrences
+                FROM trade_history
+                WHERE status = 'rejected'
+                  AND (created_at AT TIME ZONE 'America/Bogota')::date = %s
+                GROUP BY 1
+                ORDER BY occurrences DESC, reason
+                LIMIT 5
+                """,
+                (report_date,),
+            )
+            reject_rows = cur.fetchall()
+
+        return {"signals": signal_rows, "trades": trade_rows, "rejects": reject_rows}
+    except Exception:
+        logging.exception("No se pudieron consultar las estadísticas diarias.")
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        return None
 
 
 def send_daily_statistics(report_date):
+    """Send a Telegram report with signals and order execution metrics."""
     stats = get_daily_statistics(report_date)
     if stats is None:
+        logging.warning("Informe estadístico omitido: PostgreSQL no disponible.")
         return False
-    signal_map = {r[0]: {"count": int(r[1] or 0), "avg_force": r[2]} for r in stats["signals"]}
-    trade_map = {r[0]: {"attempts":int(r[1] or 0),"accepted":int(r[2] or 0),"rejected":int(r[3] or 0),"pending":int(r[4] or 0),"wins":int(r[5] or 0),"losses":int(r[6] or 0),"draws":int(r[7] or 0),"invested":float(r[8] or 0),"net":float(r[9] or 0)} for r in stats["trades"]}
-    total_wins = sum(x["wins"] for x in trade_map.values())
-    total_losses = sum(x["losses"] for x in trade_map.values())
-    total = total_wins + total_losses
-    lines = [f"📈 ESTADÍSTICAS DIARIAS | {report_date:%d/%m/%Y}", "Cuenta PRACTICE | SQLite", f"Ganadas originales: {total_wins} | Perdidas: {total_losses}", f"Acierto original: {100*total_wins/total:.1f}%" if total else "Acierto original: sin muestra", "", "DESGLOSE POR PAR"]
-    for pair in sorted(set(signal_map) | set(trade_map)):
-        sg = signal_map.get(pair, {"count":0,"avg_force":None})
-        tr = trade_map.get(pair, {"accepted":0,"rejected":0,"wins":0,"losses":0,"net":0})
-        lines.append(f"{pair}: señales {sg['count']} | aceptadas {tr['accepted']} | rechazadas {tr['rejected']} | W/L {tr['wins']}/{tr['losses']} | neto {tr['net']:.2f}")
-    learner = learning_daily_stats()
-    lines.extend(["", f"🧠 APRENDIZAJE: operaciones {learner['total']} | W/L {learner['wins']}/{learner['losses']} | neto {learner['net']:.2f}"])
-    return tg("\n".join(lines))
+
+    signal_map = {
+        row[0]: {"count": int(row[1]), "avg_force": row[2]}
+        for row in stats["signals"]
+    }
+    trade_map = {
+        row[0]: {
+            "attempts": int(row[1]), "accepted": int(row[2]),
+            "rejected": int(row[3]), "pending": int(row[4]),
+            "wins": int(row[5]), "losses": int(row[6]), "draws": int(row[7]),
+            "invested": row[8], "net": row[9],
+        }
+        for row in stats["trades"]
+    }
+
+    all_pairs = sorted(set(signal_map) | set(trade_map) | set(PARES))
+    total_signals = sum(v["count"] for v in signal_map.values())
+    total_attempts = sum(v["attempts"] for v in trade_map.values())
+    total_accepted = sum(v["accepted"] for v in trade_map.values())
+    total_rejected = sum(v["rejected"] for v in trade_map.values())
+    total_pending = sum(v["pending"] for v in trade_map.values())
+    total_wins = sum(v["wins"] for v in trade_map.values())
+    total_losses = sum(v["losses"] for v in trade_map.values())
+    total_draws = sum(v["draws"] for v in trade_map.values())
+    total_resolved = total_wins + total_losses + total_draws
+    total_invested = sum((v["invested"] for v in trade_map.values()), Decimal("0"))
+    total_net = sum((v["net"] for v in trade_map.values()), Decimal("0"))
+
+    lines = [
+        f"📈 ESTADÍSTICAS DIARIAS | {report_date.strftime('%d/%m/%Y')}",
+        "Mercado normal · M1 · Cuenta PRACTICE",
+        f"Señales registradas: {total_signals}",
+        f"Intentos de orden: {total_attempts}",
+        f"Órdenes aceptadas: {total_accepted}",
+        f"Órdenes rechazadas: {total_rejected}",
+        f"Órdenes pendientes: {total_pending}",
+        f"Tasa de aceptación: {(100 * total_accepted / total_attempts):.1f}%" if total_attempts else "Tasa de aceptación: sin operaciones",
+        f"Operaciones con resultado registrado: {total_resolved}",
+    ]
+
+    if total_resolved:
+        lines.append(f"Acierto sobre operaciones resueltas: {(100 * total_wins / total_resolved):.1f}%")
+        lines.append(f"Ganadas: {total_wins} | Perdidas: {total_losses} | Empates: {total_draws}")
+        lines.append(f"Resultado neto registrado: {total_net}")
+    else:
+        lines.append("Acierto/beneficio: aún no disponible; falta registrar el cierre financiero de cada operación.")
+
+    lines.append(f"Importe total de órdenes aceptadas: {total_invested}")
+    if stats["rejects"]:
+        lines.extend(["", "⚠️ MOTIVOS DE RECHAZO MÁS FRECUENTES"])
+        for reason, occurrences in stats["rejects"]:
+            lines.append(f"{occurrences} × {str(reason)[:180]}")
+
+    lines.extend(["", "📊 DESGLOSE POR PAR"])
+
+    for pair in all_pairs:
+        sig = signal_map.get(pair, {"count": 0, "avg_force": None})
+        tr = trade_map.get(pair, {
+            "attempts": 0, "accepted": 0, "rejected": 0, "pending": 0,
+            "wins": 0, "losses": 0, "draws": 0,
+            "invested": 0, "net": 0,
+        })
+        avg_force = f"{float(sig['avg_force']):.1f}%" if sig["avg_force"] is not None else "N/D"
+        lines.append(
+            f"{pair}: señales {sig['count']} | dato histórico medio {avg_force} | "
+            f"aceptadas {tr['accepted']} | rechazadas {tr['rejected']}"
+        )
+
+    lines.append("")
+    lines.append("Nota: las métricas de ganancia y acierto solo se mostrarán cuando se registre el resultado final de cada orden.")
+    message = "\n".join(lines)
+    logging.info("Informe estadístico diario preparado para %s.", report_date)
+    return tg(message)
 
 
 def maybe_send_daily_statistics():
+    """Send yesterday's summary once, shortly after midnight in Colombia."""
     global STATS_LAST_CHECK_MINUTE, STATS_LAST_REPORTED_DATE
+
     now = datetime.now(ZoneInfo("America/Bogota"))
     minute_key = now.strftime("%Y-%m-%d %H:%M")
     if minute_key == STATS_LAST_CHECK_MINUTE:
         return
     STATS_LAST_CHECK_MINUTE = minute_key
+
     if now.hour == 0 and now.minute >= 5 and STATS_LAST_REPORTED_DATE != now.date():
         from datetime import timedelta
-        if send_daily_statistics(now.date() - timedelta(days=1)):
+        report_date = now.date() - timedelta(days=1)
+        if send_daily_statistics(report_date):
             STATS_LAST_REPORTED_DATE = now.date()
 
 
@@ -743,197 +1099,193 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + signal_text
     )
 
-    # Por diseño, los análisis completos se conservan solo en logs; Telegram
-    # se reserva para señales válidas y entradas aceptadas.
-    logging.info("%s: análisis detallado generado; no se envía a Telegram por configuración.", pair)
+    tg(message)
+    logging.info("%s: análisis M1 enviado a Telegram.", pair)
 
 
-def ejecutar_aprendizaje(par, direccion, fuerza, estrategia, candle_from, adaptive=None):
-    """Única función de compra habilitada: ejecuta el importe del motor adaptativo."""
-    if not learning_can_trade():
-        logging.warning("APRENDIZAJE detenido por límite diario o por máximo de operaciones.")
-        return False
+def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     try:
-        accepted, order_id = iq.buy(LEARNING_AMOUNT, par, direccion, EXPIRATION)
+        estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
-        logging.exception("Error ejecutando orden de aprendizaje.")
-        tg(f"⚠️ APRENDIZAJE: error de orden en {par}: {str(exc)[:180]}")
+        logging.exception("Error enviando orden a IQ Option.")
+        save_trade(
+            None, par, signal_direction, direccion, fuerza, tipo, False,
+            reject_reason=f"Exception: {exc}"
+        )
+        tg(
+            f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
+            f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
+        )
         return False
-    if not accepted:
-        logging.warning("Orden de aprendizaje rechazada | %s | %s", par, order_id)
+
+    if estado:
+        logging.info(
+            "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
+            direccion.upper(), par, id_op
+        )
+        save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        tg(
+            "✅ ENTRADA EJECUTADA\n"
+            f"Par: {par}\n"
+            f"Dirección ejecutada: {direccion.upper()}\n"
+            f"Señal original: {signal_direction.upper()}\n"
+            f"Importe: {BASE_AMOUNT}\n"
+            f"Expiración: {EXPIRATION} minuto\n"
+            f"Índice del análisis: {float(fuerza):.0f}/100\n"
+            f"Estrategia: {tipo}\n"
+            f"ID: {id_op}"
+        )
+        return True
+    else:
+        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
+        rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
+        save_trade(
+            None, par, signal_direction, direccion, fuerza, tipo, False,
+            reject_reason=rejection_reason
+        )
+        tg(
+            f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
+            f"Dirección solicitada: {direccion.upper()}\n"
+            f"Índice del análisis: {float(fuerza):.0f}/100\n"
+            f"Motivo devuelto: {rejection_reason[:250]}"
+        )
         return False
-    features = {"force": float(fuerza), "strategy": str(estrategia), "source": "adaptive_learning",
-                "threshold_used": float((adaptive or {}).get("threshold", LEARNING_MIN_FORCE)),
-                "adaptive_samples": int((adaptive or {}).get("samples", 0)),
-                "adaptive_win_rate": float((adaptive or {}).get("win_rate", 0.0))}
-    execute_learning_trade(str(order_id), par, direccion, LEARNING_AMOUNT, EXPIRATION, candle_from, features)
-    tg("🧠 ENTRADA MOTOR ADAPTATIVO\n" + f"Par: {par}\nDirección: {direccion.upper()}\nImporte: {LEARNING_AMOUNT} USD\nExpiración: {EXPIRATION} minuto\nFuerza: {float(fuerza):.1f}/100\nUmbral adaptativo: {features['threshold_used']:.1f}\nID: {order_id}")
-    logging.info("ORDEN APRENDIZAJE ACEPTADA | %s | %s | %s USD | ID=%s", par, direccion.upper(), LEARNING_AMOUNT, order_id)
-    return True
 
 
 def run():
-    """Analiza M1 por par y procesa una señal inmediatamente si es válida."""
+    """Analiza hasta MAX_PARES por minuto y permite una sola entrada real por minuto."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
     connect()
     init_database()
+    if REDIS_URL:
+        redis_connect()
 
     logging.info(
-        "Bot listo en modo SOLO APRENDIZAJE: estrategia OHLC genera candidatas, umbral adaptativo decide; "
-        "NO se ejecutan órdenes originales. Cuenta PRACTICE; importe aprendizaje=%.2f USD; expiración=%s minuto.",
-        LEARNING_AMOUNT, EXPIRATION
+        "Bot listo | OTC TURBO | análisis de hasta %s pares por minuto | "
+        "sin filtros de confirmación de patrón | máximo %s orden por minuto | "
+        "PRACTICE | expiración %s minuto.",
+        MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION
     )
+    tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
+       f"Análisis: hasta {MAX_PARES} pares por minuto\n"
+       "Entradas: sin filtros adicionales de confirmación; una orden máxima por minuto.\n"
+       f"Expiración: {EXPIRATION} minuto(s).")
 
     while True:
         try:
             maybe_send_daily_statistics()
             settle_pending_trades()
+            if REDIS_URL and redis_client is None:
+                redis_connect()
+
             server_time = int(iq.get_server_timestamp())
-            segundos = server_time % 60
-            vela = server_time // 60
+            current_minute = server_time // 60
+            seconds = server_time % 60
 
-            if segundos >= ANALYSIS_START and vela != ULTIMA_VELA_ANALIZADA:
-                ULTIMA_VELA_ANALIZADA = vela
-                executed = False
+            if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
+                ULTIMA_VELA_ANALIZADA = current_minute
+                pairs = get_all_available_pairs()
+                if not pairs:
+                    logging.warning("No hay pares OTC confirmados y compatibles para analizar.")
+                    time.sleep(0.2)
+                    continue
 
-                # Obtiene el universo OTC y selecciona SOLO un par en este minuto.
-                pares_disponibles = get_all_available_pairs()
-                if pares_disponibles:
-                    indice = PAIR_ROTATION_INDEX % len(pares_disponibles)
-                    par_seleccionado = pares_disponibles[indice]
-                    PAIR_ROTATION_INDEX = (indice + 1) % len(pares_disponibles)
-                    pares_ciclo = [par_seleccionado]
-                    logging.info(
-                        "ROTACIÓN M1 | par=%s | posición=%s/%s | análisis de un solo par",
-                        par_seleccionado, indice + 1, len(pares_disponibles)
-                    )
-                else:
-                    pares_ciclo = []
-                    logging.warning("No hay pares TURBO OTC cuya disponibilidad se haya podido confirmar; se omite este minuto.")
+                # Round-robin: rota el orden inicial, pero examina todos los pares seleccionados.
+                offset = PAIR_ROTATION_INDEX % len(pairs)
+                ordered_pairs = pairs[offset:] + pairs[:offset]
+                PAIR_ROTATION_INDEX = (offset + 1) % len(pairs)
+                ordered_pairs = ordered_pairs[:MAX_PARES] if MAX_PARES > 0 else ordered_pairs
+                trades_this_minute = 0
+                analyzed = 0
+                signals = 0
 
-                # El bucle recibe una lista de un único elemento por diseño.
-                for par in pares_ciclo:
+                logging.info("CICLO OTC M1 | pares_disponibles=%s | pares_a_analizar=%s | orden_inicial=%s",
+                             len(pairs), len(ordered_pairs), ordered_pairs[0])
+
+                for pair in ordered_pairs:
+                    now = int(iq.get_server_timestamp())
+                    if now // 60 != current_minute:
+                        logging.info("Ciclo detenido: comenzó el siguiente minuto.")
+                        break
+
                     try:
-                        pair_server_time = int(iq.get_server_timestamp())
-                        if pair_server_time // 60 != vela:
-                            logging.warning(
-                                "El minuto cambió antes de analizar %s.", par
-                            )
-                            break
-
-                        df = get_df(par, pair_server_time)
-                        if df is None or df.empty:
-                            logging.warning("%s: no hay velas M1 cerradas.", par)
+                        df = get_df(pair, now)
+                        if df is None or len(df) < 5:
+                            logging.info("%s: se omite; faltan velas M1 cerradas válidas.", pair)
                             continue
 
-                        save_candles(par, df)
-                        last_epoch = candle_epoch(df.iloc[-1])
+                        save_candles(pair, df)
+                        analyzed += 1
+                        diag = get_reversal_diagnostics(df) or {}
+                        signal = get_reversal_signal(df)
 
-                        # La estrategia inteligente utiliza únicamente las cinco velas
-                        # M1 cerradas más recientes para decidir la entrada en la sexta.
+                        # Aprendizaje estadístico en sombra: registra y resuelve resultados,
+                        # nunca modifica la estrategia ni autoriza/desautoriza órdenes.
+                        try:
+                            resolve_shadow_signals(db_conn, pair, df)
+                        except Exception:
+                            logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
-                        logging.info(
-                            "ANÁLISIS M1 | par=%s | velas_cerradas=%s | última_vela=%s",
-                            par, len(df), last_epoch
-                        )
-
-                        diagnostico = get_reversal_diagnostics(df) or {}
-                        resultado = get_reversal_signal(df)
-                        if not resultado:
-                            razones = diagnostico.get("reasons", [])
-                            logging.info(
-                                "SIN SEÑAL | %s | patrón sin confirmación | color_ultima=%s | "
-                                "color_anterior=%s | motivos=%s",
-                                par,
-                                diagnostico.get("last_color"),
-                                diagnostico.get("previous_color"),
-                                " ; ".join(str(x) for x in razones) or "sin diagnóstico"
-                            )
+                        if not signal:
+                            send_pair_analysis(pair, df, None, diag)
                             continue
 
-                        direccion_senal, fuerza_real, tipo = resultado
-                        fuerza_real = float(fuerza_real)  # índice interno de confianza, NO probabilidad de acierto.
-                        logging.info(
-                            "SEÑAL VÁLIDA DETECTADA | %s | %s | confianza_modelo=%s/100 | estrategia=%s",
-                            par, direccion_senal.upper(), fuerza_real, tipo
-                        )
+                        direction, force, strategy_name = signal
+                        force = float(force)
+                        signals += 1
                         candle_from = candle_epoch(df.iloc[-1])
-                        key = (par, candle_from, direccion_senal.lower(), tipo)
+                        entry_price = float(df.iloc[-1]["close"])
+                        try:
+                            record_shadow_signal(db_conn, pair, candle_from, direction, force,
+                                                 entry_price, diag)
+                        except Exception:
+                            logging.exception("No se pudo registrar aprendizaje sombra de %s.", pair)
+
+                        send_pair_analysis(pair, df, signal, diag)
+                        key = (pair, candle_from, direction.lower(), strategy_name)
                         if key in PROCESSED_SIGNAL_KEYS:
                             logging.info("Señal repetida omitida: %s", key)
                             continue
+                        save_signal(pair, df, direction, force, strategy_name)
 
-                        save_signal(par, df, direccion_senal, fuerza_real, tipo)
-
-                        current_time = int(iq.get_server_timestamp())
-                        if current_time // 60 != vela:
-                            logging.warning("Señal vencida; no se ejecuta: %s", key)
-                            break
-
-                        # Consulta en vivo justo antes de la compra.
-                        opened_now = get_open_turbo_assets(current_time // 60)
-                        if opened_now is None:
-                            logging.warning(
-                                "%s: disponibilidad TURBO desconocida; no se compra.",
-                                par
-                            )
-                            continue
-                        if par not in opened_now:
-                            logging.info(
-                                "%s no está abierto en TURBO; se continúa con el siguiente.",
-                                par
-                            )
+                        # Se analiza todo el universo, pero se limita a una sola orden por minuto.
+                        if trades_this_minute >= MAX_TRADES_PER_MINUTE:
+                            logging.info("Señal %s detectada; límite de órdenes de este minuto alcanzado.", pair)
                             continue
 
-                        current_time = int(iq.get_server_timestamp())
-                        if current_time // 60 != vela:
-                            logging.warning(
-                                "La señal venció durante la consulta TURBO: %s", key
-                            )
+                        now = int(iq.get_server_timestamp())
+                        if now // 60 != current_minute:
+                            logging.info("Señal vencida antes de validar compra: %s", key)
                             break
+                        opened_now = get_open_turbo_assets(current_minute)
+                        if opened_now is None or pair not in opened_now:
+                            logging.info("%s: señal detectada pero el activo no está confirmado abierto en TURBO.", pair)
+                            continue
 
-                        # SQLite reserva la señal y evita duplicados tras reinicios del proceso.
                         if not claim_signal_once(key):
-                            logging.info("Señal no ejecutada por bloqueo de duplicados: %s", key)
+                            logging.info("Señal duplicada o bloqueada por Redis: %s", key)
                             continue
 
-                        direccion = direccion_senal.lower()  # Sin inversión.
-                        SEÑAL = (par, direccion_senal, fuerza_real, tipo, df, key)
-                        ULTIMA_VELA = vela
-
-                        allowed, adaptive = learning_should_trade(par, fuerza_real)
-                        logging.info(
-                            "DECISIÓN APRENDIZAJE | par=%s | fuerza=%.1f | umbral=%.1f | muestra=%s | win_rate=%.1f%% | permitido=%s | motivo=%s",
-                            par, fuerza_real, adaptive["threshold"], adaptive["samples"],
-                            adaptive["win_rate"], allowed, adaptive["reason"]
-                        )
-                        if not allowed:
-                            SEÑAL = None
-                            continue
-
-                        logging.info(
-                            "ÚNICA ORDEN HABILITADA: motor adaptativo | %s | %s | importe=%.2f USD",
-                            par, direccion.upper(), LEARNING_AMOUNT
-                        )
-                        accepted = ejecutar_aprendizaje(
-                            par, direccion, fuerza_real, tipo, candle_from, adaptive
-                        )
+                        SEÑAL = (pair, direction, force, strategy_name, df, key)
+                        ULTIMA_VELA = current_minute
+                        logging.info("ORDEN M1 | %s | %s | índice_análisis=%.1f/100 | %s",
+                                     pair, direction.upper(), force, strategy_name)
+                        # Cuenta el intento, no solo la aceptación: evita enviar varias
+                        # órdenes si IQ Option rechaza la primera por disponibilidad.
+                        trades_this_minute += 1
+                        accepted = ejecutar(pair, direction.lower(), direction, force, strategy_name)
                         SEÑAL = None
-                        if accepted:
-                            executed = True
-                        else:
-                            logging.warning("El motor adaptativo no pudo ejecutar la orden para %s.", par)
+                        if not accepted:
+                            logging.warning("IQ Option rechazó la orden de %s.", pair)
 
                     except Exception:
-                        logging.exception("Error analizando/operando %s.", par)
+                        logging.exception("Error analizando el par %s.", pair)
                         continue
 
-                logging.info(
-                    "Ciclo M1 terminado | minuto=%s | par_analizado=%s | universo_disponible=%s | entrada_aceptada=%s.",
-                    vela, (pares_ciclo[0] if pares_ciclo else "NINGUNO"), len(pares_disponibles), executed
-                )
+                logging.info("CICLO M1 FINALIZADO | analizados=%s | señales=%s | intentos_orden=%s | universo=%s",
+                             analyzed, signals, trades_this_minute, len(pairs))
 
             time.sleep(0.15)
 
@@ -945,6 +1297,8 @@ def run():
             except Exception:
                 logging.exception("No se pudo restablecer IQ Option.")
                 time.sleep(5)
+            if REDIS_URL and redis_client is None:
+                redis_connect()
 
 
 if __name__ == "__main__":
