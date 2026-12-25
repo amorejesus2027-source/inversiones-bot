@@ -15,6 +15,7 @@ from iqoptionapi.stable_api import IQ_Option
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
+from evolution import init_evolution, active_config, record_features, run_evolution
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -48,7 +49,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "500"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -87,6 +88,10 @@ ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
 ADAPTIVE_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("ADAPTIVE_MIN_WIN_RATE", "65"))))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
+LAST_EVOLUTION_CHECK = 0.0
+EVOLUTION_ENABLED = os.getenv("EVOLUTION_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+EVOLUTION_INTERVAL = max(300, int(os.getenv("EVOLUTION_INTERVAL", "900")))
+EVOLUTION_MIN_SAMPLES = max(30, int(os.getenv("EVOLUTION_MIN_SAMPLES", "40")))
 
 # Consulta de catálogo con timeout: algunas versiones de iqoptionapi dejan
 # get_all_init_v2() esperando indefinidamente. Un hilo daemon evita congelar
@@ -455,8 +460,10 @@ def init_database():
             return
 
     if not init_learning(db_conn):
-        logging.warning("Aprendizaje en observación no disponible; el bot seguirá sin modificar la estrategia.")
-    logging.info("Tablas PostgreSQL, estadísticas y aprendizaje en observación listas.")
+        logging.warning("Aprendizaje sombra no disponible.")
+    if not init_evolution(db_conn):
+        logging.warning("Motor evolutivo no disponible; se usarán parámetros base.")
+    logging.info("PostgreSQL, aprendizaje sombra y motor evolutivo inicializados.")
 
 
 def candle_epoch(row):
@@ -1415,16 +1422,23 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis de hasta %s pares por minuto | "
-        "máximo %s orden por minuto | PRACTICE | expiración %s minuto | aprendizaje adaptativo=%s.",
-        MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION, ADAPTIVE_LEARNING_ENABLED
+        "máximo %s orden por minuto | PRACTICE | expiración %s minuto | aprendizaje evolutivo=%s.",
+        MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        f"Análisis: hasta {MAX_PARES} pares por minuto\n"
-       "Aprendizaje: observación, sin modificar la estrategia.\n"
+       "Aprendizaje: sombra separada + evolución basada en operaciones reales liquidadas.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
     while True:
         try:
+            global LAST_EVOLUTION_CHECK
+            if EVOLUTION_ENABLED and db_conn is not None and time.time() - LAST_EVOLUTION_CHECK >= EVOLUTION_INTERVAL:
+                LAST_EVOLUTION_CHECK = time.time()
+                report = run_evolution(db_conn, min_samples=EVOLUTION_MIN_SAMPLES)
+                logging.info("EVOLUCIÓN | %s", report)
+                if report.get("status") == "UPDATED":
+                    tg("🧬 EVOLUCIÓN APROBADA EN PRACTICE\n" + str(report.get("changes", {})))
             # No se consulta get_server_timestamp aquí: algunos forks de iqoptionapi
             # pueden dejar esa llamada esperando y congelar el bucle principal.
             # Railway mantiene el reloj del contenedor sincronizado por UTC.
@@ -1489,8 +1503,9 @@ def run():
 
                         save_candles(pair, df)
                         analyzed += 1
-                        diag = get_reversal_diagnostics(df) or {}
-                        signal = get_reversal_signal(df)
+                        evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
+                        diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
+                        signal = get_reversal_signal(df, config=evo_cfg)
 
                         try:
                             resolve_shadow_signals(db_conn, pair, df)
@@ -1508,6 +1523,7 @@ def run():
                         candle_from = candle_epoch(df.iloc[-1])
                         entry_price = float(df.iloc[-1]["close"])
                         try:
+                            record_features(db_conn, pair, candle_from, direction, diag)
                             record_shadow_signal(
                                 db_conn, pair, candle_from, direction, force, entry_price, diag
                             )
@@ -1537,34 +1553,8 @@ def run():
                             logging.info("%s: señal detectada, pero no se confirmó abierto TURBO.", pair)
                             continue
 
-                        # Aprendizaje adaptativo activo: puede autorizar o bloquear
-                        # órdenes, pero nunca cambia las reglas de strategy.py.
-                        if ADAPTIVE_LEARNING_ENABLED:
-                            decision = adaptive_trade_decision(
-                                db_conn,
-                                pair,
-                                direction,
-                                window=ADAPTIVE_WINDOW,
-                                min_samples=ADAPTIVE_MIN_SAMPLES,
-                                min_win_rate=ADAPTIVE_MIN_WIN_RATE,
-                            )
-                            logging.info(
-                                "APRENDIZAJE ADAPTATIVO | %s | %s | estado=%s | "
-                                "muestras=%s | acierto=%.2f%% | motivo=%s",
-                                pair, direction.upper(), decision["status"],
-                                decision["samples"], decision["win_rate"],
-                                decision["reason"],
-                            )
-                            if not decision["authorized"]:
-                                tg(
-                                    "🧠 APRENDIZAJE BLOQUEÓ LA SEÑAL\\n"
-                                    f"Par: {pair} | Dirección: {direction.upper()}\\n"
-                                    f"Historial reciente: {decision['wins']}G / "
-                                    f"{decision['losses']}P ({decision['win_rate']:.2f}%)\\n"
-                                    f"Muestra: {decision['samples']}/{ADAPTIVE_MIN_SAMPLES}\\n"
-                                    f"Motivo: {decision['reason']}"
-                                )
-                                continue
+                        # Las señales sombra se mantienen separadas; la autorización evolutiva
+                        # usa únicamente operaciones reales liquidadas por IQ Option.
 
                         if not claim_signal_once(key):
                             logging.info("Señal duplicada o bloqueada por Redis: %s", key)
