@@ -46,7 +46,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = 333
+BASE_AMOUNT = 189
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -57,7 +57,8 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Universo dinámico: todos los activos OTC que IQ Option confirme abiertos en TURBO.
 # TURBO corresponde a opciones binarias de 1 minuto; se consulta en cada ciclo M1.
 PARES_PREFERIDOS = []
-MAX_PARES = 30  # Máximo 30 pares OTC abiertos y confirmados en TURBO por ciclo M1.
+MAX_PARES = 30  # Universo máximo; se analiza un solo par por minuto.
+PAIR_ROTATION_INDEX = 0  # Rotación round-robin entre los pares OTC disponibles.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
@@ -1120,7 +1121,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
 def run():
     """Analiza M1 por par y procesa una señal inmediatamente si es válida."""
-    global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA
+    global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
     connect()
@@ -1129,7 +1130,7 @@ def run():
         redis_connect()
 
     logging.info(
-        "Bot listo: máximo 30 pares OTC abiertos detectados en TURBO; estrategia de 5 velas cerradas + soporte para CALL y continuidad bajista para PUT, "
+        "Bot listo: un solo par OTC por minuto, rotando entre hasta 30 disponibles; estrategia OHLC de 5 velas cerradas + soporte para CALL y continuidad bajista para PUT, "
         "entrada durante la sexta vela, cuenta PRACTICE y expiración %s minuto.",
         EXPIRATION
     )
@@ -1148,12 +1149,22 @@ def run():
                 ULTIMA_VELA_ANALIZADA = vela
                 executed = False
 
-                # Selecciona TODOS los activos que estén abiertos en TURBO en este ciclo.
-                pares_ciclo = get_all_available_pairs()
-                if not pares_ciclo:
-                    logging.warning("No hay pares TURBO cuya disponibilidad se haya podido confirmar; se omite este ciclo.")
+                # Obtiene el universo OTC y selecciona SOLO un par en este minuto.
+                pares_disponibles = get_all_available_pairs()
+                if pares_disponibles:
+                    indice = PAIR_ROTATION_INDEX % len(pares_disponibles)
+                    par_seleccionado = pares_disponibles[indice]
+                    PAIR_ROTATION_INDEX = (indice + 1) % len(pares_disponibles)
+                    pares_ciclo = [par_seleccionado]
+                    logging.info(
+                        "ROTACIÓN M1 | par=%s | posición=%s/%s | análisis de un solo par",
+                        par_seleccionado, indice + 1, len(pares_disponibles)
+                    )
+                else:
+                    pares_ciclo = []
+                    logging.warning("No hay pares TURBO OTC cuya disponibilidad se haya podido confirmar; se omite este minuto.")
 
-                # Analiza todos los pares disponibles sin reutilizar pares cerrados.
+                # El bucle recibe una lista de un único elemento por diseño.
                 for par in pares_ciclo:
                     try:
                         pair_server_time = int(iq.get_server_timestamp())
@@ -1255,12 +1266,12 @@ def run():
                         if accepted:
                             executed = True
                             logging.info(
-                                "Entrada aceptada para %s; se continúa analizando los demás OTC disponibles.",
+                                "Entrada aceptada para %s; este minuto solo se analiza un par.",
                                 par
                             )
                         else:
                             logging.warning(
-                                "IQ Option rechazó %s; se continúa con el siguiente par.",
+                                "IQ Option rechazó %s; no se analiza otro par hasta el próximo minuto.",
                                 par
                             )
 
@@ -1269,8 +1280,8 @@ def run():
                         continue
 
                 logging.info(
-                    "Ciclo M1 terminado | minuto=%s | pares_disponibles=%s | entrada_aceptada=%s.",
-                    vela, len(pares_ciclo), executed
+                    "Ciclo M1 terminado | minuto=%s | par_analizado=%s | universo_disponible=%s | entrada_aceptada=%s.",
+                    vela, (pares_ciclo[0] if pares_ciclo else "NINGUNO"), len(pares_disponibles), executed
                 )
 
             time.sleep(0.15)
