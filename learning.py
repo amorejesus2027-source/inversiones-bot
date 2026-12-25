@@ -1,7 +1,8 @@
 """Aprendizaje estadístico en sombra para IQ Option M1 usando PostgreSQL.
 
-Registra señales virtuales y las resuelve con la primera vela cerrada posterior.
-No envía órdenes, no bloquea señales y nunca modifica strategy.py.
+Registra señales hipotéticas y las resuelve con la primera vela cerrada posterior.
+Guarda por separado el índice de fuerza de la estrategia y el porcentaje de cuerpo
+real de la última vela. Nunca envía órdenes ni modifica strategy.py.
 """
 from datetime import datetime, timezone
 
@@ -18,6 +19,7 @@ def init_learning(conn):
                     candle_from BIGINT NOT NULL,
                     direction TEXT NOT NULL CHECK (direction IN ('call','put')),
                     force DOUBLE PRECISION NOT NULL,
+                    candle_body_pct DOUBLE PRECISION,
                     entry_price DOUBLE PRECISION NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     outcome TEXT,
@@ -28,7 +30,10 @@ def init_learning(conn):
                     UNIQUE(pair, candle_from, direction)
                 )
             """)
+            # Migración compatible con tablas learning_shadow creadas por versiones anteriores.
+            cur.execute("ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS candle_body_pct DOUBLE PRECISION")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_learning_shadow_pair_status ON learning_shadow(pair, status)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_learning_shadow_pair_direction_body ON learning_shadow(pair, direction, candle_body_pct)")
         conn.commit()
         return True
     except Exception:
@@ -37,19 +42,29 @@ def init_learning(conn):
 
 
 def record_shadow_signal(conn, pair, candle_from, direction, force, entry_price, features=None):
-    """Registra una operación hipotética; `features` se reserva para ampliaciones."""
+    """Registra señal hipotética, guardando también el cuerpo % de la última vela."""
     if conn is None or candle_from is None:
         return False
     side = str(direction).lower()
     if side not in ("call", "put"):
         return False
+    body_pct = None
+    if isinstance(features, dict):
+        try:
+            value = features.get("last_force_pct")
+            body_pct = float(value) if value is not None else None
+            if body_pct is not None:
+                body_pct = max(0.0, min(100.0, body_pct))
+        except (TypeError, ValueError):
+            body_pct = None
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                INSERT INTO learning_shadow(pair, candle_from, direction, force, entry_price)
-                VALUES (%s,%s,%s,%s,%s)
+                INSERT INTO learning_shadow
+                    (pair, candle_from, direction, force, candle_body_pct, entry_price)
+                VALUES (%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(pair, candle_from, direction) DO NOTHING
-            """, (str(pair), int(candle_from), side, float(force), float(entry_price)))
+            """, (str(pair), int(candle_from), side, float(force), body_pct, float(entry_price)))
         conn.commit()
         return True
     except Exception:
