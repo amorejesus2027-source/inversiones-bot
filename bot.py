@@ -1,7 +1,6 @@
 import time
 import os
 import logging
-import math
 import queue
 import threading
 from decimal import Decimal
@@ -14,8 +13,7 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
-from learning import (init_learning, record_shadow_signal, resolve_shadow_signals,
-                      shadow_pair_stats, automatic_learning_decision)
+from learning import init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -49,7 +47,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "350"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "399"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -82,36 +80,8 @@ redis_client = None
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
-AUTO_LEARNING_ENABLED = os.getenv("AUTO_LEARNING_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
-AUTO_LEARNING_MIN_SAMPLES = max(10, int(os.getenv("AUTO_LEARNING_MIN_SAMPLES", "30")))
-AUTO_LEARNING_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("AUTO_LEARNING_MIN_WIN_RATE", "55"))))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
-
-# Consulta de catálogo con timeout: algunas versiones de iqoptionapi dejan
-# get_all_init_v2() esperando indefinidamente. Un hilo daemon evita congelar
-# el ciclo M1; solo se permite una consulta simultánea.
-_INIT_V2_LOCK = threading.Lock()
-_INIT_V2_READY = threading.Event()
-_INIT_V2_BUSY = False
-_INIT_V2_RESULT = None
-_INIT_V2_ERROR = None
-_INIT_V2_FETCHED_AT = 0.0
-_INIT_V2_CACHE_SECONDS = 20.0
-_INIT_V2_TIMEOUT_SECONDS = 8.0
-LAST_HEARTBEAT = 0.0
-LAST_WAIT_LOG = 0.0
-SETTLEMENT_THREAD_LOCK = threading.Lock()
-SETTLEMENT_THREAD_RUNNING = False
-DAILY_STATS_THREAD_LOCK = threading.Lock()
-DAILY_STATS_THREAD_RUNNING = False
-CANDLE_CALL_LOCK = threading.Lock()
-CANDLE_CALL_BUSY = False
-CANDLE_CALL_RESULT = None
-CANDLE_CALL_ERROR = None
-CANDLE_CALL_READY = threading.Event()
-CANDLE_CALL_STARTED = 0.0
-CANDLE_CALL_TIMEOUT_SECONDS = 8.0
 
 
 def redis_connect():
@@ -597,60 +567,18 @@ def get_pair_win_rate(pair):
     return rate
 
 
-def _extract_iqoption_profit(result):
-    """Extrae beneficio neto de respuestas IQ Option escalares o anidadas.
-
-    Algunas versiones/forks devuelven (estado, beneficio), otras anidan el
-    beneficio en otra tupla/lista/dict. Nunca convierte una tupla completa a
-    float ni interpreta estados desconocidos como una pérdida.
-    """
-    def numeric(value, depth=0):
-        if depth > 5 or value is None or isinstance(value, bool):
-            return None
-        if isinstance(value, dict):
-            for key in ("net_profit", "profit", "result_profit", "profit_amount", "amount"):
-                if key in value:
-                    found = numeric(value[key], depth + 1)
-                    if found is not None:
-                        return found
-            return None
-        if isinstance(value, (tuple, list)):
-            # Respuestas conocidas: (status, profit), (profit, status) o anidadas.
-            # Se ignoran booleanos/estados y se busca un número finito real.
-            candidates = list(value[1:]) + list(value[:1]) if len(value) > 1 else list(value)
-            for item in candidates:
-                found = numeric(item, depth + 1)
-                if found is not None:
-                    return found
-            return None
-        try:
-            number = float(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return number if math.isfinite(number) else None
-
-    return numeric(result)
-
-
 def settle_pending_trades():
-    """Consulta resultados en una conexión PostgreSQL propia, fuera del ciclo M1."""
+    """Poll accepted 1-minute orders and persist final outcomes in PostgreSQL."""
     global LAST_RESULT_CHECK
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
     LAST_RESULT_CHECK = now
-    if iq is None or psycopg2 is None or not DATABASE_URL:
+    if iq is None or not db_connect():
         return
 
-    settle_conn = None
     try:
-        settle_conn = psycopg2.connect(
-            DATABASE_URL,
-            connect_timeout=5,
-            sslmode=os.getenv("PGSSLMODE", "require"),
-        )
-        settle_conn.autocommit = False
-        with settle_conn.cursor() as cur:
+        with db_conn.cursor() as cur:
             cur.execute(
                 """SELECT iq_order_id, pair, created_at
                    FROM trade_history
@@ -662,125 +590,44 @@ def settle_pending_trades():
                 {"order_id": row[0], "pair": row[1], "created_at": row[2]}
                 for row in cur.fetchall()
             ]
-        settle_conn.commit()
     except Exception:
         logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
-        if settle_conn is not None:
-            try:
-                settle_conn.rollback()
-            except Exception:
-                pass
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
         return
 
-    try:
-        for trade in pending:
-            order_id = trade.get("order_id")
-            if order_id is None:
-                continue
-            created = trade.get("created_at")
-            try:
-                if created is not None:
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - created).total_seconds()
-                    if age < (EXPIRATION * 60 + 5):
-                        continue
-                raw_result = iq.check_win_v4(int(order_id))
-                profit = _extract_iqoption_profit(raw_result)
-                if profit is None:
-                    logging.warning(
-                        "Resultado aún no interpretable | id=%s | tipo=%s | valor=%r",
-                        order_id, type(raw_result).__name__, raw_result
-                    )
+    for trade in pending:
+        order_id = trade.get("order_id")
+        if order_id is None:
+            continue
+        created = trade.get("created_at")
+        try:
+            if created is not None:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                age = (datetime.now(timezone.utc) - created).total_seconds()
+                if age < (EXPIRATION * 60 + 5):
                     continue
-                outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
-                closed_at = datetime.now(timezone.utc)
-                with settle_conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE trade_history
-                           SET outcome=%s, result_profit=%s, closed_at=%s
-                           WHERE iq_order_id=%s AND outcome IS NULL""",
-                        (outcome, profit, closed_at, str(order_id)),
-                    )
-                settle_conn.commit()
+            profit = iq.check_win_v4(int(order_id))
+            if profit is None:
+                continue
+            profit = float(profit)
+            outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
+            closed_at = datetime.now(timezone.utc)
+            if db_execute(
+                """UPDATE trade_history
+                   SET outcome=%s, result_profit=%s, closed_at=%s
+                   WHERE iq_order_id=%s AND outcome IS NULL""",
+                (outcome, profit, closed_at, str(order_id)),
+            ):
                 logging.info(
                     "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
                     order_id, trade.get("pair"), outcome, profit
                 )
-            except Exception:
-                logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
-                try:
-                    settle_conn.rollback()
-                except Exception:
-                    pass
-    finally:
-        try:
-            settle_conn.close()
         except Exception:
-            pass
-
-
-def _settlement_worker():
-    """Ejecuta el sondeo de resultados fuera del ciclo de lectura de velas."""
-    global SETTLEMENT_THREAD_RUNNING
-    try:
-        settle_pending_trades()
-    except Exception:
-        logging.exception("Error en tarea secundaria de liquidación de operaciones.")
-    finally:
-        with SETTLEMENT_THREAD_LOCK:
-            SETTLEMENT_THREAD_RUNNING = False
-DAILY_STATS_THREAD_LOCK = threading.Lock()
-DAILY_STATS_THREAD_RUNNING = False
-
-
-def schedule_settlement_check():
-    """No permite que check_win_v4 bloquee el análisis M1."""
-    global SETTLEMENT_THREAD_RUNNING
-    with SETTLEMENT_THREAD_LOCK:
-        if SETTLEMENT_THREAD_RUNNING:
-            return
-        SETTLEMENT_THREAD_RUNNING = True
-    threading.Thread(
-        target=_settlement_worker,
-        name="trade-settlement",
-        daemon=True,
-    ).start()
-
-
-def _daily_stats_worker():
-    global DAILY_STATS_THREAD_RUNNING
-    try:
-        maybe_send_daily_statistics()
-    except Exception:
-        logging.exception("Error en tarea secundaria de estadísticas diarias.")
-    finally:
-        with DAILY_STATS_THREAD_LOCK:
-            DAILY_STATS_THREAD_RUNNING = False
-
-
-def schedule_daily_stats_check():
-    """Comprueba estadísticas sin bloquear el ciclo de velas."""
-    global DAILY_STATS_THREAD_RUNNING
-    with DAILY_STATS_THREAD_LOCK:
-        if DAILY_STATS_THREAD_RUNNING:
-            return
-        DAILY_STATS_THREAD_RUNNING = True
-    threading.Thread(
-        target=_daily_stats_worker,
-        name="daily-statistics",
-        daemon=True,
-    ).start()
-
-
-def heartbeat_worker():
-    """Heartbeat independiente: confirma que el proceso sigue vivo aunque IQ se bloquee."""
-    while not TG_STOP.is_set():
-        logging.info(
-            "HEARTBEAT | proceso vivo | ciclo M1 independiente | hora_local_epoch=%s",
-            int(time.time())
-        )
-        time.sleep(30)
+            logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
 
 
 def get_daily_statistics(report_date):
@@ -946,12 +793,8 @@ def maybe_send_daily_statistics():
 
 
 def connect():
-    global iq, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
+    global iq
     iq = IQ_Option(EMAIL, PASSWORD)
-    with _INIT_V2_LOCK:
-        _INIT_V2_RESULT = None
-        _INIT_V2_ERROR = None
-        _INIT_V2_FETCHED_AT = 0.0
 
     # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
     # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
@@ -970,59 +813,15 @@ def connect():
         raise ConnectionError("No se pudo conectar a IQ Option.")
 
 
-def _candle_fetch_worker(par, server_time):
-    """Llama get_candles en segundo plano para que una espera de la API no congele M1."""
-    global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR
-    try:
-        result = iq.get_candles(par, TIMEFRAME, 120, server_time)
-        error = None
-    except Exception as exc:
-        result, error = None, exc
-    with CANDLE_CALL_LOCK:
-        CANDLE_CALL_RESULT = result
-        CANDLE_CALL_ERROR = error
-        CANDLE_CALL_BUSY = False
-        CANDLE_CALL_READY.set()
-
-
 def get_df(par, server_time):
-    """Descarga 120 velas M1 con espera limitada y conserva solo velas cerradas."""
-    global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR, CANDLE_CALL_STARTED
-    with CANDLE_CALL_LOCK:
-        if CANDLE_CALL_BUSY:
-            elapsed = time.monotonic() - CANDLE_CALL_STARTED
-            logging.warning(
-                "%s: consulta de velas anterior sigue bloqueada (%.1fs); se omite este par.",
-                par, elapsed
-            )
-            return pd.DataFrame()
-        CANDLE_CALL_BUSY = True
-        CANDLE_CALL_RESULT = None
-        CANDLE_CALL_ERROR = None
-        CANDLE_CALL_STARTED = time.monotonic()
-        CANDLE_CALL_READY.clear()
-        threading.Thread(
-            target=_candle_fetch_worker,
-            args=(par, server_time),
-            name=f"candles-{par}",
-            daemon=True,
-        ).start()
-
-    if not CANDLE_CALL_READY.wait(CANDLE_CALL_TIMEOUT_SECONDS):
-        logging.error(
-            "%s: TIMEOUT descargando velas M1 después de %ss; el ciclo sigue sin bloquearse.",
-            par, CANDLE_CALL_TIMEOUT_SECONDS
-        )
+    """Descarga 120 velas M1 y conserva únicamente velas completamente cerradas."""
+    try:
+        candles = iq.get_candles(par, TIMEFRAME, 120, server_time)
+    except Exception as exc:
+        logging.warning("%s: iqoptionapi no pudo descargar velas M1: %s", par, exc)
         return pd.DataFrame()
 
-    with CANDLE_CALL_LOCK:
-        candles = CANDLE_CALL_RESULT
-        error = CANDLE_CALL_ERROR
-    if error is not None:
-        logging.warning("%s: iqoptionapi no pudo descargar velas M1: %s", par, error)
-        return pd.DataFrame()
     if not candles:
-        logging.warning("%s: IQ Option devolvió cero velas M1.", par)
         return pd.DataFrame()
     df = pd.DataFrame(candles)
     if df.empty:
@@ -1040,53 +839,6 @@ def get_df(par, server_time):
 
 
 
-def _init_v2_fetch_worker():
-    """Obtiene catálogo IQ Option en segundo plano y publica el resultado."""
-    global _INIT_V2_BUSY, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
-    try:
-        result = iq.get_all_init_v2()
-        error = None
-    except Exception as exc:
-        result = None
-        error = exc
-    with _INIT_V2_LOCK:
-        _INIT_V2_RESULT = result
-        _INIT_V2_ERROR = error
-        _INIT_V2_FETCHED_AT = time.monotonic()
-        _INIT_V2_BUSY = False
-        _INIT_V2_READY.set()
-
-
-def _get_init_v2_with_timeout():
-    """Devuelve catálogo cacheado o espera como máximo 8 s por IQ Option."""
-    global _INIT_V2_BUSY
-    with _INIT_V2_LOCK:
-        fresh = (_INIT_V2_RESULT is not None and
-                 time.monotonic() - _INIT_V2_FETCHED_AT < _INIT_V2_CACHE_SECONDS)
-        if fresh:
-            return _INIT_V2_RESULT
-        if not _INIT_V2_BUSY:
-            _INIT_V2_BUSY = True
-            _INIT_V2_READY.clear()
-            threading.Thread(
-                target=_init_v2_fetch_worker,
-                name="iqoption-init-v2",
-                daemon=True,
-            ).start()
-    if not _INIT_V2_READY.wait(_INIT_V2_TIMEOUT_SECONDS):
-        logging.error(
-            "TIMEOUT consultando catálogo TURBO de IQ Option (%ss). "
-            "El Worker sigue vivo; se omiten compras hasta confirmar activos.",
-            _INIT_V2_TIMEOUT_SECONDS,
-        )
-        return None
-    with _INIT_V2_LOCK:
-        if _INIT_V2_ERROR is not None:
-            logging.error("Error obteniendo catálogo TURBO: %s", _INIT_V2_ERROR)
-            return None
-        return _INIT_V2_RESULT
-
-
 def get_open_turbo_assets(server_minute=None):
     """Obtiene activos TURBO desde init_v2 sin invocar get_all_open_time/Digital.
 
@@ -1097,10 +849,7 @@ def get_open_turbo_assets(server_minute=None):
         if not hasattr(iq, "get_all_init_v2"):
             raise RuntimeError("Esta versión de iqoptionapi no ofrece get_all_init_v2().")
 
-        logging.info("Consultando catálogo de activos OTC TURBO en IQ Option...")
-        payload = _get_init_v2_with_timeout()
-        if payload is None:
-            return None
+        payload = iq.get_all_init_v2()
         if isinstance(payload, str):
             import json
             payload = json.loads(payload)
@@ -1311,7 +1060,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
             f"Estrategia: {strategy_name}\n"
             f"Índice interno del análisis: {float(force):.0f}/100"
         )
-        signal_text += "\nDecisión basada en presión ponderada de cinco velas cerradas. El índice no es una probabilidad de acierto."
+        signal_text += "\nDecisión basada en continuidad de 5 velas y filtro de agotamiento. El índice no es una probabilidad de acierto."
     else:
         razones = (diagnostico or {}).get("reasons", [])
         if razones:
@@ -1327,6 +1076,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
                 f"{diagnostico.get('bearish_count', 0)}/"
                 f"{diagnostico.get('doji_count', 0)}"
                 f"\nFuerza última vela: {float(diagnostico.get('last_force_pct', 0)):.1f}%"
+                f"\nFiltro agotamiento: {'SÍ' if diagnostico.get('exhaustion') else 'NO'}"
             )
 
     message = (
@@ -1403,7 +1153,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
 
 def run():
-    """Analiza OTC M1 con reloj local sincronizado y tareas auxiliares aisladas."""
+    """Analiza hasta MAX_PARES por minuto y permite una sola entrada real por minuto."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
@@ -1412,50 +1162,37 @@ def run():
     if REDIS_URL:
         redis_connect()
 
-    threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis de hasta %s pares por minuto | "
-        "máximo %s orden por minuto | PRACTICE | expiración %s minuto.",
+        "sin filtros de confirmación de patrón | máximo %s orden por minuto | "
+        "PRACTICE | expiración %s minuto.",
         MAX_PARES, MAX_TRADES_PER_MINUTE, EXPIRATION
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        f"Análisis: hasta {MAX_PARES} pares por minuto\n"
-       "Aprendizaje: observación, sin modificar la estrategia.\n"
+       "Entradas: sin filtros adicionales de confirmación; una orden máxima por minuto.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
     while True:
         try:
-            # No se consulta get_server_timestamp aquí: algunos forks de iqoptionapi
-            # pueden dejar esa llamada esperando y congelar el bucle principal.
-            # Railway mantiene el reloj del contenedor sincronizado por UTC.
-            local_epoch = time.time()
-            current_minute = int(local_epoch // 60)
-            seconds = int(local_epoch % 60)
-            schedule_daily_stats_check()
-
+            maybe_send_daily_statistics()
+            settle_pending_trades()
             if REDIS_URL and redis_client is None:
-                logging.info("DIAGNÓSTICO | intentando reconectar Redis sin detener M1.")
                 redis_connect()
 
-            if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
-                logging.info(
-                    "INICIO CICLO M1 | minuto_epoch=%s | segundo=%s | fuente_reloj=UTC_RAILWAY",
-                    current_minute, seconds
-                )
-                ULTIMA_VELA_ANALIZADA = current_minute
-                schedule_settlement_check()
+            server_time = int(iq.get_server_timestamp())
+            current_minute = server_time // 60
+            seconds = server_time % 60
 
-                logging.info("ETAPA 1/4 | consultando catálogo OTC TURBO.")
+            if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
+                ULTIMA_VELA_ANALIZADA = current_minute
                 pairs = get_all_available_pairs()
-                logging.info("ETAPA 1/4 COMPLETADA | pares_confirmados=%s", len(pairs))
                 if not pairs:
-                    logging.warning(
-                        "CICLO M1 SIN PARES | no se confirmó ningún OTC compatible; "
-                        "se reintentará en el siguiente minuto."
-                    )
-                    time.sleep(0.25)
+                    logging.warning("No hay pares OTC confirmados y compatibles para analizar.")
+                    time.sleep(0.2)
                     continue
 
+                # Round-robin: rota el orden inicial, pero examina todos los pares seleccionados.
                 offset = PAIR_ROTATION_INDEX % len(pairs)
                 ordered_pairs = pairs[offset:] + pairs[:offset]
                 PAIR_ROTATION_INDEX = (offset + 1) % len(pairs)
@@ -1463,28 +1200,20 @@ def run():
                 trades_this_minute = 0
                 analyzed = 0
                 signals = 0
-                logging.info(
-                    "ETAPA 2/4 | iniciando lectura M1 | pares=%s | primer_par=%s",
-                    len(ordered_pairs), ordered_pairs[0]
-                )
 
-                for index, pair in enumerate(ordered_pairs, start=1):
-                    now = int(time.time())
+                logging.info("CICLO OTC M1 | pares_disponibles=%s | pares_a_analizar=%s | orden_inicial=%s",
+                             len(pairs), len(ordered_pairs), ordered_pairs[0])
+
+                for pair in ordered_pairs:
+                    now = int(iq.get_server_timestamp())
                     if now // 60 != current_minute:
-                        logging.info(
-                            "CICLO M1 | se alcanzó el siguiente minuto después de %s/%s pares.",
-                            index - 1, len(ordered_pairs)
-                        )
+                        logging.info("Ciclo detenido: comenzó el siguiente minuto.")
                         break
 
-                    logging.info("LECTURA M1 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
                         df = get_df(pair, now)
                         if df is None or len(df) < 5:
-                            logging.warning(
-                                "%s: no hay cinco velas M1 cerradas válidas (recibidas=%s).",
-                                pair, 0 if df is None else len(df)
-                            )
+                            logging.info("%s: se omite; faltan velas M1 cerradas válidas.", pair)
                             continue
 
                         save_candles(pair, df)
@@ -1492,6 +1221,8 @@ def run():
                         diag = get_reversal_diagnostics(df) or {}
                         signal = get_reversal_signal(df)
 
+                        # Aprendizaje estadístico en sombra: registra y resuelve resultados,
+                        # nunca modifica la estrategia ni autoriza/desautoriza órdenes.
                         try:
                             resolve_shadow_signals(db_conn, pair, df)
                         except Exception:
@@ -1499,7 +1230,6 @@ def run():
 
                         if not signal:
                             send_pair_analysis(pair, df, None, diag)
-                            logging.info("ANÁLISIS COMPLETADO | %s | sin señal", pair)
                             continue
 
                         direction, force, strategy_name = signal
@@ -1508,61 +1238,30 @@ def run():
                         candle_from = candle_epoch(df.iloc[-1])
                         entry_price = float(df.iloc[-1]["close"])
                         try:
-                            record_shadow_signal(
-                                db_conn, pair, candle_from, direction, force, entry_price, diag
-                            )
+                            record_shadow_signal(db_conn, pair, candle_from, direction, force,
+                                                 entry_price, diag)
                         except Exception:
                             logging.exception("No se pudo registrar aprendizaje sombra de %s.", pair)
 
                         send_pair_analysis(pair, df, signal, diag)
-                        logging.info(
-                            "ANÁLISIS COMPLETADO | %s | señal=%s | índice=%.1f/100",
-                            pair, direction.upper(), force
-                        )
                         key = (pair, candle_from, direction.lower(), strategy_name)
                         if key in PROCESSED_SIGNAL_KEYS:
                             logging.info("Señal repetida omitida: %s", key)
                             continue
                         save_signal(pair, df, direction, force, strategy_name)
 
-                        # Aprendizaje automático: pausa solo combinaciones con suficientes
-                        # señales sombra resueltas y rendimiento inferior al umbral.
-                        if AUTO_LEARNING_ENABLED:
-                            body_pct = float(diag.get("last_force_pct", 0.0) or 0.0)
-                            decision = automatic_learning_decision(
-                                db_conn, pair, direction, body_pct,
-                                min_samples=AUTO_LEARNING_MIN_SAMPLES,
-                                min_win_rate=AUTO_LEARNING_MIN_WIN_RATE,
-                            )
-                            logging.info(
-                                "APRENDIZAJE AUTOMÁTICO | %s | %s | cuerpo=%s%% | rango=%s | "
-                                "muestras=%s | acierto=%s | permitido=%s | %s",
-                                pair, direction.upper(), round(body_pct, 1),
-                                decision.get("band", "N/D"), decision.get("samples", 0),
-                                decision.get("win_rate"), decision.get("allowed"),
-                                decision.get("reason", ""),
-                            )
-                            if not decision.get("allowed", True):
-                                tg(
-                                    f"🧠 APRENDIZAJE AUTOMÁTICO | ENTRADA PAUSADA\n"
-                                    f"Par: {pair} | Dirección: {direction.upper()}\n"
-                                    f"Fuerza cuerpo: {body_pct:.1f}% | Rango: {decision.get('band', 'N/D')}\n"
-                                    f"Muestras: {decision.get('samples', 0)} | "
-                                    f"Acierto histórico: {decision.get('win_rate')}%\n"
-                                    f"Motivo: {decision.get('reason')}"
-                                )
-                                continue
-
+                        # Se analiza todo el universo, pero se limita a una sola orden por minuto.
                         if trades_this_minute >= MAX_TRADES_PER_MINUTE:
-                            logging.info("Señal %s detectada; límite de órdenes alcanzado.", pair)
+                            logging.info("Señal %s detectada; límite de órdenes de este minuto alcanzado.", pair)
                             continue
 
-                        if int(time.time()) // 60 != current_minute:
+                        now = int(iq.get_server_timestamp())
+                        if now // 60 != current_minute:
                             logging.info("Señal vencida antes de validar compra: %s", key)
                             break
                         opened_now = get_open_turbo_assets(current_minute)
                         if opened_now is None or pair not in opened_now:
-                            logging.info("%s: señal detectada, pero no se confirmó abierto TURBO.", pair)
+                            logging.info("%s: señal detectada pero el activo no está confirmado abierto en TURBO.", pair)
                             continue
 
                         if not claim_signal_once(key):
@@ -1571,10 +1270,10 @@ def run():
 
                         SEÑAL = (pair, direction, force, strategy_name, df, key)
                         ULTIMA_VELA = current_minute
-                        logging.info(
-                            "ORDEN M1 | %s | %s | índice=%.1f/100 | %s",
-                            pair, direction.upper(), force, strategy_name
-                        )
+                        logging.info("ORDEN M1 | %s | %s | índice_análisis=%.1f/100 | %s",
+                                     pair, direction.upper(), force, strategy_name)
+                        # Cuenta el intento, no solo la aceptación: evita enviar varias
+                        # órdenes si IQ Option rechaza la primera por disponibilidad.
                         trades_this_minute += 1
                         accepted = ejecutar(pair, direction.lower(), direction, force, strategy_name)
                         SEÑAL = None
@@ -1582,36 +1281,24 @@ def run():
                             logging.warning("IQ Option rechazó la orden de %s.", pair)
 
                     except Exception:
-                        logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
+                        logging.exception("Error analizando el par %s.", pair)
                         continue
 
-                logging.info(
-                    "CICLO M1 FINALIZADO | analizados=%s | señales=%s | "
-                    "intentos_orden=%s | universo=%s",
-                    analyzed, signals, trades_this_minute, len(pairs)
-                )
-            else:
-                # Mensaje de espera de baja frecuencia para diferenciar espera normal de bloqueo.
-                global LAST_WAIT_LOG
-                if time.monotonic() - LAST_WAIT_LOG >= 15:
-                    logging.info(
-                        "ESPERANDO SIGUIENTE VENTANA M1 | segundo_minuto=%s | "
-                        "proximo_ciclo_en=%ss",
-                        seconds, max(0, 60 - seconds)
-                    )
-                    LAST_WAIT_LOG = time.monotonic()
-            time.sleep(0.2)
+                logging.info("CICLO M1 FINALIZADO | analizados=%s | señales=%s | intentos_orden=%s | universo=%s",
+                             analyzed, signals, trades_this_minute, len(pairs))
+
+            time.sleep(0.15)
 
         except Exception:
-            logging.exception("ERROR EN CICLO PRINCIPAL M1; se reintentará sin reiniciar el proceso.")
+            logging.exception("Error en el ciclo principal.")
             time.sleep(2)
             try:
-                if iq is None or not iq.check_connect():
-                    logging.warning("IQ Option desconectado; intentando reconexión.")
-                    connect()
+                connect()
             except Exception:
-                logging.exception("No se pudo restablecer IQ Option; se reintentará.")
+                logging.exception("No se pudo restablecer IQ Option.")
                 time.sleep(5)
+            if REDIS_URL and redis_client is None:
+                redis_connect()
 
 
 if __name__ == "__main__":
