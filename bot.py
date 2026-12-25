@@ -1,6 +1,7 @@
 import time
 import os
 import logging
+import math
 import queue
 import threading
 from decimal import Decimal
@@ -13,7 +14,7 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
-from learning import init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats
+from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -47,7 +48,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "365"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "359"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -80,13 +81,12 @@ redis_client = None
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
+ADAPTIVE_LEARNING_ENABLED = os.getenv("ADAPTIVE_LEARNING_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+ADAPTIVE_WINDOW = max(1, int(os.getenv("ADAPTIVE_WINDOW", "20")))
+ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
+ADAPTIVE_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("ADAPTIVE_MIN_WIN_RATE", "65"))))
 RESULT_CHECK_INTERVAL = 3.0
 LAST_RESULT_CHECK = 0.0
-LAST_IQ_RECONNECT_ATTEMPT = 0.0
-LAST_HEARTBEAT = 0.0
-IQ_RECONNECT_INTERVAL = max(5.0, float(os.getenv("IQ_RECONNECT_INTERVAL", "15")))
-SETTLEMENT_WORKER_STARTED = False
-SETTLEMENT_WORKER_STOP = threading.Event()
 
 
 def redis_connect():
@@ -431,7 +431,7 @@ def init_database():
 
     if not init_learning(db_conn):
         logging.warning("Aprendizaje en observación no disponible; el bot seguirá sin modificar la estrategia.")
-    logging.info("Tablas PostgreSQL, estadísticas y aprendizaje en observación listas.")
+    logging.info("Tablas PostgreSQL listas | aprendizaje adaptativo=%s | ventana=%s | mínimo_muestras=%s | acierto_mínimo=%.2f%%.", ADAPTIVE_LEARNING_ENABLED, ADAPTIVE_WINDOW, ADAPTIVE_MIN_SAMPLES, ADAPTIVE_MIN_WIN_RATE)
 
 
 def candle_epoch(row):
@@ -572,6 +572,44 @@ def get_pair_win_rate(pair):
     return rate
 
 
+def _extract_iqoption_profit(result):
+    """Normalize IQ Option check_win_v4 output to a numeric net profit.
+
+    The iqoptionapi implementation returns a tuple (status, net_profit),
+    for example ("win", 89.78), ("loose", -189.0), or ("equal", 0).
+    Older/custom wrappers may return a numeric scalar or a dictionary.
+    Unknown/pending formats return None so they are never misclassified.
+    """
+    value = None
+
+    if isinstance(result, (tuple, list)):
+        if len(result) < 2:
+            return None
+        # check_win_v4 / check_win_v3: (win_status, net_profit)
+        value = result[1]
+    elif isinstance(result, dict):
+        for key in ("net_profit", "profit", "result_profit", "profit_amount"):
+            if key in result:
+                value = result[key]
+                break
+        if value is None:
+            return None
+    else:
+        value = result
+
+    if value is None or isinstance(value, bool):
+        return None
+
+    try:
+        profit = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if not math.isfinite(profit):
+        return None
+    return profit
+
+
 def settle_pending_trades():
     """Poll accepted 1-minute orders and persist final outcomes in PostgreSQL."""
     global LAST_RESULT_CHECK
@@ -615,17 +653,14 @@ def settle_pending_trades():
                 age = (datetime.now(timezone.utc) - created).total_seconds()
                 if age < (EXPIRATION * 60 + 5):
                     continue
-            profit = iq.check_win_v4(int(order_id))
+            raw_result = iq.check_win_v4(int(order_id))
+            profit = _extract_iqoption_profit(raw_result)
             if profit is None:
+                logging.warning(
+                    "Resultado aún no interpretable | id=%s | tipo=%s | valor=%r",
+                    order_id, type(raw_result).__name__, raw_result
+                )
                 continue
-            # Algunas versiones/forks devuelven (beneficio, metadatos).
-            if isinstance(profit, (tuple, list)):
-                if not profit:
-                    continue
-                profit = profit[0]
-            if profit is None:
-                continue
-            profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
             closed_at = datetime.now(timezone.utc)
             if db_execute(
@@ -640,91 +675,6 @@ def settle_pending_trades():
                 )
         except Exception:
             logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
-
-
-def settlement_worker():
-    """Consulta resultados fuera del bucle M1 para que una llamada lenta no lo bloquee.
-
-    Usa una conexión PostgreSQL propia; nunca comparte el cursor/conexión principal.
-    Si check_win_v4 queda esperando, solo queda detenido este hilo auxiliar.
-    """
-    logging.info("SETTLEMENT WORKER | iniciado en segundo plano")
-    while not SETTLEMENT_WORKER_STOP.is_set():
-        conn = None
-        try:
-            if not DATABASE_URL or psycopg2 is None or iq is None or not iq.check_connect():
-                SETTLEMENT_WORKER_STOP.wait(5)
-                continue
-            conn = psycopg2.connect(
-                DATABASE_URL,
-                connect_timeout=5,
-                sslmode=os.getenv("PGSSLMODE", "require"),
-                options="-c statement_timeout=5000",
-            )
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT iq_order_id, pair, created_at FROM trade_history
-                       WHERE status='accepted' AND outcome IS NULL
-                         AND iq_order_id IS NOT NULL
-                       ORDER BY created_at LIMIT 10"""
-                )
-                pending = cur.fetchall()
-            for order_id, pair, created in pending:
-                if SETTLEMENT_WORKER_STOP.is_set():
-                    break
-                if created is not None:
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - created).total_seconds()
-                    if age < EXPIRATION * 60 + 5:
-                        continue
-                try:
-                    profit_result = iq.check_win_v4(int(order_id))
-                    if isinstance(profit_result, (tuple, list)):
-                        profit_result = profit_result[0] if profit_result else None
-                    if profit_result is None:
-                        continue
-                    profit = float(profit_result)
-                    outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """UPDATE trade_history SET outcome=%s, result_profit=%s,
-                               closed_at=%s WHERE iq_order_id=%s AND outcome IS NULL""",
-                            (outcome, profit, datetime.now(timezone.utc), str(order_id)),
-                        )
-                    conn.commit()
-                    logging.info(
-                        "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
-                        order_id, pair, outcome, profit,
-                    )
-                except Exception:
-                    logging.exception("SETTLEMENT WORKER | error consultando orden %s", order_id)
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        pass
-        except Exception:
-            logging.exception("SETTLEMENT WORKER | error de consulta; se reintentará")
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-        SETTLEMENT_WORKER_STOP.wait(10)
-
-
-def start_settlement_worker():
-    global SETTLEMENT_WORKER_STARTED
-    if SETTLEMENT_WORKER_STARTED:
-        return
-    thread = threading.Thread(
-        target=settlement_worker,
-        name="iq-settlement-worker",
-        daemon=True,
-    )
-    thread.start()
-    SETTLEMENT_WORKER_STARTED = True
 
 
 def get_daily_statistics(report_date):
@@ -890,43 +840,24 @@ def maybe_send_daily_statistics():
 
 
 def connect():
-    """Conecta IQ Option y fija PRACTICE; nunca cambia a cuenta REAL."""
-    global iq, LAST_IQ_RECONNECT_ATTEMPT
-    LAST_IQ_RECONNECT_ATTEMPT = time.time()
-    candidate = IQ_Option(EMAIL, PASSWORD)
+    global iq
+    iq = IQ_Option(EMAIL, PASSWORD)
 
-    # Este bot opera Binary/Turbo; no necesita datos Digital.
+    # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
+    # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
+    # get_all_open_time(). Devolvemos una estructura vacía compatible.
     def safe_digital_underlying_data(*args, **kwargs):
         return {"underlying": []}
 
-    candidate.get_digital_underlying_list_data = safe_digital_underlying_data
-    result = candidate.connect()
-    if isinstance(result, tuple) and result and result[0] is False:
-        raise ConnectionError(f"IQ Option rechazó la conexión: {result}")
-    if not candidate.check_connect():
-        raise ConnectionError("IQ Option no confirmó la conexión.")
+    iq.get_digital_underlying_list_data = safe_digital_underlying_data
+    iq.connect()
 
-    balance_result = candidate.change_balance("PRACTICE")
-    if balance_result is False:
-        raise ConnectionError("No se pudo seleccionar la cuenta PRACTICE.")
-    iq = candidate
-    logging.info("Conectado a IQ Option en cuenta PRACTICE.")
-    tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
-
-
-def get_server_timestamp_safe():
-    """Obtiene hora del servidor; usa reloj local como respaldo temporal."""
-    try:
-        value = iq.get_server_timestamp()
-        if value is not None:
-            stamp = int(float(value))
-            if stamp > 0:
-                return stamp
-    except Exception:
-        logging.exception("No se pudo leer la hora del servidor IQ Option.")
-    fallback = int(time.time())
-    logging.warning("Usando hora local temporalmente para el ciclo M1: %s", fallback)
-    return fallback
+    if iq.check_connect():
+        iq.change_balance("PRACTICE")
+        logging.info("Conectado a IQ Option en cuenta PRACTICE.")
+        tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
+    else:
+        raise ConnectionError("No se pudo conectar a IQ Option.")
 
 
 def get_df(par, server_time):
@@ -1000,9 +931,7 @@ def get_open_turbo_assets(server_minute=None):
 
             enabled = info.get("enabled", info.get("is_enabled"))
             suspended = info.get("is_suspended", info.get("suspended", False))
-            enabled_ok = enabled is True or enabled == 1 or str(enabled).strip().lower() in ("1", "true", "yes")
-            suspended_yes = suspended is True or suspended == 1 or str(suspended).strip().lower() in ("1", "true", "yes")
-            if not enabled_ok or suspended_yes:
+            if enabled not in (True, 1, "1") or suspended in (True, 1, "1"):
                 continue
 
             name = (
@@ -1277,7 +1206,6 @@ def run():
     start_telegram()
     connect()
     init_database()
-    start_settlement_worker()
     if REDIS_URL:
         redis_connect()
 
@@ -1294,66 +1222,18 @@ def run():
 
     while True:
         try:
-            global LAST_HEARTBEAT, LAST_IQ_RECONNECT_ATTEMPT
-            # Emitir latido ANTES de cualquier llamada de red. Así Railway muestra
-            # exactamente la última etapa alcanzada incluso si el socket de IQ Option
-            # se queda esperando una respuesta.
-            loop_now = time.time()
-            if loop_now - LAST_HEARTBEAT >= 10:
-                logging.info("BOT HEARTBEAT | etapa=entrada_bucle | iq_objeto=%s | pares_configurados=%s",
-                             iq is not None, len(PARES))
-                LAST_HEARTBEAT = loop_now
-
-            if iq is None:
-                logging.warning("IQ Option no tiene objeto de conexión; se intentará conectar.")
-                if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
-                    connect()
-                time.sleep(1.0)
-                continue
-
-            logging.info("DIAGNOSTICO | comprobando_estado_conexion_iq")
-            try:
-                connected = bool(iq.check_connect())
-            except Exception:
-                logging.exception("DIAGNOSTICO | check_connect lanzó una excepción.")
-                connected = False
-
-            if not connected:
-                logging.warning("Conexión IQ Option no confirmada; se intentará reconectar.")
-                if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
-                    connect()
-                time.sleep(1.0)
-                continue
-            logging.info("DIAGNOSTICO | conexion_iq_confirmada")
-
-            logging.info("DIAGNOSTICO | iniciando_tareas_auxiliares")
-            # Estas tareas no deben bloquear el ciclo M1. La liquidación de órdenes
-            # corre en su propio hilo y usa una conexión PostgreSQL independiente.
-            try:
-                maybe_send_daily_statistics()
-            except Exception:
-                logging.exception("DIAGNOSTICO | fallo en estadísticas diarias; se continúa")
+            maybe_send_daily_statistics()
+            settle_pending_trades()
             if REDIS_URL and redis_client is None:
-                try:
-                    redis_connect()
-                except Exception:
-                    logging.exception("DIAGNOSTICO | fallo Redis; se continúa sin reservar señales")
-            logging.info("DIAGNOSTICO | tareas_auxiliares_finalizadas")
+                redis_connect()
 
-            logging.info("DIAGNOSTICO | solicitando_hora_servidor_iq")
-            server_time = get_server_timestamp_safe()
-            logging.info("DIAGNOSTICO | hora_servidor_obtenida=%s", server_time)
+            server_time = int(iq.get_server_timestamp())
             current_minute = server_time // 60
             seconds = server_time % 60
-            logging.info("RELOJ M1 | epoch=%s | segundo_del_minuto=%s | minuto=%s",
-                         server_time, seconds, current_minute)
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
-                logging.info("INICIO CICLO M1 | minuto=%s | segundo=%s", current_minute, seconds)
                 ULTIMA_VELA_ANALIZADA = current_minute
-                logging.info("DIAGNOSTICO | consultando_universo_otc_turbo")
                 pairs = get_all_available_pairs()
-                logging.info("DIAGNOSTICO | universo_otc_consultado | pares=%s", len(pairs or []))
                 if not pairs:
                     logging.warning("No hay pares OTC confirmados y compatibles para analizar.")
                     time.sleep(0.2)
@@ -1372,19 +1252,17 @@ def run():
                              len(pairs), len(ordered_pairs), ordered_pairs[0])
 
                 for pair in ordered_pairs:
-                    now = get_server_timestamp_safe()
+                    now = int(iq.get_server_timestamp())
                     if now // 60 != current_minute:
                         logging.info("Ciclo detenido: comenzó el siguiente minuto.")
                         break
 
                     try:
-                        logging.info("DIAGNOSTICO | descargando_velas_m1 | par=%s", pair)
                         df = get_df(pair, now)
                         if df is None or len(df) < 5:
                             logging.info("%s: se omite; faltan velas M1 cerradas válidas.", pair)
                             continue
 
-                        logging.info("DIAGNOSTICO | velas_m1_recibidas | par=%s | cantidad=%s", pair, len(df))
                         save_candles(pair, df)
                         analyzed += 1
                         diag = get_reversal_diagnostics(df) or {}
@@ -1424,7 +1302,7 @@ def run():
                             logging.info("Señal %s detectada; límite de órdenes de este minuto alcanzado.", pair)
                             continue
 
-                        now = get_server_timestamp_safe()
+                        now = int(iq.get_server_timestamp())
                         if now // 60 != current_minute:
                             logging.info("Señal vencida antes de validar compra: %s", key)
                             break
@@ -1432,6 +1310,41 @@ def run():
                         if opened_now is None or pair not in opened_now:
                             logging.info("%s: señal detectada pero el activo no está confirmado abierto en TURBO.", pair)
                             continue
+
+                        # Filtro adaptativo ACTIVO: el aprendizaje puede autorizar o
+                        # bloquear la orden, sin alterar la señal ni las reglas originales.
+                        if ADAPTIVE_LEARNING_ENABLED:
+                            decision = adaptive_trade_decision(
+                                db_conn,
+                                pair,
+                                direction,
+                                window=ADAPTIVE_WINDOW,
+                                min_samples=ADAPTIVE_MIN_SAMPLES,
+                                min_win_rate=ADAPTIVE_MIN_WIN_RATE,
+                            )
+                            logging.info(
+                                "APRENDIZAJE ADAPTATIVO | %s | %s | estado=%s | "
+                                "muestras=%s | acierto=%.2f%% | motivo=%s",
+                                pair, direction.upper(), decision["status"],
+                                decision["samples"], decision["win_rate"],
+                                decision["reason"],
+                            )
+                            if not decision["authorized"]:
+                                tg(
+                                    "🧠 APRENDIZAJE BLOQUEÓ LA SEÑAL\\n"
+                                    f"Par: {pair} | Dirección: {direction.upper()}\\n"
+                                    f"Resultado reciente: {decision['wins']}G / "
+                                    f"{decision['losses']}P ({decision['win_rate']:.2f}%)\\n"
+                                    f"Muestra: {decision['samples']}/{ADAPTIVE_MIN_SAMPLES}\\n"
+                                    f"Motivo: {decision['reason']}\\n"
+                                    "La estrategia original detectó la señal, pero el filtro "
+                                    "adaptativo no autorizó la orden."
+                                )
+                                continue
+                        else:
+                            logging.warning(
+                                "ADAPTIVE_LEARNING_ENABLED=false: el filtro adaptativo está apagado."
+                            )
 
                         if not claim_signal_once(key):
                             logging.info("Señal duplicada o bloqueada por Redis: %s", key)
@@ -1459,14 +1372,13 @@ def run():
             time.sleep(0.15)
 
         except Exception:
-            logging.exception("Error en el ciclo principal; el proceso seguirá vivo y reintentará.")
+            logging.exception("Error en el ciclo principal.")
             time.sleep(2)
-            if time.time() - LAST_IQ_RECONNECT_ATTEMPT >= IQ_RECONNECT_INTERVAL:
-                try:
-                    connect()
-                except Exception:
-                    logging.exception("No se pudo restablecer IQ Option; se reintentará más tarde.")
-                    time.sleep(5)
+            try:
+                connect()
+            except Exception:
+                logging.exception("No se pudo restablecer IQ Option.")
+                time.sleep(5)
             if REDIS_URL and redis_client is None:
                 redis_connect()
 
