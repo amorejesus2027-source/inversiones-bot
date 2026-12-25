@@ -162,15 +162,7 @@ def _analyze(df):
         "reasons": [],
         "last_color": None,
         "previous_color": None,
-        "last_open": None,
-        "last_high": None,
-        "last_low": None,
-        "last_close": None,
-        "last_range": None,
-        "last_body": None,
-        "last_upper_wick": None,
-        "last_lower_wick": None,
-        "strategy": "ANÁLISIS OHLC 5 VELAS + ZONA DE SOPORTE",
+        "strategy": "CONTINUIDAD 5 VELAS + ZONA DE SOPORTE",
     }
 
     if df is None or len(df) < 5:
@@ -202,14 +194,6 @@ def _analyze(df):
         "bullish_count": bullish_count,
         "bearish_count": bearish_count,
         "doji_count": doji_count,
-        "last_open": candles[-1]["open"],
-        "last_high": candles[-1]["high"],
-        "last_low": candles[-1]["low"],
-        "last_close": candles[-1]["close"],
-        "last_range": candles[-1]["range"],
-        "last_body": candles[-1]["body"],
-        "last_upper_wick": candles[-1]["upper"],
-        "last_lower_wick": candles[-1]["lower"],
         "last_color": "ALCISTA" if directions[-1] == 1 else ("BAJISTA" if directions[-1] == -1 else "DOJI"),
         "previous_color": "ALCISTA" if directions[-2] == 1 else ("BAJISTA" if directions[-2] == -1 else "DOJI"),
     })
@@ -292,7 +276,7 @@ def _analyze(df):
     if not result["reasons"]:
         side = "call" if direction > 0 else "put"
         label = "CALL EN REBOTE DE SOPORTE" if direction > 0 else "CONTINUIDAD BAJISTA"
-        result["signal"] = (side, confidence, f"{label} | OHLC 5 velas + filtro de agotamiento")
+        result["signal"] = (side, confidence, f"{label} | 5 velas + filtro de agotamiento")
 
     return result
 
