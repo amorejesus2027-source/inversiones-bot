@@ -280,25 +280,14 @@ def adaptive_trade_decision(
     min_samples: int = 20,
     min_win_rate: float = 65.0,
 ) -> dict:
-    """
-    Autoriza una señal únicamente si las últimas `window` simulaciones resueltas
-    para ese par/dirección alcanzan `min_samples` y `min_win_rate`.
-
-    Fail-closed: si PostgreSQL no está disponible o la muestra es insuficiente,
-    no autoriza la operación. Usa SOLO learning_shadow; no modifica strategy.py.
-    """
+    """Autoriza únicamente con historial reciente suficiente y tasa mínima."""
     blocked = {
-        "authorized": False,
-        "status": "BLOCKED",
-        "samples": 0,
-        "wins": 0,
-        "losses": 0,
-        "win_rate": 0.0,
-        "reason": "No se pudo consultar el aprendizaje estadístico.",
+        "authorized": False, "status": "BLOCKED", "samples": 0,
+        "wins": 0, "losses": 0, "win_rate": 0.0,
+        "reason": "PostgreSQL no disponible o error de consulta.",
     }
     if db_conn is None or getattr(db_conn, "closed", 1):
         return blocked
-
     try:
         with db_conn.cursor() as cur:
             cur.execute(
@@ -316,34 +305,27 @@ def adaptive_trade_decision(
             )
             outcomes = [str(row[0]).lower() for row in cur.fetchall()]
 
-        wins = sum(1 for x in outcomes if x == "win")
-        losses = sum(1 for x in outcomes if x == "loss")
+        wins = sum(x == "win" for x in outcomes)
+        losses = sum(x == "loss" for x in outcomes)
         samples = wins + losses
         rate = round(100.0 * wins / samples, 2) if samples else 0.0
-
         if samples < int(min_samples):
             return {
-                "authorized": False,
-                "status": "INSUFFICIENT_SAMPLE",
-                "samples": samples,
-                "wins": wins,
-                "losses": losses,
+                "authorized": False, "status": "INSUFFICIENT_SAMPLE",
+                "samples": samples, "wins": wins, "losses": losses,
                 "win_rate": rate,
                 "reason": f"Muestra insuficiente: {samples}/{min_samples}.",
             }
-
-        authorized = rate >= float(min_win_rate)
+        allowed = rate >= float(min_win_rate)
         return {
-            "authorized": authorized,
-            "status": "AUTHORIZED" if authorized else "BLOCKED",
-            "samples": samples,
-            "wins": wins,
-            "losses": losses,
+            "authorized": allowed,
+            "status": "AUTHORIZED" if allowed else "BLOCKED",
+            "samples": samples, "wins": wins, "losses": losses,
             "win_rate": rate,
             "reason": (
-                f"Acierto {rate:.2f}% alcanza el mínimo {min_win_rate:.2f}%."
-                if authorized else
-                f"Acierto {rate:.2f}% inferior al mínimo {min_win_rate:.2f}%."
+                f"Acierto {rate:.2f}% alcanza {min_win_rate:.2f}%."
+                if allowed else
+                f"Acierto {rate:.2f}% inferior a {min_win_rate:.2f}%."
             ),
         }
     except Exception:
@@ -351,8 +333,5 @@ def adaptive_trade_decision(
             db_conn.rollback()
         except Exception:
             pass
-        logging.exception(
-            "No se pudo evaluar la autorización adaptativa de %s %s.",
-            pair, direction
-        )
+        logging.exception("Error al evaluar aprendizaje adaptativo: %s %s.", pair, direction)
         return blocked
