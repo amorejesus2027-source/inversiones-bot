@@ -49,7 +49,7 @@ TELEGRAM_API = (
 )
 
 # Preserve the trading configuration received from the user.
-BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "189"))
+BASE_AMOUNT = float(os.getenv("BASE_AMOUNT", "1200"))
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -82,6 +82,7 @@ redis_client = None
 REDIS_ENABLED = bool(REDIS_URL)
 REDIS_LAST_ATTEMPT = 0.0
 LEARNING_MIN_TRADES = max(1, int(os.getenv("LEARNING_MIN_TRADES", "10")))
+MIN_REAL_TRADES_PER_PAIR = max(20, int(os.getenv("MIN_REAL_TRADES_PER_PAIR", "40")))
 ADAPTIVE_LEARNING_ENABLED = os.getenv("ADAPTIVE_LEARNING_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 ADAPTIVE_WINDOW = max(1, int(os.getenv("ADAPTIVE_WINDOW", "20")))
 ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
@@ -639,6 +640,103 @@ def _extract_iqoption_profit(result):
     return numeric(result)
 
 
+def get_selected_trading_pair(min_samples=None):
+    """Elige un solo par usando únicamente operaciones reales ya liquidadas y rentables."""
+    required = int(min_samples or MIN_REAL_TRADES_PER_PAIR)
+    if not db_connect():
+        return None
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute("""
+                SELECT pair,
+                       COUNT(*) AS n,
+                       COUNT(*) FILTER (WHERE outcome='win') AS wins,
+                       COUNT(*) FILTER (WHERE outcome='loss') AS losses,
+                       COALESCE(SUM(result_profit), 0) AS net_profit,
+                       COALESCE(AVG(result_profit), 0) AS avg_profit
+                FROM trade_history
+                WHERE status='accepted'
+                  AND outcome IN ('win','loss')
+                  AND closed_at IS NOT NULL
+                  AND result_profit IS NOT NULL
+                GROUP BY pair
+                HAVING COUNT(*) >= %s
+                   AND COALESCE(SUM(result_profit), 0) > 0
+                ORDER BY AVG(result_profit) DESC,
+                         (COUNT(*) FILTER (WHERE outcome='win'))::double precision
+                         / NULLIF(COUNT(*), 0) DESC,
+                         COUNT(*) DESC
+                LIMIT 1
+            """, (required,))
+            row = cur.fetchone()
+        if not row:
+            return None
+        return {
+            "pair": str(row[0]), "samples": int(row[1]),
+            "wins": int(row[2]), "losses": int(row[3]),
+            "net_profit": float(row[4]), "avg_profit": float(row[5]),
+        }
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo seleccionar el par con resultados reales liquidados.")
+        return None
+
+
+def count_pending_trades():
+    """Cuenta órdenes aceptadas sin liquidación; ante error devuelve None (bloqueo seguro)."""
+    if not DATABASE_URL or psycopg2 is None:
+        return None
+    conn = None
+    try:
+        conn = psycopg2.connect(
+            DATABASE_URL,
+            connect_timeout=5,
+            sslmode=os.getenv("PGSSLMODE", "require"),
+        )
+        with conn.cursor() as cur:
+            cur.execute("""SELECT COUNT(*) FROM trade_history
+                           WHERE status='accepted' AND outcome IS NULL
+                             AND iq_order_id IS NOT NULL""")
+            row = cur.fetchone()
+            return int(row[0] or 0)
+    except Exception:
+        logging.exception("No se pudo contar operaciones pendientes; se bloquean nuevas órdenes por seguridad.")
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _extract_betinfo_profit(response, order_id):
+    """Extrae P&L neto de get_betinfo() sin asumir que la operación ya cerró."""
+    if not isinstance(response, (tuple, list)) or len(response) < 2:
+        return None
+    successful, payload = response[0], response[1]
+    if not successful or not isinstance(payload, dict):
+        return None
+    try:
+        item = payload.get("result", {}).get("data", {}).get(str(order_id))
+        if not isinstance(item, dict):
+            return None
+        win_state = str(item.get("win", "")).strip().lower()
+        if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
+            return None
+        profit = float(item["profit"])
+        deposit = float(item["deposit"])
+        net = profit - deposit
+        if not math.isfinite(net):
+            return None
+        return net
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def settle_pending_trades():
     """Consulta resultados en una conexión PostgreSQL propia, fuera del ciclo M1."""
     global LAST_RESULT_CHECK
@@ -692,8 +790,28 @@ def settle_pending_trades():
                     age = (datetime.now(timezone.utc) - created).total_seconds()
                     if age < (EXPIRATION * 60 + 5):
                         continue
-                raw_result = iq.check_win_v4(int(order_id))
-                profit = _extract_iqoption_profit(raw_result)
+                # check_win_v4() espera en un bucle infinito si el evento websocket
+                # socket_option_closed no existe (frecuente tras reinicios del proceso).
+                # Solo leerlo cuando el evento ya está disponible; si no, consultar
+                # el historial de la orden con get_betinfo(), que también sirve para IDs antiguos.
+                raw_result = None
+                socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
+                cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
+                if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
+                    msg = cached["msg"]
+                    state = str(msg.get("win", "")).lower()
+                    if state in {"win", "loose", "lose", "loss", "equal", "draw"}:
+                        raw_result = (
+                            state,
+                            0.0 if state in {"equal", "draw"}
+                            else (-float(msg.get("sum", 0)) if state in {"loose", "lose", "loss"}
+                                  else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
+                        )
+                if raw_result is None:
+                    raw_result = iq.get_betinfo(int(order_id))
+                    profit = _extract_betinfo_profit(raw_result, order_id)
+                else:
+                    profit = _extract_iqoption_profit(raw_result)
                 if profit is None:
                     logging.warning(
                         "Resultado aún no interpretable | id=%s | tipo=%s | valor=%r",
@@ -1555,6 +1673,30 @@ def run():
 
                         # Las señales sombra se mantienen separadas; la autorización evolutiva
                         # usa únicamente operaciones reales liquidadas por IQ Option.
+
+                        # No abrir más órdenes mientras existan liquidaciones sin registrar.
+                        # Así no crece el backlog ni se mezclan señales con resultados desconocidos.
+                        pending_count = count_pending_trades()
+                        if pending_count is None or pending_count > 0:
+                            logging.warning(
+                                "ORDEN BLOQUEADA POR LIQUIDACIONES PENDIENTES | pendientes=%s | par=%s",
+                                pending_count, pair
+                            )
+                            continue
+
+                        selected_pair = get_selected_trading_pair()
+                        if selected_pair is None:
+                            logging.warning(
+                                "ORDEN BLOQUEADA: ningún par tiene al menos %s operaciones reales liquidadas y beneficio neto positivo.",
+                                MIN_REAL_TRADES_PER_PAIR
+                            )
+                            continue
+                        if pair != selected_pair["pair"]:
+                            logging.info(
+                                "PAR NO SELECCIONADO | analizado=%s | par_elegido=%s | muestra=%s | beneficio_neto=%s",
+                                pair, selected_pair["pair"], selected_pair["samples"], selected_pair["net_profit"]
+                            )
+                            continue
 
                         if not claim_signal_once(key):
                             logging.info("Señal duplicada o bloqueada por Redis: %s", key)
