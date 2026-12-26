@@ -73,6 +73,10 @@ ENTRY_START = 0
 ENTRY_END = 2
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
+# Frenos de riesgo configurables. No cambian estrategia, importe ni expiración.
+MAX_CONSECUTIVE_LOSSES = max(2, int(os.getenv("MAX_CONSECUTIVE_LOSSES", "2")))
+LOSS_COOLDOWN_MINUTES = max(5, int(os.getenv("LOSS_COOLDOWN_MINUTES", "30")))
+MAX_DAILY_LOSS = max(BASE_AMOUNT, float(os.getenv("MAX_DAILY_LOSS", "1500")))
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
@@ -1620,11 +1624,62 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
     logging.info("%s: análisis M1 enviado a Telegram.", pair)
 
 
+
+def risk_guard():
+    """Bloquea órdenes tras racha de pérdidas o al alcanzar el límite diario.
+
+    Cuenta solo operaciones aceptadas y liquidadas por el broker. Si no se puede
+    verificar PostgreSQL, falla de forma segura y no envía una orden.
+    """
+    if not DATABASE_URL or psycopg2 is None:
+        return False, "No se puede verificar el riesgo: PostgreSQL no está disponible."
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5,
+                                sslmode=os.getenv("PGSSLMODE", "require"))
+        with conn.cursor() as cur:
+            cur.execute("""SELECT LOWER(outcome), closed_at FROM trade_history
+                WHERE status='accepted' AND outcome IN ('win','loss') AND closed_at IS NOT NULL
+                ORDER BY closed_at DESC LIMIT %s""", (MAX_CONSECUTIVE_LOSSES,))
+            recent = cur.fetchall()
+            cur.execute("""SELECT COALESCE(SUM(result_profit),0) FROM trade_history
+                WHERE status='accepted' AND outcome IN ('win','loss')
+                AND closed_at >= date_trunc('day', NOW())""")
+            daily_pnl = float(cur.fetchone()[0] or 0.0)
+        if daily_pnl <= -abs(MAX_DAILY_LOSS):
+            return False, (f"Límite diario alcanzado: P&L={daily_pnl:.2f}; "
+                           f"límite=-{abs(MAX_DAILY_LOSS):.2f}. Pausa hasta el próximo día.")
+        if len(recent) >= MAX_CONSECUTIVE_LOSSES and all(
+            str(row[0]).lower() == 'loss' for row in recent[:MAX_CONSECUTIVE_LOSSES]
+        ):
+            last_closed = recent[0][1]
+            if last_closed is not None:
+                elapsed = (datetime.now(timezone.utc) - last_closed.astimezone(timezone.utc)).total_seconds()
+                remaining = LOSS_COOLDOWN_MINUTES * 60 - elapsed
+                if remaining > 0:
+                    return False, (f"{MAX_CONSECUTIVE_LOSSES} pérdidas consecutivas; "
+                                   f"faltan {int(remaining // 60) + 1} minuto(s) de pausa.")
+        return True, "Riesgo dentro de los límites."
+    except Exception as exc:
+        logging.exception("No se pudo verificar el freno de riesgo; orden bloqueada.")
+        return False, f"Error verificando riesgo en PostgreSQL: {str(exc)[:180]}"
+    finally:
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
         tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
         return False
+
+    risk_ok, risk_reason = risk_guard()
+    if not risk_ok:
+        logging.warning("FRENO DE RIESGO | %s | %s", par, risk_reason)
+        tg(f"🛑 ORDEN BLOQUEADA POR PROTECCIÓN DE RIESGO\nPar: {par}\nDirección analizada: {direccion.upper()}\nMotivo: {risk_reason}")
+        return False
+
     try:
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
@@ -1686,7 +1741,7 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis exclusivo de GBPUSD-OTC (si está abierto) | "
-        "máximo %s orden por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto | aprendizaje evolutivo=%s.",
+        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | aprendizaje evolutivo=%s.",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
