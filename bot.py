@@ -1295,90 +1295,120 @@ def _get_init_v2_with_timeout():
         return _INIT_V2_RESULT
 
 
-def get_open_turbo_assets(server_minute=None):
-    """Obtiene activos TURBO desde init_v2 sin invocar get_all_open_time/Digital.
-
-    Devuelve nombres de activos TURBO habilitados; None indica que no se pudo
-    confirmar disponibilidad y por seguridad no se intenta comprar.
-    """
-    try:
-        if not hasattr(iq, "get_all_init_v2"):
-            raise RuntimeError("Esta versión de iqoptionapi no ofrece get_all_init_v2().")
-
-        logging.info("Consultando catálogo de activos OTC TURBO en IQ Option...")
-        payload = _get_init_v2_with_timeout()
-        if payload is None:
-            return None
-        if isinstance(payload, str):
-            import json
-            payload = json.loads(payload)
-        if not isinstance(payload, dict):
-            raise RuntimeError("get_all_init_v2 no devolvió un objeto válido.")
-
-        # Algunas versiones envuelven los datos dentro de result o data.
-        for _ in range(3):
-            if isinstance(payload.get("turbo"), dict):
-                break
-            nested = payload.get("result") or payload.get("data")
-            if not isinstance(nested, dict):
-                break
-            payload = nested
-
-        turbo = payload.get("turbo")
-        if not isinstance(turbo, dict):
-            raise RuntimeError("La respuesta init_v2 no contiene turbo.")
-
-        actives = turbo.get("actives")
-        if isinstance(actives, list):
-            active_items = [(str(i), item) for i, item in enumerate(actives)]
-        elif isinstance(actives, dict):
-            active_items = list(actives.items())
-        else:
-            raise RuntimeError("La respuesta TURBO no contiene actives válidos.")
-
-        opened = set()
-        for active_id, info in active_items:
-            if not isinstance(info, dict):
-                continue
-
-            enabled = info.get("enabled", info.get("is_enabled"))
-            suspended = info.get("is_suspended", info.get("suspended", False))
-            if enabled not in (True, 1, "1") or suspended in (True, 1, "1"):
-                continue
-
-            name = (
-                info.get("name")
-                or info.get("symbol")
-                or info.get("ticker")
-                or info.get("active_name")
-            )
-            if isinstance(name, str) and name.strip():
-                normalized = name.strip().upper()
-                if normalized.startswith("FRONT."):
-                    normalized = normalized[len("FRONT."):]
-
-                # Este bot debe analizar exclusivamente activos OTC del mercado
-                # Binary/TURBO. Los activos normales se descartan aquí.
-                if not normalized.endswith("-OTC"):
-                    continue
-
-                opened.add(normalized)
-
-        if not opened:
-            raise RuntimeError(
-                "No se pudieron identificar activos TURBO habilitados en init_v2; "
-                "se bloquean compras hasta confirmar disponibilidad."
-            )
-
-        logging.info(
-            "Disponibilidad TURBO obtenida desde init_v2 (sin Digital): %s",
-            sorted(opened)
-        )
-        return opened
-
-    except Exception:
-        logging.exception("No se pudo verificar la disponibilidad TURBO mediante init_v2.")
+def _normalise_active_name(value):
+    if not isinstance(value, str):
         return None
+    name = value.strip().upper().removeprefix("FRONT.")
+    return name if name.endswith("-OTC") else None
+
+
+def _is_enabled_flag(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "open", "opened"}
+    return value is True or value == 1
+
+
+def _parse_turbo_init_payload(payload):
+    """Parsea variantes de init_v2 sin confundir IDs numéricos con símbolos."""
+    if isinstance(payload, str):
+        import json
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        return set()
+    for _ in range(4):
+        if isinstance(payload.get("turbo"), dict):
+            break
+        nested = payload.get("result") or payload.get("data")
+        if not isinstance(nested, dict):
+            break
+        payload = nested
+    turbo = payload.get("turbo")
+    if not isinstance(turbo, dict):
+        return set()
+    actives = turbo.get("actives")
+    if isinstance(actives, list):
+        items = [(None, item) for item in actives]
+    elif isinstance(actives, dict):
+        items = list(actives.items())
+    else:
+        return set()
+
+    opened = set()
+    for key, info in items:
+        if isinstance(info, str):
+            name = _normalise_active_name(info)
+            if name:
+                opened.add(name)
+            continue
+        if not isinstance(info, dict):
+            continue
+        name = (
+            _normalise_active_name(info.get("name"))
+            or _normalise_active_name(info.get("symbol"))
+            or _normalise_active_name(info.get("ticker"))
+            or _normalise_active_name(info.get("active_name"))
+            or _normalise_active_name(key)
+        )
+        if not name:
+            continue
+        enabled = info.get("enabled", info.get("is_enabled", info.get("open", True)))
+        suspended = _is_enabled_flag(info.get("is_suspended", info.get("suspended")), False)
+        if _is_enabled_flag(enabled, True) and not suspended:
+            opened.add(name)
+    return opened
+
+
+def _fallback_turbo_open_time():
+    """Fallback del wrapper IQ Option; solo lee la sección turbo."""
+    if iq is None or not hasattr(iq, "get_all_open_time"):
+        return set()
+    data = iq.get_all_open_time()
+    if not isinstance(data, dict):
+        return set()
+    turbo = data.get("turbo")
+    if not isinstance(turbo, dict):
+        return set()
+    opened = set()
+    for symbol, state in turbo.items():
+        name = _normalise_active_name(symbol)
+        if name and isinstance(state, dict) and _is_enabled_flag(state.get("open"), False):
+            opened.add(name)
+    return opened
+
+
+def get_open_turbo_assets(server_minute=None):
+    """Devuelve OTC TURBO abiertos; None indica que no pudieron verificarse."""
+    errors = []
+    try:
+        if hasattr(iq, "get_all_init_v2"):
+            logging.info("Consultando catálogo OTC TURBO mediante init_v2...")
+            payload = _get_init_v2_with_timeout()
+            parsed = _parse_turbo_init_payload(payload) if payload is not None else set()
+            if parsed:
+                logging.info("Activos TURBO init_v2 identificados: %s", sorted(parsed))
+                return parsed
+            errors.append("init_v2 sin símbolos TURBO OTC reconocibles")
+        else:
+            errors.append("iqoptionapi no ofrece get_all_init_v2()")
+    except Exception as exc:
+        errors.append(f"init_v2: {exc}")
+        logging.warning("Fallo al consultar init_v2: %s", exc)
+
+    try:
+        logging.warning("Fallback de disponibilidad: get_all_open_time()['turbo'].")
+        parsed = _fallback_turbo_open_time()
+        if parsed:
+            logging.info("Activos TURBO confirmados por fallback: %s", sorted(parsed))
+            return parsed
+        errors.append("fallback turbo sin pares OTC abiertos")
+    except Exception as exc:
+        errors.append(f"fallback: {exc}")
+        logging.exception("Falló el fallback de disponibilidad TURBO.")
+
+    logging.error("DISPONIBILIDAD NO CONFIRMADA; compras bloqueadas. %s", " | ".join(errors))
+    return None
 
 
 def get_supported_const_pairs():
