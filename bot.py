@@ -54,9 +54,12 @@ TELEGRAM_API = (
 # Se ignora cualquier BASE_AMOUNT diferente definido accidentalmente en Railway.
 BASE_AMOUNT = 500.0
 
-# Seguridad: por defecto solo analiza y aprende en modo sombra; no envia ordenes.
-# Para habilitar operaciones en PRACTICE se requiere TRADING_ENABLED=true en Railway.
-TRADING_ENABLED = os.getenv("TRADING_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+# Ejecución habilitada por defecto en PRACTICE; Railway puede detenerla con TRADING_ENABLED=false.
+# La cuenta se fija explícitamente a PRACTICE en connect(); nunca se usa REAL.
+TRADING_ENABLED = os.getenv("TRADING_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+# Los registros antiguos sin resultado se conservan, pero no bloquean indefinidamente
+# nuevas entradas una vez superado el margen máximo de liquidación.
+PENDING_BLOCK_SECONDS = max(180, int(os.getenv("PENDING_BLOCK_SECONDS", "300")))
 _env_amount = os.getenv("BASE_AMOUNT")
 if _env_amount is not None:
     try:
@@ -710,7 +713,12 @@ def get_selected_trading_pair(min_samples=None):
 
 
 def count_pending_trades():
-    """Cuenta órdenes aceptadas sin liquidación; ante error devuelve None (bloqueo seguro)."""
+    """Bloquea solo órdenes recientes aún dentro de la ventana de liquidación.
+
+    Los registros antiguos siguen en PostgreSQL para auditoría y recuperación; no se
+    marcan como ganados/perdidos ni mantienen el bot bloqueado indefinidamente.
+    Un error de base de datos continúa bloqueando por seguridad.
+    """
     if not DATABASE_URL or psycopg2 is None:
         return None
     conn = None
@@ -721,11 +729,23 @@ def count_pending_trades():
             sslmode=os.getenv("PGSSLMODE", "require"),
         )
         with conn.cursor() as cur:
-            cur.execute("""SELECT COUNT(*) FROM trade_history
+            cur.execute("""SELECT
+                               COUNT(*) FILTER (
+                                   WHERE created_at >= NOW() - (%s * INTERVAL '1 second')
+                               ) AS recientes,
+                               COUNT(*) AS total_sin_liquidar
+                           FROM trade_history
                            WHERE status='accepted' AND outcome IS NULL
-                             AND iq_order_id IS NOT NULL""")
+                             AND iq_order_id IS NOT NULL""", (PENDING_BLOCK_SECONDS,))
             row = cur.fetchone()
-            return int(row[0] or 0)
+            recent = int(row[0] or 0)
+            stale = max(0, int(row[1] or 0) - recent)
+            if stale:
+                logging.warning(
+                    "HISTORIAL ANTIGUO SIN LIQUIDAR | total=%s | fuera_ventana_bloqueo=%s | "
+                    "se conservan sin inventar resultado.", int(row[1] or 0), stale
+                )
+            return recent
     except Exception:
         logging.exception("No se pudo contar operaciones pendientes; se bloquean nuevas órdenes por seguridad.")
         return None
@@ -841,7 +861,7 @@ def settle_pending_trades():
                    FROM trade_history
                    WHERE status='accepted' AND outcome IS NULL
                      AND iq_order_id IS NOT NULL
-                   ORDER BY created_at LIMIT %s""",
+                   ORDER BY created_at DESC LIMIT %s""",
                 (MAX_SETTLEMENTS_PER_PASS,)
             )
             pending = [
@@ -1672,7 +1692,7 @@ def run():
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Único par permitido: GBPUSD-OTC\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
-       f"Trading habilitado: {TRADING_ENABLED} (por defecto False).\n"
+       f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
     while True:
@@ -1801,12 +1821,12 @@ def run():
                         # Las señales sombra se mantienen separadas; la autorización evolutiva
                         # usa únicamente operaciones reales liquidadas por IQ Option.
 
-                        # No abrir más órdenes mientras existan liquidaciones sin registrar.
-                        # Así no crece el backlog ni se mezclan señales con resultados desconocidos.
+                        # Solo bloquea liquidaciones recientes (ventana configurable de 5 min).
+                        # Las 128 órdenes antiguas permanecen intactas y no bloquean para siempre.
                         pending_count = count_pending_trades()
                         if pending_count is None or pending_count > 0:
                             logging.warning(
-                                "ORDEN BLOQUEADA POR LIQUIDACIONES PENDIENTES | pendientes=%s | par=%s",
+                                "ORDEN BLOQUEADA POR LIQUIDACIONES RECIENTES O ERROR DB | pendientes_recientes=%s | par=%s",
                                 pending_count, pair
                             )
                             continue
