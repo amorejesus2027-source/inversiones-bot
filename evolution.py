@@ -65,7 +65,11 @@ def record_features(conn, pair, epoch, direction, diag):
              "support_level","resistance_level","support_distance","resistance_distance","near_support","near_resistance",
              "broke_recent_low","broke_recent_high","rejected_support","rejected_resistance",
              "last_three_directions","pullback_body_ratio","typical_recent_range","one_minute_context",
-             "last_body_ratio_pct","last_upper_wick_pct","last_lower_wick_pct")
+             "last_body_ratio_pct","last_upper_wick_pct","last_lower_wick_pct",
+             "context_ready","context_20_direction","context_50_direction",
+             "context_20_efficiency","context_50_efficiency","context_20_bull_bear",
+             "context_50_bull_bear","context_20_high","context_20_low",
+             "context_50_high","context_50_low")
     feat={k:diag.get(k) for k in allowed if k in diag}
     try:
         with conn.cursor() as cur:
