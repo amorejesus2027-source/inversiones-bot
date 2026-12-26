@@ -67,8 +67,8 @@ if _env_amount is not None:
         if float(_env_amount) != BASE_AMOUNT:
             logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 500.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 500.")
-EXPIRATION = 1
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 333.")
+EXPIRATION = 3
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
