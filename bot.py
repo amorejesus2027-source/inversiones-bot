@@ -74,9 +74,7 @@ ENTRY_START = 0
 ENTRY_END = 2
 ANALYSIS_START = 1
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
-# Frenos de riesgo configurables. No cambian estrategia, importe ni expiración.
-MAX_CONSECUTIVE_LOSSES = max(2, int(os.getenv("MAX_CONSECUTIVE_LOSSES", "2")))
-LOSS_COOLDOWN_MINUTES = max(5, int(os.getenv("LOSS_COOLDOWN_MINUTES", "30")))
+# No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
@@ -1548,7 +1546,7 @@ def candle_time(row):
 
 
 def send_pair_analysis(pair, df, resultado, diagnostico=None):
-    """Envía análisis, señal y OHLC de las últimas cinco velas M1 cerradas."""
+    """Envía análisis de contexto M1 multiescala y detalle de las últimas diez velas cerradas."""
     if df is None or df.empty:
         tg(
             f"📊 ANÁLISIS M1 | {pair}\n"
@@ -1559,7 +1557,9 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
     last = df.iloc[-1]
     m = candle_metrics(last)
-    recent = df.tail(5)
+    recent = df.tail(10)
+    context20 = df.tail(20)
+    context50 = df.tail(50)
 
     sequence = " ".join(
         "🟢" if float(r["close"]) > float(r["open"])
@@ -1612,8 +1612,12 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         f"📊 ANÁLISIS M1 | {pair}\n"
         f"Vela más reciente: {candle_time(last)} (hora Colombia)\n"
         f"Color: {m['color']}\n"
-        f"Secuencia últimas 5: {sequence}\n\n"
-        "🕯️ ÚLTIMAS 5 VELAS M1 CERRADAS\n"
+        f"Secuencia últimas 10: {sequence}\n"
+        f"CONTEXTO ESTRUCTURAL: {len(context20)} velas / 20 y {len(context50)} velas / 50\n"
+        f"Presión 20 velas: {sum(1 for _, r in context20.iterrows() if float(r['close']) > float(r['open']))} alcistas / "
+        f"{sum(1 for _, r in context20.iterrows() if float(r['close']) < float(r['open']))} bajistas\n"
+        f"Rango 50 velas: {float(context50['low'].min()):.6f} - {float(context50['high'].max()):.6f}\n\n"
+        "🕯️ ÚLTIMAS 10 VELAS M1 CERRADAS\n"
         + "\n".join(candle_lines)
         + "\n\n"
         + f"DETALLE ÚLTIMA VELA\n"
@@ -1634,37 +1638,24 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Comprueba únicamente la pausa por pérdidas consecutivas.
+    """Verifica que PostgreSQL responda; no pausa por pérdidas consecutivas.
 
-    No aplica límite diario de P&L. Si no se puede verificar PostgreSQL,
-    falla de forma segura y no envía una orden.
+    No aplica límite diario de P&L ni cooldown por pérdidas. Si no se puede
+    verificar PostgreSQL, falla de forma segura y no envía una orden.
     """
     if not DATABASE_URL or psycopg2 is None:
-        return False, "No se puede verificar el riesgo: PostgreSQL no está disponible."
+        return False, "No se puede verificar el estado operativo: PostgreSQL no está disponible."
     conn = None
     try:
         conn = psycopg2.connect(DATABASE_URL, connect_timeout=5,
                                 sslmode=os.getenv("PGSSLMODE", "require"))
         with conn.cursor() as cur:
-            cur.execute("""SELECT LOWER(outcome), closed_at FROM trade_history
-                WHERE status='accepted' AND outcome IN ('win','loss') AND closed_at IS NOT NULL
-                ORDER BY closed_at DESC LIMIT %s""", (MAX_CONSECUTIVE_LOSSES,))
-            recent = cur.fetchall()
-        # El límite diario de pérdidas fue retirado a petición del usuario.
-        if len(recent) >= MAX_CONSECUTIVE_LOSSES and all(
-            str(row[0]).lower() == 'loss' for row in recent[:MAX_CONSECUTIVE_LOSSES]
-        ):
-            last_closed = recent[0][1]
-            if last_closed is not None:
-                elapsed = (datetime.now(timezone.utc) - last_closed.astimezone(timezone.utc)).total_seconds()
-                remaining = LOSS_COOLDOWN_MINUTES * 60 - elapsed
-                if remaining > 0:
-                    return False, (f"{MAX_CONSECUTIVE_LOSSES} pérdidas consecutivas; "
-                                   f"faltan {int(remaining // 60) + 1} minuto(s) de pausa.")
-        return True, "Sin límite diario de P&L; verificaciones operativas correctas."
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        return True, "PostgreSQL disponible; sin pausa por pérdidas consecutivas ni límite diario de P&L."
     except Exception as exc:
-        logging.exception("No se pudo verificar el freno de riesgo; orden bloqueada.")
-        return False, f"Error verificando riesgo en PostgreSQL: {str(exc)[:180]}"
+        logging.exception("No se pudo verificar PostgreSQL; orden bloqueada.")
+        return False, f"Error verificando PostgreSQL: {str(exc)[:180]}"
     finally:
         if conn is not None:
             try: conn.close()
@@ -1817,9 +1808,9 @@ def run():
                     logging.info("LECTURA M1 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
                         df = get_df(pair, now)
-                        if df is None or len(df) < 5:
+                        if df is None or len(df) < 50:
                             logging.warning(
-                                "%s: no hay cinco velas M1 cerradas válidas (recibidas=%s).",
+                                "%s: se requieren 50 velas M1 cerradas para contexto multiescala (recibidas=%s).",
                                 pair, 0 if df is None else len(df)
                             )
                             continue
