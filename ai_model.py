@@ -12,12 +12,16 @@ FEATURES = (
     "ret_1", "ret_3", "ret_5", "ret_10", "ret_20",
     "body_ratio", "upper_wick_ratio", "lower_wick_ratio", "range_ratio",
     "bull_count_10", "bear_count_10", "bull_count_20", "bear_count_20",
-    "directional_run", "volatility_10", "volatility_20",
-    "close_position", "range_position_20", "efficiency_10", "efficiency_20",
-    "trend_alignment_10_20", "hour_sin", "hour_cos",
+    "bull_count_50", "bear_count_50", "directional_run",
+    "volatility_10", "volatility_20", "volatility_50",
+    "close_position", "range_position_20", "range_position_50",
+    "efficiency_10", "efficiency_20", "efficiency_50",
+    "trend_alignment_10_20", "trend_alignment_20_50",
+    "distance_support_atr", "distance_resistance_atr",
+    "hour_sin", "hour_cos",
 )
-MIN_TRAINING_SAMPLES = 30
-MODEL_VERSION = "logistic_sgd_multiscale_v2"
+MIN_TRAINING_SAMPLES = 50
+MODEL_VERSION = "logistic_sgd_multiscale_v3_50bars"
 
 
 def _finite(x, default=0.0):
@@ -28,14 +32,14 @@ def _finite(x, default=0.0):
 
 
 def extract_features(df) -> dict[str, float]:
-    """Extrae contexto multi-escala de 21 velas cerradas, sin datos futuros."""
-    if df is None or len(df) < 21: return {}
+    """Extrae estructura de 50 velas cerradas; no utiliza velas futuras."""
+    if df is None or len(df) < 51: return {}
     rows=[]
-    for _, r in df.tail(21).iterrows():
+    for _, r in df.tail(51).iterrows():
         o=_finite(r.get("open")); c=_finite(r.get("close")); h=_finite(r.get("high", r.get("max"))); l=_finite(r.get("low", r.get("min")))
         if h < max(o,c) or l > min(o,c) or h <= l: return {}
         rng=max(h-l, 1e-12); body=abs(c-o)
-        rows.append({"o":o,"c":c,"h":h,"l":l,"rng":rng,"body":body,
+        rows.append({"o":o,"c":c,"h":h,"l":l,"rng":rng,
                      "up":max(0,h-max(o,c))/rng,"low":max(0,min(o,c)-l)/rng,
                      "body_ratio":body/rng,"dir":1 if c>o else (-1 if c<o else 0),
                      "pos":(c-l)/rng})
@@ -44,32 +48,43 @@ def extract_features(df) -> dict[str, float]:
     for n in (1,3,5,10,20):
         base=closes[-1-n]
         returns.append((closes[-1]-base)/base if base else 0.0)
-    dirs10=[x["dir"] for x in rows[-10:]]; dirs20=[x["dir"] for x in rows]
+    def context(n):
+        part=rows[-n:]
+        net=part[-1]["c"]-part[0]["o"]
+        total_range=sum(x["rng"] for x in part) or 1e-12
+        hi=max(x["h"] for x in part); lo=min(x["l"] for x in part)
+        direction=1 if net>0 else (-1 if net<0 else 0)
+        return {"bull":sum(x["dir"]>0 for x in part),
+                "bear":sum(x["dir"]<0 for x in part),
+                "eff":abs(net)/total_range,"net":net,
+                "vol":sum(x["rng"] for x in part)/n,
+                "hi":hi,"lo":lo,"direction":direction}
+    c10=context(10); c20=context(20); c50=context(50)
     run=0
-    for d in reversed(dirs10):
+    for d in reversed([x["dir"] for x in rows[-10:]]):
         if not d or (run and (run>0)!=(d>0)): break
         run += d
-    avg_range10=sum(x["rng"] for x in rows[-10:])/10
-    avg_range20=sum(x["rng"] for x in rows)/20
-    net10=rows[-1]["c"]-rows[-10]["o"]
-    net20=rows[-1]["c"]-rows[0]["o"]
-    sum_range10=sum(x["rng"] for x in rows[-10:]) or 1e-12
-    sum_range20=sum(x["rng"] for x in rows) or 1e-12
-    hi20=max(x["h"] for x in rows); lo20=min(x["l"] for x in rows)
+    avg_range20=c20["vol"] or 1e-12
+    avg_range50=c50["vol"] or 1e-12
+    range20=max(c20["hi"]-c20["lo"],1e-12)
+    range50=max(c50["hi"]-c50["lo"],1e-12)
+    # Levels are derived only from the 50 closed candles preceding/current signal candle.
+    prior=rows[-51:-1]
+    support=min(x["l"] for x in prior)
+    resistance=max(x["h"] for x in prior)
+    scale=max(c50["vol"],1e-12)
     epochs=[]
     try: epochs=[int(float(x)) for x in df.tail(1)["from"].tolist()]
     except Exception: pass
     hour=(epochs[0]//3600)%24 if epochs else 0
-    bull10=sum(d>0 for d in dirs10); bear10=sum(d<0 for d in dirs10)
-    bull20=sum(d>0 for d in dirs20); bear20=sum(d<0 for d in dirs20)
-    trend10=1 if net10>0 else (-1 if net10<0 else 0)
-    trend20=1 if net20>0 else (-1 if net20<0 else 0)
-    vals=[*returns,last["body_ratio"],last["up"],last["low"],last["rng"]/(avg_range20 or 1),
-          bull10,bear10,bull20,bear20,run,
-          (sum(x["rng"] for x in rows[-10:])/10)/(avg_range20 or 1),
-          (sum(x["rng"] for x in rows)/20)/(avg_range20 or 1),last["pos"],
-          (last["c"]-lo20)/max(hi20-lo20,1e-12),abs(net10)/sum_range10,abs(net20)/sum_range20,
-          int(trend10==trend20 and trend10!=0),
+    vals=[*returns,last["body_ratio"],last["up"],last["low"],last["rng"]/avg_range50,
+          c10["bull"],c10["bear"],c20["bull"],c20["bear"],c50["bull"],c50["bear"],run,
+          c10["vol"]/avg_range50,c20["vol"]/avg_range50,c50["vol"]/avg_range50,
+          last["pos"],(last["c"]-c20["lo"])/range20,(last["c"]-c50["lo"])/range50,
+          c10["eff"],c20["eff"],c50["eff"],
+          int(c10["direction"]==c20["direction"] and c10["direction"]!=0),
+          int(c20["direction"]==c50["direction"] and c20["direction"]!=0),
+          (last["c"]-support)/scale,(resistance-last["c"])/scale,
           math.sin(2*math.pi*hour/24),math.cos(2*math.pi*hour/24)]
     return {k:float(v) for k,v in zip(FEATURES,vals)}
 
@@ -127,9 +142,11 @@ def train_from_settled(conn, min_samples=MIN_TRAINING_SAMPLES):
             if isinstance(feat,str): feat=json.loads(feat)
             x=[_finite(feat.get(k)) for k in FEATURES]
             data.append((x,1.0 if outcome=='win' else 0.0))
-        if len(data)<min_samples: return {"status":"insufficient_samples","samples":len(data)}
-        split=max(20,int(len(data)*0.8)); split=min(split,len(data)-5)
+        if len(data)<min_samples: return {"status":"insufficient_samples","samples":len(data),"required":min_samples}
+        split=max(30,int(len(data)*0.8)); split=min(split,len(data)-10)
         train=data[:split]; test=data[split:]
+        if len(train)<30 or len(test)<10:
+            return {"status":"insufficient_temporal_validation","samples":len(data),"train":len(train),"test":len(test)}
         # Estandarización calculada solo sobre train.
         means=[sum(x[j] for x,_ in train)/len(train) for j in range(len(FEATURES))]
         stds=[math.sqrt(sum((x[j]-means[j])**2 for x,_ in train)/len(train)) or 1.0 for j in range(len(FEATURES))]
