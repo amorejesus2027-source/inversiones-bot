@@ -17,11 +17,13 @@ El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 """
 from statistics import median
 
-MIN_CANDLES = 12
+MIN_CANDLES = 30
 DEFAULT_MIN_SCORE = 58.0
 DEFAULT_MIN_MARGIN = 8.0
 DEFAULT_MIN_BODY_RATIO = 0.42
-DEFAULT_ZONE_LOOKBACK = 40
+DEFAULT_ZONE_LOOKBACK = 60
+DEFAULT_CONTEXT_SHORT = 20
+DEFAULT_CONTEXT_LONG = 50
 
 
 def _num(row, key):
@@ -69,6 +71,31 @@ def _candidate(name, direction, score, reason):
     return {"logic": name, "direction": direction, "score": round(max(0.0, min(100.0, score)), 1), "reason": reason}
 
 
+def _context_stats(candles, window):
+    """Resumen de estructura multi-vela; solo usa velas cerradas disponibles."""
+    rows = candles[-window:]
+    if len(rows) < max(10, window // 2):
+        return None
+    dirs = [x["direction"] for x in rows]
+    signed = sum(x["direction"] * x["body_ratio"] for x in rows)
+    total_range = sum(x["range"] for x in rows)
+    net = rows[-1]["close"] - rows[0]["open"]
+    efficiency = abs(net) / max(total_range, 1e-12)
+    ranges = [x["range"] for x in rows if x["range"] > 0]
+    bodies = [x["body"] for x in rows]
+    return {
+        "direction": 1 if signed > 0 else (-1 if signed < 0 else 0),
+        "bull": sum(d > 0 for d in dirs), "bear": sum(d < 0 for d in dirs),
+        "doji": sum(d == 0 for d in dirs),
+        "efficiency": efficiency,
+        "net_move": net,
+        "high": max(x["high"] for x in rows),
+        "low": min(x["low"] for x in rows),
+        "median_range": median(ranges) if ranges else 0.0,
+        "median_body": median(bodies) if bodies else 0.0,
+    }
+
+
 def _evaluate(candles, config):
     last = candles[-1]
     prev = candles[-2]
@@ -76,27 +103,34 @@ def _evaluate(candles, config):
     prior3 = candles[-4:-1]
     candidates = []
     details = {}
-
-    # 1) IMPULSO: continuidad con la vela recién cerrada.
-    recent = candles[-5:]
-    signed = sum(x["direction"] * (0.5 + x["body_ratio"]) for x in recent)
-    trend_dir = 1 if signed > 0 else -1
-    aligned = [x for x in recent if x["direction"] == trend_dir]
-    alignment = len(aligned) / len(recent)
+    ctx20 = _context_stats(candles, int(config.get("context_short", DEFAULT_CONTEXT_SHORT)))
+    ctx50 = _context_stats(candles, int(config.get("context_long", DEFAULT_CONTEXT_LONG)))
+    if ctx20 is None or ctx50 is None:
+        return candidates, {"context_ready": False}
+    # El contexto amplio pesa más que una secuencia corta aislada.
+    trend_dir = ctx20["direction"]
+    aligned = [x for x in candles[-20:] if x["direction"] == trend_dir]
+    alignment = len(aligned) / max(1, len(candles[-20:]))
+    recent = candles[-20:]
     avg_body = sum(x["body"] for x in recent[:-1]) / max(1, len(recent) - 1)
     expansion = last["body"] / avg_body if avg_body > 0 else 0.0
-    if last["direction"] == trend_dir and last["body_ratio"] >= 0.50 and alignment >= 0.60:
+    if (last["direction"] == trend_dir and last["body_ratio"] >= 0.50
+            and alignment >= 0.55 and ctx20["efficiency"] >= 0.12
+            and (ctx50["direction"] == trend_dir or ctx50["efficiency"] < 0.10)):
         score = 48 + alignment * 24 + min(12, max(0, expansion - 1) * 8) + last["body_ratio"] * 10
         candidates.append(_candidate("IMPULSO", "call" if trend_dir > 0 else "put", score,
                                       "Vela cerrada amplia a favor de la presión reciente."))
 
     # 2) RETROCESO: impulso de fondo, pequeña corrección y reanudación confirmada.
-    prior_dir = 1 if sum(x["direction"] for x in prior5) > 0 else -1
+    prior_dir = ctx20["direction"] if ctx20["direction"] else ctx50["direction"]
     counter = [x for x in prior3 if x["direction"] == -prior_dir]
     prev_body_median = median([x["body"] for x in prior5]) if prior5 else 0.0
     correction_small = (not counter) or all(x["body"] <= max(prev_body_median * 1.15, 1e-12) for x in counter)
     resumed = last["direction"] == prior_dir and last["body_ratio"] >= 0.38
-    if prior_dir and resumed and correction_small and len([x for x in prior5 if x["direction"] == prior_dir]) >= 3:
+    if (prior_dir and resumed and correction_small
+            and len([x for x in candles[-20:-1] if x["direction"] == prior_dir]) >= 10
+            and ctx20["efficiency"] >= 0.10
+            and (ctx50["direction"] == prior_dir or ctx50["efficiency"] < 0.10)):
         score = 55 + last["body_ratio"] * 18 + (8 if prev["direction"] == -prior_dir else 0)
         candidates.append(_candidate("RETROCESO_Y_REANUDACION", "call" if prior_dir > 0 else "put", score,
                                       "La tendencia previa se reanuda después de una pausa/corrección."))
@@ -116,18 +150,18 @@ def _evaluate(candles, config):
                                       "Mecha superior y cierre bajista cerca de la resistencia reciente."))
 
     # 4) RUPTURA: cierre fuera del máximo/mínimo de las 10 velas anteriores.
-    breakout_window = candles[-11:-1]
-    if len(breakout_window) >= 8:
+    breakout_window = candles[-21:-1]
+    if len(breakout_window) >= 15:
         prior_high = max(x["high"] for x in breakout_window)
         prior_low = min(x["low"] for x in breakout_window)
         if last["close"] > prior_high and last["direction"] > 0 and last["body_ratio"] >= 0.55:
             score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] > prev["high"] else 0)
             candidates.append(_candidate("RUPTURA_ALCISTA", "call", score,
-                                          "Cierre alcista por encima del rango previo."))
+                                          "Cierre alcista por encima del rango de 20 velas previas."))
         if last["close"] < prior_low and last["direction"] < 0 and last["body_ratio"] >= 0.55:
             score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] < prev["low"] else 0)
             candidates.append(_candidate("RUPTURA_BAJISTA", "put", score,
-                                          "Cierre bajista por debajo del rango previo."))
+                                          "Cierre bajista por debajo del rango de 20 velas previas."))
 
     # Diagnosticos explicitos para expiracion de 1 minuto. Todos usan velas cerradas.
     prev3 = candles[-4:-1]
@@ -147,6 +181,15 @@ def _evaluate(candles, config):
     rejected_resistance = near_resistance_context and last_sign < 0 and last["upper_ratio"] >= 0.25
     pullback_ratio = pullback_body / max(median([x["body"] for x in candles[-6:-1]]), 1e-12)
     details.update({
+        "context_ready": True,
+        "context_20_direction": "ALCISTA" if ctx20["direction"] > 0 else ("BAJISTA" if ctx20["direction"] < 0 else "NEUTRAL"),
+        "context_50_direction": "ALCISTA" if ctx50["direction"] > 0 else ("BAJISTA" if ctx50["direction"] < 0 else "NEUTRAL"),
+        "context_20_efficiency": round(ctx20["efficiency"], 4),
+        "context_50_efficiency": round(ctx50["efficiency"], 4),
+        "context_20_bull_bear": f"{ctx20['bull']}/{ctx20['bear']}",
+        "context_50_bull_bear": f"{ctx50['bull']}/{ctx50['bear']}",
+        "context_20_high": ctx20["high"], "context_20_low": ctx20["low"],
+        "context_50_high": ctx50["high"], "context_50_low": ctx50["low"],
         "support_level": support, "resistance_level": resistance,
         "support_distance": support_distance, "resistance_distance": resistance_distance,
         "near_support": bool(near_support_context), "near_resistance": bool(near_resistance_context),
@@ -181,8 +224,9 @@ def _analyze(df, config=None):
         "last_force_pct": 0.0, "last_opposite_wick_pct": 0.0,
         "score": 0.0, "net_progress": 0.0,
     }
-    if df is None or len(df) < max(MIN_CANDLES, 11):
-        result["reasons"].append(f"Se requieren al menos {max(MIN_CANDLES, 11)} velas M1 cerradas para evaluar contexto.")
+    if df is None or len(df) < max(MIN_CANDLES, DEFAULT_CONTEXT_LONG):
+        required = max(MIN_CANDLES, DEFAULT_CONTEXT_LONG)
+        result["reasons"].append(f"Se requieren al menos {required} velas M1 cerradas para evaluar estructura de 20/50 velas; recibidas: {0 if df is None else len(df)}.")
         return result
     try:
         candles = [_candle(row) for _, row in df.iterrows()]
@@ -198,6 +242,18 @@ def _analyze(df, config=None):
     result["bearish_count"] = sum(x["direction"] < 0 for x in recent5)
     result["doji_count"] = sum(x["direction"] == 0 for x in recent5)
     last = candles[-1]
+    ctx20 = _context_stats(candles, DEFAULT_CONTEXT_SHORT)
+    ctx50 = _context_stats(candles, DEFAULT_CONTEXT_LONG)
+    if ctx20 and ctx50:
+        result.update({
+            "context_ready": True,
+            "context_20_direction": "ALCISTA" if ctx20["direction"] > 0 else ("BAJISTA" if ctx20["direction"] < 0 else "NEUTRAL"),
+            "context_50_direction": "ALCISTA" if ctx50["direction"] > 0 else ("BAJISTA" if ctx50["direction"] < 0 else "NEUTRAL"),
+            "context_20_efficiency": round(ctx20["efficiency"], 4),
+            "context_50_efficiency": round(ctx50["efficiency"], 4),
+            "context_20_bull_bear": f"{ctx20['bull']}/{ctx20['bear']}",
+            "context_50_bull_bear": f"{ctx50['bull']}/{ctx50['bear']}",
+        })
     result["last_force_pct"] = round(last["body_ratio"] * 100, 1)
     result["last_color"] = "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI")
 
