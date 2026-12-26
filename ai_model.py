@@ -9,12 +9,15 @@ import json, logging, math
 from typing import Any
 
 FEATURES = (
-    "ret_1", "ret_2", "ret_3", "ret_5", "body_ratio", "upper_wick_ratio",
-    "lower_wick_ratio", "range_ratio", "bull_count_5", "bear_count_5",
-    "directional_run", "volatility_5", "close_position", "hour_sin", "hour_cos",
+    "ret_1", "ret_3", "ret_5", "ret_10", "ret_20",
+    "body_ratio", "upper_wick_ratio", "lower_wick_ratio", "range_ratio",
+    "bull_count_10", "bear_count_10", "bull_count_20", "bear_count_20",
+    "directional_run", "volatility_10", "volatility_20",
+    "close_position", "range_position_20", "efficiency_10", "efficiency_20",
+    "trend_alignment_10_20", "hour_sin", "hour_cos",
 )
 MIN_TRAINING_SAMPLES = 30
-MODEL_VERSION = "logistic_sgd_v1"
+MODEL_VERSION = "logistic_sgd_multiscale_v2"
 
 
 def _finite(x, default=0.0):
@@ -25,12 +28,12 @@ def _finite(x, default=0.0):
 
 
 def extract_features(df) -> dict[str, float]:
-    """Usa solo las velas recibidas hasta el cierre actual; nunca mira velas futuras."""
-    if df is None or len(df) < 6: return {}
+    """Extrae contexto multi-escala de 21 velas cerradas, sin datos futuros."""
+    if df is None or len(df) < 21: return {}
     rows=[]
-    for _, r in df.tail(6).iterrows():
+    for _, r in df.tail(21).iterrows():
         o=_finite(r.get("open")); c=_finite(r.get("close")); h=_finite(r.get("high", r.get("max"))); l=_finite(r.get("low", r.get("min")))
-        if h < max(o,c) or l > min(o,c): return {}
+        if h < max(o,c) or l > min(o,c) or h <= l: return {}
         rng=max(h-l, 1e-12); body=abs(c-o)
         rows.append({"o":o,"c":c,"h":h,"l":l,"rng":rng,"body":body,
                      "up":max(0,h-max(o,c))/rng,"low":max(0,min(o,c)-l)/rng,
@@ -38,22 +41,35 @@ def extract_features(df) -> dict[str, float]:
                      "pos":(c-l)/rng})
     last=rows[-1]; closes=[x["c"] for x in rows]
     returns=[]
-    for n in (1,2,3,5):
+    for n in (1,3,5,10,20):
         base=closes[-1-n]
         returns.append((closes[-1]-base)/base if base else 0.0)
-    avg_range=sum(x["rng"] for x in rows[:-1])/5
-    dirs=[x["dir"] for x in rows[-5:]]
+    dirs10=[x["dir"] for x in rows[-10:]]; dirs20=[x["dir"] for x in rows]
     run=0
-    for d in reversed(dirs):
+    for d in reversed(dirs10):
         if not d or (run and (run>0)!=(d>0)): break
         run += d
+    avg_range10=sum(x["rng"] for x in rows[-10:])/10
+    avg_range20=sum(x["rng"] for x in rows)/20
+    net10=rows[-1]["c"]-rows[-10]["o"]
+    net20=rows[-1]["c"]-rows[0]["o"]
+    sum_range10=sum(x["rng"] for x in rows[-10:]) or 1e-12
+    sum_range20=sum(x["rng"] for x in rows) or 1e-12
+    hi20=max(x["h"] for x in rows); lo20=min(x["l"] for x in rows)
     epochs=[]
     try: epochs=[int(float(x)) for x in df.tail(1)["from"].tolist()]
     except Exception: pass
     hour=(epochs[0]//3600)%24 if epochs else 0
-    vals=[*returns,last["body_ratio"],last["up"],last["low"],last["rng"]/(avg_range or 1),
-          sum(d>0 for d in dirs),sum(d<0 for d in dirs),run,
-          (sum(x["rng"] for x in rows[-5:])/5)/(avg_range or 1),last["pos"],
+    bull10=sum(d>0 for d in dirs10); bear10=sum(d<0 for d in dirs10)
+    bull20=sum(d>0 for d in dirs20); bear20=sum(d<0 for d in dirs20)
+    trend10=1 if net10>0 else (-1 if net10<0 else 0)
+    trend20=1 if net20>0 else (-1 if net20<0 else 0)
+    vals=[*returns,last["body_ratio"],last["up"],last["low"],last["rng"]/(avg_range20 or 1),
+          bull10,bear10,bull20,bear20,run,
+          (sum(x["rng"] for x in rows[-10:])/10)/(avg_range20 or 1),
+          (sum(x["rng"] for x in rows)/20)/(avg_range20 or 1),last["pos"],
+          (last["c"]-lo20)/max(hi20-lo20,1e-12),abs(net10)/sum_range10,abs(net20)/sum_range20,
+          int(trend10==trend20 and trend10!=0),
           math.sin(2*math.pi*hour/24),math.cos(2*math.pi*hour/24)]
     return {k:float(v) for k,v in zip(FEATURES,vals)}
 
