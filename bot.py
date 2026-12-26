@@ -77,7 +77,6 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Frenos de riesgo configurables. No cambian estrategia, importe ni expiración.
 MAX_CONSECUTIVE_LOSSES = max(2, int(os.getenv("MAX_CONSECUTIVE_LOSSES", "2")))
 LOSS_COOLDOWN_MINUTES = max(5, int(os.getenv("LOSS_COOLDOWN_MINUTES", "30")))
-MAX_DAILY_LOSS = max(BASE_AMOUNT, float(os.getenv("MAX_DAILY_LOSS", "1500")))
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
@@ -1635,10 +1634,10 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Bloquea órdenes tras racha de pérdidas o al alcanzar el límite diario.
+    """Comprueba únicamente la pausa por pérdidas consecutivas.
 
-    Cuenta solo operaciones aceptadas y liquidadas por el broker. Si no se puede
-    verificar PostgreSQL, falla de forma segura y no envía una orden.
+    No aplica límite diario de P&L. Si no se puede verificar PostgreSQL,
+    falla de forma segura y no envía una orden.
     """
     if not DATABASE_URL or psycopg2 is None:
         return False, "No se puede verificar el riesgo: PostgreSQL no está disponible."
@@ -1651,13 +1650,7 @@ def risk_guard():
                 WHERE status='accepted' AND outcome IN ('win','loss') AND closed_at IS NOT NULL
                 ORDER BY closed_at DESC LIMIT %s""", (MAX_CONSECUTIVE_LOSSES,))
             recent = cur.fetchall()
-            cur.execute("""SELECT COALESCE(SUM(result_profit),0) FROM trade_history
-                WHERE status='accepted' AND outcome IN ('win','loss')
-                AND closed_at >= date_trunc('day', NOW())""")
-            daily_pnl = float(cur.fetchone()[0] or 0.0)
-        if daily_pnl <= -abs(MAX_DAILY_LOSS):
-            return False, (f"Límite diario alcanzado: P&L={daily_pnl:.2f}; "
-                           f"límite=-{abs(MAX_DAILY_LOSS):.2f}. Pausa hasta el próximo día.")
+        # El límite diario de pérdidas fue retirado a petición del usuario.
         if len(recent) >= MAX_CONSECUTIVE_LOSSES and all(
             str(row[0]).lower() == 'loss' for row in recent[:MAX_CONSECUTIVE_LOSSES]
         ):
@@ -1668,7 +1661,7 @@ def risk_guard():
                 if remaining > 0:
                     return False, (f"{MAX_CONSECUTIVE_LOSSES} pérdidas consecutivas; "
                                    f"faltan {int(remaining // 60) + 1} minuto(s) de pausa.")
-        return True, "Riesgo dentro de los límites."
+        return True, "Sin límite diario de P&L; verificaciones operativas correctas."
     except Exception as exc:
         logging.exception("No se pudo verificar el freno de riesgo; orden bloqueada.")
         return False, f"Error verificando riesgo en PostgreSQL: {str(exc)[:180]}"
