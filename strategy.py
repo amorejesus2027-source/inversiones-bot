@@ -129,12 +129,41 @@ def _evaluate(candles, config):
             candidates.append(_candidate("RUPTURA_BAJISTA", "put", score,
                                           "Cierre bajista por debajo del rango previo."))
 
+    # Diagnosticos explicitos para expiracion de 1 minuto. Todos usan velas cerradas.
+    prev3 = candles[-4:-1]
+    prior5_ranges = [x["range"] for x in candles[-6:-1] if x["range"] > 0]
+    typical_range = median(prior5_ranges) if prior5_ranges else 0.0
+    pullback_body = prev["body"]
+    prior_trend = 1 if sum(x["direction"] for x in candles[-5:-1]) > 0 else -1
+    last_sign = last["direction"]
+    support_distance = (last["close"] - support) if support is not None else None
+    resistance_distance = (resistance - last["close"]) if resistance is not None else None
+    support_tolerance = typical * float(config.get("zone_tolerance_factor", 0.35)) if typical else 0.0
+    near_support_context = support_distance is not None and -support_tolerance <= support_distance <= support_tolerance
+    near_resistance_context = resistance_distance is not None and -support_tolerance <= resistance_distance <= support_tolerance
+    broke_recent_low = last["close"] < min(x["low"] for x in candles[-6:-1])
+    broke_recent_high = last["close"] > max(x["high"] for x in candles[-6:-1])
+    rejected_support = near_support_context and last_sign > 0 and last["lower_ratio"] >= 0.25
+    rejected_resistance = near_resistance_context and last_sign < 0 and last["upper_ratio"] >= 0.25
+    pullback_ratio = pullback_body / max(median([x["body"] for x in candles[-6:-1]]), 1e-12)
     details.update({
         "support_level": support, "resistance_level": resistance,
+        "support_distance": support_distance, "resistance_distance": resistance_distance,
+        "near_support": bool(near_support_context), "near_resistance": bool(near_resistance_context),
+        "broke_recent_low": bool(broke_recent_low), "broke_recent_high": bool(broke_recent_high),
+        "rejected_support": bool(rejected_support), "rejected_resistance": bool(rejected_resistance),
+        "last_three_directions": [x["direction"] for x in candles[-3:]],
         "last_body_ratio_pct": round(last["body_ratio"] * 100, 1),
         "last_upper_wick_pct": round(last["upper_ratio"] * 100, 1),
         "last_lower_wick_pct": round(last["lower_ratio"] * 100, 1),
         "last_direction": "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI"),
+        "pullback_body_ratio": round(pullback_ratio, 4),
+        "typical_recent_range": typical_range,
+        "one_minute_context": (
+            "OBSERVACION_ZONA" if (near_support_context if last_sign < 0 else near_resistance_context)
+            else "CONTINUACION_CONFIRMADA" if (broke_recent_low if last_sign < 0 else broke_recent_high)
+            else "CONTINUACION_SIN_RUPTURA"
+        ),
     })
     return candidates, details
 
