@@ -867,14 +867,24 @@ def settle_pending_trades():
                    FROM trade_history
                    WHERE status='accepted' AND outcome IS NULL
                      AND iq_order_id IS NOT NULL
-                   ORDER BY created_at DESC LIMIT %s""",
+                   ORDER BY created_at ASC LIMIT %s""",
                 (MAX_SETTLEMENTS_PER_PASS,)
             )
             pending = [
                 {"order_id": row[0], "pair": row[1], "created_at": row[2]}
                 for row in cur.fetchall()
             ]
+            cur.execute("""SELECT COUNT(*), MIN(created_at)
+                           FROM trade_history
+                           WHERE status='accepted' AND outcome IS NULL
+                             AND iq_order_id IS NOT NULL""")
+            backlog_count, oldest_pending = cur.fetchone()
         settle_conn.commit()
+        if backlog_count:
+            logging.info(
+                "LIQUIDACIÓN PENDIENTE | total=%s | lote_ más_antiguo=%s | lote=%s",
+                int(backlog_count), oldest_pending, len(pending)
+            )
     except Exception:
         logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
         if settle_conn is not None:
