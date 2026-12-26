@@ -17,6 +17,7 @@ from strategy import get_reversal_signal, get_reversal_diagnostics
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
+from ai_model import (init_ai_model, extract_features, predict_shadow, save_trade_features, settle_ai_sample, train_from_settled)
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -96,6 +97,8 @@ SEÑAL = None
 ULTIMA_VELA = None
 ULTIMA_VELA_ANALIZADA = None
 db_conn = None
+LAST_AI_FEATURES = {}
+LAST_AI_CANDLE = None
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
@@ -491,6 +494,8 @@ def init_database():
         logging.warning("Memoria secuencial de velas no disponible.")
     if not init_evolution(db_conn):
         logging.warning("Motor evolutivo no disponible; se usarán parámetros base.")
+    if not init_ai_model(db_conn):
+        logging.warning("Modelo IA supervisado no disponible; el bot conserva su estrategia base.")
     logging.info("PostgreSQL, memoria vela-a-vela, aprendizaje sombra y motor evolutivo inicializados.")
 
 
@@ -934,6 +939,10 @@ def settle_pending_trades():
                         (outcome, profit, closed_at, str(order_id)),
                     )
                 settle_conn.commit()
+                # La etiqueta IA solo se crea después de confirmar la liquidación del broker.
+                if settle_ai_sample(settle_conn, order_id, outcome, profit):
+                    ai_report = train_from_settled(settle_conn)
+                    logging.info("IA SUPERVISADA | %s", ai_report)
                 logging.info(
                     "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
                     order_id, trade.get("pair"), outcome, profit
@@ -1700,6 +1709,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             direccion.upper(), par, id_op
         )
         save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        save_trade_features(db_conn, id_op, par, direccion, LAST_AI_CANDLE, LAST_AI_FEATURES)
         tg(
             "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
@@ -1823,6 +1833,7 @@ def run():
 
                         save_candles(pair, df)
                         analyzed += 1
+                        ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
                         signal = get_reversal_signal(df, config=evo_cfg)
@@ -1839,8 +1850,15 @@ def run():
 
                         direction, force, strategy_name = signal
                         force = float(force)
+                        ai_prediction = predict_shadow(db_conn, ai_features) if ai_features else {"status":"no_prediction"}
+                        if ai_prediction.get("status") == "shadow_only":
+                            logging.info("IA SOMBRA | par=%s | score_win=%s%% | muestras=%s | no autoriza operaciones",
+                                         pair, ai_prediction.get("win_score_pct"), ai_prediction.get("samples"))
+                        global LAST_AI_FEATURES, LAST_AI_CANDLE
+                        LAST_AI_FEATURES = ai_features
                         signals += 1
                         candle_from = candle_epoch(df.iloc[-1])
+                        LAST_AI_CANDLE = candle_from
                         entry_price = float(df.iloc[-1]["close"])
                         try:
                             record_features(db_conn, pair, candle_from, direction, diag)
