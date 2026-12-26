@@ -110,6 +110,8 @@ ADAPTIVE_MIN_SAMPLES = max(1, int(os.getenv("ADAPTIVE_MIN_SAMPLES", "20")))
 ADAPTIVE_MIN_WIN_RATE = min(100.0, max(0.0, float(os.getenv("ADAPTIVE_MIN_WIN_RATE", "65"))))
 RESULT_CHECK_INTERVAL = 10.0
 LAST_RESULT_CHECK = 0.0
+# Cursor de rotación en memoria: evita consultar siempre las mismas órdenes antiguas.
+LAST_SETTLEMENT_ROW_ID = 0
 BETINFO_TIMEOUT_SECONDS = max(3.0, float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
 MAX_SETTLEMENTS_PER_PASS = max(1, int(os.getenv("MAX_SETTLEMENTS_PER_PASS", "10")))
 LAST_EVOLUTION_CHECK = 0.0
@@ -844,8 +846,8 @@ def _get_betinfo_bounded(order_id, timeout=None):
 
 
 def settle_pending_trades():
-    """Consulta resultados en una conexión PostgreSQL propia, fuera del ciclo M1."""
-    global LAST_RESULT_CHECK
+    """Consulta resultados con rotación justa, sin descartar órdenes no verificables."""
+    global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
@@ -862,16 +864,19 @@ def settle_pending_trades():
         )
         settle_conn.autocommit = False
         with settle_conn.cursor() as cur:
+            # Rotación por PK: al terminar el último ID, vuelve al principio.
+            # No depende de ALTER TABLE ni cambia el estado de las operaciones.
             cur.execute(
-                """SELECT iq_order_id, pair, created_at
+                """SELECT id, iq_order_id, pair, created_at
                    FROM trade_history
                    WHERE status='accepted' AND outcome IS NULL
                      AND iq_order_id IS NOT NULL
-                   ORDER BY created_at ASC LIMIT %s""",
-                (MAX_SETTLEMENTS_PER_PASS,)
+                   ORDER BY CASE WHEN id > %s THEN 0 ELSE 1 END, id ASC
+                   LIMIT %s""",
+                (LAST_SETTLEMENT_ROW_ID, MAX_SETTLEMENTS_PER_PASS)
             )
             pending = [
-                {"order_id": row[0], "pair": row[1], "created_at": row[2]}
+                {"row_id": row[0], "order_id": row[1], "pair": row[2], "created_at": row[3]}
                 for row in cur.fetchall()
             ]
             cur.execute("""SELECT COUNT(*), MIN(created_at)
@@ -897,8 +902,16 @@ def settle_pending_trades():
     try:
         for trade in pending:
             order_id = trade.get("order_id")
+            # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
+            # revisará otro lote y eventualmente volverá a intentar esta orden.
+            LAST_SETTLEMENT_ROW_ID = int(trade.get("row_id") or LAST_SETTLEMENT_ROW_ID)
             if order_id is None:
+                logging.warning("LIQUIDACION_SIN_ID | fila=%s", trade.get("row_id"))
                 continue
+            logging.info(
+                "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s",
+                trade.get("row_id"), order_id, trade.get("pair")
+            )
             created = trade.get("created_at")
             try:
                 if created is not None:
@@ -906,6 +919,7 @@ def settle_pending_trades():
                         created = created.replace(tzinfo=timezone.utc)
                     age = (datetime.now(timezone.utc) - created).total_seconds()
                     if age < (EXPIRATION * 60 + 5):
+                        logging.info("LIQUIDACION_AUN_NO_VENCE | id=%s | edad_segundos=%.1f", order_id, age)
                         continue
                 # check_win_v4() y el wrapper estable get_betinfo() pueden esperar
                 # indefinidamente. Solo se lee el evento si ya llegó; en otro caso
@@ -926,14 +940,15 @@ def settle_pending_trades():
                 if raw_result is None:
                     raw_result = _get_betinfo_bounded(int(order_id))
                     if raw_result is None:
+                        logging.warning("LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente", order_id)
                         continue
                     profit = _extract_betinfo_profit(raw_result, order_id)
                 else:
                     profit = _extract_iqoption_profit(raw_result)
                 if profit is None:
                     logging.warning(
-                        "Resultado aún no interpretable | id=%s | tipo=%s | valor=%r",
-                        order_id, type(raw_result).__name__, raw_result
+                        "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | tipo=%s | se conserva pendiente",
+                        order_id, type(raw_result).__name__
                     )
                     continue
                 outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
