@@ -60,10 +60,30 @@ def init_learning(db_conn) -> bool:
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             resolved_at TIMESTAMPTZ,
             candle_body_pct DOUBLE PRECISION,
+            support_level DOUBLE PRECISION,
+            resistance_level DOUBLE PRECISION,
+            support_distance DOUBLE PRECISION,
+            resistance_distance DOUBLE PRECISION,
+            near_support BOOLEAN,
+            near_resistance BOOLEAN,
+            broke_recent_level BOOLEAN,
+            rejected_level BOOLEAN,
+            next_favorable_move DOUBLE PRECISION,
+            next_adverse_move DOUBLE PRECISION,
             UNIQUE (pair, candle_from, direction)
         )
         """,
         "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS candle_body_pct DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS support_level DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS resistance_level DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS support_distance DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS resistance_distance DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS near_support BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS near_resistance BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS broke_recent_level BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS rejected_level BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS next_favorable_move DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS next_adverse_move DOUBLE PRECISION",
         "CREATE INDEX IF NOT EXISTS idx_learning_shadow_pending ON learning_shadow (pair, status, candle_from)",
         "CREATE INDEX IF NOT EXISTS idx_learning_shadow_pair_direction ON learning_shadow (pair, direction, status)",
     ]
@@ -113,8 +133,10 @@ def record_shadow_signal(
                 """
                 INSERT INTO learning_shadow
                     (pair, candle_from, direction, force, entry_price,
-                     status, candle_body_pct)
-                SELECT %s, %s, %s, %s, %s, 'pending', %s
+                     status, candle_body_pct, support_level, resistance_level,
+                     support_distance, resistance_distance, near_support, near_resistance,
+                     broke_recent_level, rejected_level)
+                SELECT %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s
                 WHERE NOT EXISTS (
                     SELECT 1 FROM learning_shadow
                     WHERE pair = %s AND candle_from = %s AND direction = %s
@@ -127,6 +149,14 @@ def record_shadow_signal(
                     _safe_float(force),
                     _safe_float(entry_price),
                     body_pct,
+                    _safe_float(diag.get("support_level")),
+                    _safe_float(diag.get("resistance_level")),
+                    _safe_float(diag.get("support_distance")),
+                    _safe_float(diag.get("resistance_distance")),
+                    bool(diag.get("near_support", False)),
+                    bool(diag.get("near_resistance", False)),
+                    bool(diag.get("broke_recent_low" if str(direction).lower()=="put" else "broke_recent_high", False)),
+                    bool(diag.get("rejected_support" if str(direction).lower()=="put" else "rejected_resistance", False)),
                     str(pair),
                     int(candle_from),
                     str(direction).lower(),
@@ -149,13 +179,17 @@ def resolve_shadow_signals(db_conn, pair: str, df) -> int:
     if db_conn is None or getattr(db_conn, "closed", 1) or df is None or df.empty:
         return 0
 
-    candles: dict[int, float] = {}
+    candles: dict[int, dict] = {}
     try:
         for _, row in df.iterrows():
             epoch = _candle_epoch(row)
             close = _safe_float(row.get("close"))
-            if epoch is not None and close is not None:
-                candles[epoch] = close
+            high = _safe_float(row.get("max"))
+            if high is None: high = _safe_float(row.get("high"))
+            low = _safe_float(row.get("min"))
+            if low is None: low = _safe_float(row.get("low"))
+            if epoch is not None and close is not None and high is not None and low is not None:
+                candles[epoch] = {"close": close, "high": high, "low": low}
     except Exception:
         logging.exception("No se pudieron preparar velas para resolver aprendizaje sombra (%s).", pair)
         return 0
@@ -185,9 +219,16 @@ def resolve_shadow_signals(db_conn, pair: str, df) -> int:
                 if resolution_epoch is None or entry_price is None:
                     continue
 
-                exit_price = candles[resolution_epoch]
+                next_candle_data = candles[resolution_epoch]
+                exit_price = next_candle_data["close"]
                 entry = float(entry_price)
                 side = str(direction).lower()
+                if side == "call":
+                    favorable = max(0.0, next_candle_data["high"] - entry)
+                    adverse = max(0.0, entry - next_candle_data["low"])
+                else:
+                    favorable = max(0.0, entry - next_candle_data["low"])
+                    adverse = max(0.0, next_candle_data["high"] - entry)
                 if exit_price == entry:
                     outcome = "draw"
                 elif (side == "call" and exit_price > entry) or (
@@ -204,10 +245,12 @@ def resolve_shadow_signals(db_conn, pair: str, df) -> int:
                         outcome = %s,
                         exit_price = %s,
                         resolution_candle = %s,
+                        next_favorable_move = %s,
+                        next_adverse_move = %s,
                         resolved_at = NOW()
                     WHERE id = %s AND status = 'pending'
                     """,
-                    (outcome, exit_price, resolution_epoch, row_id),
+                    (outcome, exit_price, resolution_epoch, favorable, adverse, row_id),
                 )
                 resolved += max(cur.rowcount, 0)
 
