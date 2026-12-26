@@ -61,7 +61,11 @@ def active_config(conn):
 
 def record_features(conn, pair, epoch, direction, diag):
     if conn is None or not epoch: return
-    allowed=("force_pct","score","net_progress","aligned_progress","bullish_count","bearish_count","last_force_pct","last_opposite_wick_pct","exhaustion","support_found","support_touches","support_recent_touch","support_reaction","range_expansion","body_deceleration")
+    allowed=("force_pct","score","net_progress","aligned_progress","bullish_count","bearish_count","last_force_pct","last_opposite_wick_pct","exhaustion","support_found","support_touches","support_recent_touch","support_reaction","range_expansion","body_deceleration",
+             "support_level","resistance_level","support_distance","resistance_distance","near_support","near_resistance",
+             "broke_recent_low","broke_recent_high","rejected_support","rejected_resistance",
+             "last_three_directions","pullback_body_ratio","typical_recent_range","one_minute_context",
+             "last_body_ratio_pct","last_upper_wick_pct","last_lower_wick_pct")
     feat={k:diag.get(k) for k in allowed if k in diag}
     try:
         with conn.cursor() as cur:
