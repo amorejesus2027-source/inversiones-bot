@@ -1811,18 +1811,11 @@ def run():
                             )
                             continue
 
-                        selected_pair = get_selected_trading_pair()
-                        if selected_pair is None:
-                            logging.warning(
-                                "ORDEN BLOQUEADA: ningún par tiene al menos %s operaciones reales liquidadas y beneficio neto positivo.",
-                                MIN_REAL_TRADES_PER_PAIR
-                            )
-                            continue
-                        if pair != selected_pair["pair"]:
-                            logging.info(
-                                "PAR NO SELECCIONADO | analizado=%s | par_elegido=%s | muestra=%s | beneficio_neto=%s",
-                                pair, selected_pair["pair"], selected_pair["samples"], selected_pair["net_profit"]
-                            )
+                        # Par fijo autorizado por el usuario: GBPUSD-OTC.
+                        # No se exige un historial rentable previo para permitir una
+                        # primera operación PRACTICE; se mantienen los demás bloqueos.
+                        if pair != "GBPUSD-OTC":
+                            logging.warning("ORDEN BLOQUEADA: par no autorizado: %s", pair)
                             continue
 
                         if not claim_signal_once(key):
