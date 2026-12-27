@@ -5,6 +5,7 @@ import math
 import json
 import queue
 import threading
+import uuid
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -463,7 +464,9 @@ def init_database():
             force DOUBLE PRECISION,
             strategy TEXT,
             status TEXT NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            execution_token TEXT UNIQUE,
+            submitted_at TIMESTAMPTZ
         )
         """,
     ]
@@ -479,6 +482,8 @@ def init_database():
         "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS outcome TEXT",
         "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ",
         "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS reject_reason TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS execution_token TEXT",
+        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ",
     ]
     for statement in migrations:
         if not db_execute(statement):
@@ -490,6 +495,7 @@ def init_database():
         "CREATE INDEX IF NOT EXISTS idx_signal_history_pair_created ON signal_history (pair, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_trade_history_created_at ON trade_history (created_at)",
         "CREATE INDEX IF NOT EXISTS idx_trade_history_pair_status ON trade_history (pair, status)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_trade_history_execution_token ON trade_history (execution_token) WHERE execution_token IS NOT NULL",
     ]
     for statement in index_statements:
         if not db_execute(statement):
@@ -583,40 +589,109 @@ def save_signal(pair, df, direction, force, strategy_name):
     )
 
 
-def save_trade(
-    order_id, pair, signal_direction, execution_direction,
-    force, strategy_name, accepted, reject_reason=None
-):
-    """Persist an accepted/rejected order and report whether the DB commit succeeded."""
+def create_trade_intent(pair, signal_direction, execution_direction, force, strategy_name):
+    """Persist an order intent before contacting IQ Option."""
+    token = str(uuid.uuid4())
     saved = db_execute(
         """
         INSERT INTO trade_history
             (iq_order_id, pair, signal_direction, execution_direction,
-             amount, expiration_minutes, force, strategy, status, reject_reason)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (iq_order_id) DO NOTHING
+             amount, expiration_minutes, force, strategy, status,
+             execution_token, submitted_at)
+        VALUES (NULL, %s, %s, %s, %s, %s, %s, %s, 'submitting', %s, NOW())
         """,
         (
-            str(order_id) if order_id is not None else None,
-            pair,
-            signal_direction,
-            execution_direction,
-            Decimal(str(BASE_AMOUNT)),
-            EXPIRATION,
-            float(force),
-            strategy_name,
-            "accepted" if accepted else "rejected",
-            str(reject_reason)[:500] if reject_reason else None,
+            pair, signal_direction, execution_direction,
+            Decimal(str(BASE_AMOUNT)), EXPIRATION, float(force),
+            strategy_name, token,
         ),
     )
     if not saved:
         logging.critical(
-            "TRADE_HISTORY_SAVE_FAILED | order_id=%s | accepted=%s | "
-            "IQ Option may have accepted the order; do not retry the purchase.",
-            order_id, accepted
+            "TRADE_INTENT_SAVE_FAILED | par=%s | direccion=%s | "
+            "orden_no_enviada=true",
+            pair, execution_direction,
+        )
+        return None
+    return token
+
+
+def finalize_trade_intent(token, order_id=None, accepted=False, reject_reason=None):
+    """Attach broker ID or mark ambiguous submission; never create a second row."""
+    if not token:
+        return False
+    if accepted and order_id is None:
+        status = "unknown"
+        reason = "IQ Option indicó aceptación pero no devolvió ID."
+    elif accepted:
+        status = "accepted"
+        reason = None
+    elif reject_reason and str(reject_reason).startswith("Exception:"):
+        # A transport exception is ambiguous: broker may have received the order.
+        status = "unknown"
+        reason = str(reject_reason)[:500]
+    else:
+        status = "rejected"
+        reason = str(reject_reason)[:500] if reject_reason else "IQ Option rechazó la orden."
+    saved = db_execute(
+        """
+        UPDATE trade_history
+        SET iq_order_id=%s, status=%s, reject_reason=%s
+        WHERE execution_token=%s AND status='submitting'
+        """,
+        (str(order_id) if order_id is not None else None, status, reason, token),
+    )
+    if not saved:
+        logging.critical(
+            "TRADE_INTENT_FINALIZE_FAILED | token=%s | order_id=%s | status=%s",
+            token, order_id, status,
         )
         return False
     return True
+
+
+def audit_unresolved_trade_intents():
+    """Report durable intents left ambiguous by a Worker restart or DB failure."""
+    if not db_connect():
+        return False
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """SELECT execution_token, pair, execution_direction, amount, submitted_at
+                   FROM trade_history
+                   WHERE status IN ('submitting', 'unknown')
+                   ORDER BY submitted_at ASC
+                   LIMIT 100"""
+            )
+            rows = cur.fetchall()
+        for token, pair, direction, amount, submitted_at in rows:
+            logging.critical(
+                "TRADE_INTENT_REQUIRES_RECONCILIATION | token=%s | pair=%s | "
+                "direction=%s | amount=%s | submitted_at=%s | "
+                "automatic_rebuy=false",
+                token, pair, direction, amount, submitted_at,
+            )
+        return True
+    except Exception:
+        logging.exception("No se pudieron auditar intenciones de orden sin conciliar.")
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def save_trade(
+    order_id, pair, signal_direction, execution_direction,
+    force, strategy_name, accepted, reject_reason=None
+):
+    """Compatibility wrapper; new execution flow uses durable intents."""
+    token = create_trade_intent(
+        pair, signal_direction, execution_direction, force, strategy_name
+    )
+    if token is None:
+        return False
+    return finalize_trade_intent(token, order_id, accepted, reject_reason)
 
 
 def get_pair_win_rate(pair):
