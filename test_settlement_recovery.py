@@ -45,6 +45,24 @@ class BetinfoProfitTests(unittest.TestCase):
         }}}})
         self.assertIsNone(extract_profit(response, 123))
 
+    def test_rejects_mismatched_internal_id_even_when_outer_key_matches(self):
+        response = (True, {"result": {"data": {"123": {
+            "id": 456, "win": "win", "deposit": 500, "profit": 900
+        }}}})
+        self.assertIsNone(extract_profit(response, 123))
+
+    def test_rejects_missing_internal_id(self):
+        response = (True, {"result": {"data": {"123": {
+            "win": "win", "deposit": 500, "profit": 900
+        }}}})
+        self.assertIsNone(extract_profit(response, 123))
+
+    def test_accepts_matching_internal_id_as_string(self):
+        response = (True, {"result": {"data": {"123": {
+            "id": "123", "win": "win", "deposit": 500, "profit": 900
+        }}}})
+        self.assertEqual(extract_profit(response, 123), 400.0)
+
     def test_rejects_nonterminal_or_unknown_state(self):
         response = (True, {"result": {"data": {"123": {
             "id": 123, "win": "pending", "deposit": 500, "profit": 0
