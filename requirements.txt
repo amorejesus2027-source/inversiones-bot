@@ -4,4 +4,4 @@ requests>=2.31,<3
 psycopg2-binary>=2.9,<3
 redis>=5,<7
 websocket-client==0.56
-git+https://github.com/iqoptionapi/iqoptionapi.git
+git+https://github.com/iqoptionapi/iqoptionapi.git@8a903cc094a74af1ed935a56a2d6b5a9ed3319d7
