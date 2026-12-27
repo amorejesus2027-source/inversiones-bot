@@ -349,26 +349,21 @@ def _full_market_diagnostics(candles):
         }
     }
 
-def _continuation_extension_guard(candidate, details, market, config):
-    """Bloqueo experimental de continuaciones tardías contra el contexto largo.
+def _is_continuation_logic(candidate):
+    return str(candidate.get("logic", "")).upper() in {
+        "IMPULSO", "PRESION_5_VELAS", "RETROCESO_Y_REANUDACION"
+    }
 
-    Solo afecta a lógicas de continuación (no a rechazos ni barridos/reversiones).
-    Se activa cuando el contexto de 50 velas contradice la dirección, el contexto
-    de 20 velas intenta girar, RSI está extendido y no existe ruptura real de 20 velas.
+
+def _continuation_extension_guard(candidate, details, market, config):
+    """Bloquea continuaciones extendidas contra el contexto largo.
+
+    No afecta a rechazos ni barridos/reversiones.
     """
     enabled = config.get("continuation_extension_guard_enabled", True)
     if isinstance(enabled, str):
         enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
-    if not enabled:
-        return False, ""
-
-    logic = str(candidate.get("logic", "")).upper()
-    continuation_logics = {
-        "IMPULSO",
-        "PRESION_5_VELAS",
-        "RETROCESO_Y_REANUDACION",
-    }
-    if logic not in continuation_logics:
+    if not enabled or not _is_continuation_logic(candidate):
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
@@ -379,16 +374,63 @@ def _continuation_extension_guard(candidate, details, market, config):
     short_direction = str(details.get("context_20_direction", "NEUTRAL"))
     expected = "ALCISTA" if side == "call" else "BAJISTA"
     opposite = "BAJISTA" if side == "call" else "ALCISTA"
-    long_opposes = long_direction == opposite
-    short_aligned = short_direction == expected
     breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
 
-    if long_opposes and short_aligned and directional_rsi >= threshold and not breakout:
+    if (
+        long_direction == opposite
+        and short_direction == expected
+        and directional_rsi >= threshold
+        and not breakout
+    ):
         comparison = f"RSI {rsi:.2f} >= {threshold:.1f}" if side == "call" else f"RSI {rsi:.2f} <= {100.0-threshold:.1f}"
         reason = (
             f"{side.upper()} de continuación en observación: {comparison}, "
             f"contexto 50 velas {long_direction.lower()} "
             f"y sin ruptura confirmada de 20 velas."
+        )
+        return True, reason
+    return False, ""
+
+
+def _continuation_room_guard(candidate, details, market, config):
+    """Bloquea continuaciones sin recorrido suficiente hasta la zona contraria.
+
+    Se omite si hay ruptura confirmada y no afecta a patrones de reversión.
+    La distancia se normaliza por el rango típico reciente para adaptarse a M1.
+    """
+    enabled = config.get("continuation_room_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or not _is_continuation_logic(candidate):
+        return False, ""
+
+    side = str(candidate.get("direction", "")).lower()
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+    if breakout:
+        return False, ""
+
+    typical = float(details.get("typical_recent_range") or 0.0)
+    room_key = "resistance_distance" if side == "call" else "support_distance"
+    room = details.get(room_key)
+    if typical <= 0 or room is None:
+        return False, ""
+    try:
+        room = float(room)
+    except (TypeError, ValueError):
+        return False, ""
+    # Un nivel detrás del precio no es un obstáculo delante de la entrada.
+    if room < 0:
+        return False, ""
+
+    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.30))
+    max_ranges = max(0.05, min(1.50, max_ranges))
+    room_ranges = room / typical
+    if room_ranges < max_ranges:
+        reason = (
+            f"{side.upper()} de continuación en observación: recorrido hasta "
+            f"{'resistencia' if side == 'call' else 'soporte'} de "
+            f"{room_ranges:.3f} rangos típicos, mínimo experimental {max_ranges:.2f}; "
+            "sin ruptura confirmada."
         )
         return True, reason
     return False, ""
@@ -559,9 +601,16 @@ def _analyze(df, config=None):
                 (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
             )
 
-        blocked_by_guard, guard_reason = _continuation_extension_guard(
+        extension_blocked, extension_reason = _continuation_extension_guard(
             candidate, details, market, config
         )
+        room_blocked, room_reason = _continuation_room_guard(
+            candidate, details, market, config
+        )
+        blocked_by_guard = extension_blocked or room_blocked
+        guard_reason = extension_reason or room_reason
+        candidate["room_guard_blocked"] = bool(room_blocked)
+        candidate["room_guard_reason"] = room_reason
         total_penalty = (
             (zone_penalty * room_factor)
             + context_penalty

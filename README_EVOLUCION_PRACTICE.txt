@@ -66,3 +66,29 @@ El paquete fue compilado y las cinco pruebas unitarias del guard pasaron.
 Este filtro es experimental: reduce dos patrones que coinciden con las dos pérdidas
 observadas, pero no demuestra rentabilidad futura. Mantener PRACTICE y recopilar
 más resultados antes de cualquier cambio adicional.
+
+
+EVOLUCIÓN V2 (27-12-2026)
+-------------------------
+Hallazgo nuevo en los logs:
+- GBPUSD-OTC CALL, vela 10:20, puntuación 69.4, resultado LOSS (-500).
+- La resistencia estaba a 0.000145 del cierre y el rango típico era 0.000560:
+  solo 0.259 rangos de recorrido disponible.
+- El motor anterior aplicó una penalización de 5.5 puntos, pero permitió el CALL.
+
+Cambio V2:
+- Las lógicas de continuación (IMPULSO, PRESION_5_VELAS y
+  RETROCESO_Y_REANUDACION) quedan en observación si el recorrido hasta la
+  zona contraria es inferior a 0.30 rangos típicos y no existe ruptura
+  confirmada de 20 velas.
+- Se preservan los patrones de reversión/rechazo y los breakouts confirmados.
+- Las candidatas bloqueadas se guardan como learning_shadow, sin enviar orden,
+  y se resuelven con la vela M1 siguiente. Sus resultados no se mezclan con
+  P&L real del broker.
+- evolution.py conserva los diagnósticos del filtro en signal_features.
+
+Validación:
+- Ejecutar: python -m unittest -v test_strategy_guard.py
+- La suite V2 contiene 10 pruebas.
+- Mantener PRACTICE. El umbral de 0.30 es experimental y deberá revisarse
+  con suficientes señales sombra; no representa una garantía de rentabilidad.

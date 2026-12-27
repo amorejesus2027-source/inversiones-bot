@@ -1,7 +1,7 @@
 import unittest
 import pandas as pd
 
-from strategy import _continuation_extension_guard, get_reversal_diagnostics, get_reversal_signal
+from strategy import (_continuation_extension_guard, _continuation_room_guard, get_reversal_diagnostics, get_reversal_signal)
 
 
 class ContinuationExtensionGuardTests(unittest.TestCase):
@@ -80,6 +80,42 @@ class ContinuationExtensionGuardTests(unittest.TestCase):
         self.assertFalse(diag["market_report"]["breakout_up"])
         self.assertTrue(diag.get("continuation_guard"))
         self.assertIsNone(get_reversal_signal(frame))
+
+
+    def test_blocks_call_continuation_with_only_0_259_ranges_to_resistance(self):
+        blocked, reason = _continuation_room_guard(
+            {"logic": "IMPULSO", "direction": "call"},
+            {"resistance_distance": 0.000145, "typical_recent_range": 0.000560},
+            {"breakout_up": False},
+            {},
+        )
+        self.assertTrue(blocked)
+        self.assertIn("0.259 rangos típicos", reason)
+
+    def test_allows_call_continuation_with_room_or_confirmed_breakout(self):
+        blocked, _ = _continuation_room_guard(
+            {"logic": "IMPULSO", "direction": "call"},
+            {"resistance_distance": 0.000280, "typical_recent_range": 0.000560},
+            {"breakout_up": False},
+            {},
+        )
+        self.assertFalse(blocked)
+        blocked_breakout, _ = _continuation_room_guard(
+            {"logic": "IMPULSO", "direction": "call"},
+            {"resistance_distance": 0.000145, "typical_recent_range": 0.000560},
+            {"breakout_up": True},
+            {},
+        )
+        self.assertFalse(blocked_breakout)
+
+    def test_room_guard_does_not_block_reversal_pattern(self):
+        blocked, _ = _continuation_room_guard(
+            {"logic": "RECHAZO_EN_RESISTENCIA", "direction": "put"},
+            {"support_distance": 0.00005, "typical_recent_range": 0.000560},
+            {"breakout_down": False},
+            {},
+        )
+        self.assertFalse(blocked)
 
     def test_config_can_disable_guard(self):
         blocked, _ = _continuation_extension_guard(

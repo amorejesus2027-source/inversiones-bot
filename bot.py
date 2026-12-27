@@ -2006,11 +2006,42 @@ def run():
                         if not signal:
                             if diag.get("continuation_guard"):
                                 logging.info(
-                                    "CONTINUATION_EXTENSION_GUARD | par=%s | dirección=%s | lógica=%s | motivo=%s",
+                                    "CONTINUATION_GUARD | par=%s | dirección=%s | lógica=%s | motivo=%s",
                                     pair, diag.get("candidate_direction"),
                                     diag.get("candidate_logic"),
                                     diag.get("continuation_guard_reason")
                                 )
+                                # Guardar la candidata bloqueada como operación sombra.
+                                # Se resolverá con la siguiente vela M1, sin enviar orden
+                                # ni mezclar su resultado con el P&L real del broker.
+                                blocked_candidate = next(
+                                    (item for item in (diag.get("candidates") or [])
+                                     if item.get("blocked_by_guard")),
+                                    None
+                                )
+                                shadow_direction = str(
+                                    (blocked_candidate or {}).get("direction")
+                                    or diag.get("candidate_direction") or ""
+                                ).lower()
+                                shadow_score = float(
+                                    (blocked_candidate or {}).get("score")
+                                    or diag.get("score") or 0.0
+                                )
+                                if shadow_direction in {"call", "put"} and candle_from:
+                                    try:
+                                        record_shadow_signal(
+                                            db_conn, pair, candle_from, shadow_direction,
+                                            shadow_score, float(df.iloc[-1]["close"]), diag
+                                        )
+                                        logging.info(
+                                            "GUARDED_SIGNAL_SHADOW | par=%s | dirección=%s | score=%.1f | sin_orden=true",
+                                            pair, shadow_direction, shadow_score
+                                        )
+                                    except Exception:
+                                        logging.exception(
+                                            "No se pudo registrar la señal bloqueada en sombra para %s.",
+                                            pair
+                                        )
                             send_pair_analysis(pair, df, None, diag)
                             logging.info("ANÁLISIS COMPLETADO | %s | sin señal", pair)
                             continue
