@@ -80,12 +80,9 @@ def main():
             "instrument_type": "binary,turbo",
             "response": redact(response),
         }
-        filename = Path("iqoption_history_practice_redacted.json")
-        filename.write_text(
-            json.dumps(output, ensure_ascii=False, indent=2, default=str),
-            encoding="utf-8",
-        )
-        print("Muestra saneada guardada en:", filename.resolve())
+        print("BEGIN_REDACTED_IQOPTION_HISTORY_JSON")
+        print(json.dumps(output, ensure_ascii=False, indent=2, default=str))
+        print("END_REDACTED_IQOPTION_HISTORY_JSON")
         print("No se envió ninguna orden.")
         return 0
     finally:
