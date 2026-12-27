@@ -18,9 +18,9 @@ El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 from statistics import median
 
 MIN_CANDLES = 30
-DEFAULT_MIN_SCORE = 58.0
-DEFAULT_MIN_MARGIN = 8.0
-DEFAULT_MIN_BODY_RATIO = 0.42
+DEFAULT_MIN_SCORE = 56.0
+DEFAULT_MIN_MARGIN = 7.0
+DEFAULT_MIN_BODY_RATIO = 0.36
 DEFAULT_ZONE_LOOKBACK = 60
 DEFAULT_CONTEXT_SHORT = 20
 DEFAULT_CONTEXT_LONG = 50
@@ -149,7 +149,29 @@ def _evaluate(candles, config):
         candidates.append(_candidate("RECHAZO_EN_RESISTENCIA", "put", score,
                                       "Mecha superior y cierre bajista cerca de la resistencia reciente."))
 
-    # 4) RUPTURA: cierre fuera del máximo/mínimo de las 10 velas anteriores.
+    # 4) BARRIDO Y RECUPERACION: rompe un extremo reciente y vuelve a cerrar
+    # dentro del rango. La señal exige rechazo visible y no usa la vela abierta.
+    sweep_window = candles[-21:-1]
+    if len(sweep_window) >= 15:
+        prior_low = min(x["low"] for x in sweep_window)
+        prior_high = max(x["high"] for x in sweep_window)
+        sweep_buffer = typical * float(config.get("sweep_buffer_factor", 0.08)) if typical else 0.0
+        swept_low = last["low"] < prior_low - sweep_buffer and last["close"] > prior_low
+        swept_high = last["high"] > prior_high + sweep_buffer and last["close"] < prior_high
+        # Rechazo CALL: mecha inferior y cierre recuperando el soporte.
+        if swept_low and last["direction"] > 0 and last["lower_ratio"] >= 0.28:
+            trend_bonus = 4.0 if ctx20["direction"] >= 0 or ctx20["efficiency"] < 0.12 else 0.0
+            score = 55 + last["lower_ratio"] * 22 + last["body_ratio"] * 10 + trend_bonus
+            candidates.append(_candidate("BARRIDO_Y_RECUPERACION_CALL", "call", score,
+                                          "Barrió el mínimo reciente y recuperó el nivel con rechazo alcista."))
+        # Rechazo PUT: mecha superior y cierre por debajo de la resistencia barrida.
+        if swept_high and last["direction"] < 0 and last["upper_ratio"] >= 0.28:
+            trend_bonus = 4.0 if ctx20["direction"] <= 0 or ctx20["efficiency"] < 0.12 else 0.0
+            score = 55 + last["upper_ratio"] * 22 + last["body_ratio"] * 10 + trend_bonus
+            candidates.append(_candidate("BARRIDO_Y_RECHAZO_PUT", "put", score,
+                                          "Barrió el máximo reciente y cerró debajo con rechazo bajista."))
+
+    # 5) RUPTURA: cierre fuera del máximo/mínimo de las 20 velas anteriores.
     breakout_window = candles[-21:-1]
     if len(breakout_window) >= 15:
         prior_high = max(x["high"] for x in breakout_window)
