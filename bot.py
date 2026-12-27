@@ -792,10 +792,42 @@ def _extract_betinfo_profit(response, order_id):
         win_state = str(item.get("win", item.get("status", ""))).strip().lower()
         if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
             return None
-        profit = float(item["profit"])
-        deposit = float(item.get("deposit", 0) or 0)
-        net = profit - deposit
-        return net if math.isfinite(net) else None
+
+        # El estado terminal del broker es la fuente principal. En algunos
+        # forks, `profit` contiene el retorno/payout (incluye el depósito),
+        # por lo que hacer profit-deposit sin respetar `win` puede convertir
+        # una respuesta `loose` en una falsa ganancia.
+        deposit_raw = item.get("deposit", item.get("amount", 0))
+        try:
+            deposit = abs(float(deposit_raw or 0))
+        except (TypeError, ValueError, OverflowError):
+            deposit = 0.0
+        if not math.isfinite(deposit):
+            return None
+
+        if win_state in {"equal", "draw"}:
+            return 0.0
+        if win_state in {"loose", "lose", "loss"}:
+            # Si el broker declara pérdida, nunca se usa el payout para
+            # inferir una ganancia. La pérdida binaria es el depósito.
+            if deposit > 0:
+                return -deposit
+            try:
+                raw_profit = float(item.get("profit", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return -abs(raw_profit) if math.isfinite(raw_profit) and raw_profit != 0 else None
+
+        try:
+            profit = float(item["profit"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(profit):
+            return None
+        # Para WIN, forks habituales entregan retorno total en `profit`;
+        # si no hay depósito, se conserva el valor comunicado.
+        net = profit - deposit if deposit > 0 else profit
+        return net if math.isfinite(net) and net > 0 else None
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return None
 
