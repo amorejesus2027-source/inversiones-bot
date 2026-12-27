@@ -28,5 +28,7 @@ jobs:
         run: python -m unittest -v test_settlement_atomicity.py
       - name: Run worker restart recovery tests
         run: python -m unittest -v test_settlement_restart_recovery.py
+      - name: Run diagnostic safety tests
+        run: python -m unittest -v test_diagnostic_safety.py
       - name: Run existing strategy guard tests
         run: python -m unittest -v test_strategy_guard.py
