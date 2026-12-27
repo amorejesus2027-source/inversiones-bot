@@ -998,6 +998,24 @@ def settle_pending_trades():
                                   else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
                         )
                 if raw_result is None:
+                    # No enviar órdenes históricas al canal betinfo compartido.
+                    # En algunos forks, get_betinfo puede quedar bloqueado; como la
+                    # llamada usa un objeto compartido, una consulta antigua colgada
+                    # impediría consultar liquidaciones recientes. Para órdenes
+                    # antiguas solo se acepta el evento terminal ya cacheado arriba.
+                    if created is not None:
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
+                        age = (datetime.now(timezone.utc) - created).total_seconds()
+                    else:
+                        age = 0.0
+                    if age >= 3600:
+                        logging.warning(
+                            "LIQUIDACION_ANTIGUA_SIN_CACHE | id=%s | edad_horas=%.1f | "
+                            "no se consulta betinfo compartido; se conserva pendiente",
+                            order_id, age / 3600.0
+                        )
+                        continue
                     raw_result = _get_betinfo_bounded(int(order_id))
                     if raw_result is None:
                         logging.warning("LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente", order_id)
@@ -1059,7 +1077,6 @@ def _settlement_worker():
     finally:
         with SETTLEMENT_THREAD_LOCK:
             SETTLEMENT_THREAD_RUNNING = False
-BETINFO_REQUEST_LOCK = threading.Lock()
 DAILY_STATS_THREAD_LOCK = threading.Lock()
 DAILY_STATS_THREAD_RUNNING = False
 
