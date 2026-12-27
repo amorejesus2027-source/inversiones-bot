@@ -1879,8 +1879,17 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
             direccion.upper(), par, id_op
         )
-        save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
-        save_trade_features(db_conn, id_op, par, direccion, LAST_AI_CANDLE, LAST_AI_FEATURES)
+        trade_saved = save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        if trade_saved:
+            save_trade_features(db_conn, id_op, par, direccion, LAST_AI_CANDLE, LAST_AI_FEATURES)
+        else:
+            # IQ Option ya aceptó la orden: nunca repetir la compra por un fallo DB.
+            # Alertar para conciliación manual del ID; no fingir que quedó registrada.
+            tg(
+                "🚨 ALERTA CRÍTICA: ORDEN ACEPTADA PERO NO REGISTRADA EN POSTGRESQL\\n"
+                f"Par: {par}\\nID IQ Option: {id_op}\\n"
+                "No se reintentó la compra. Requiere conciliación del historial."
+            )
         tg(
             "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
