@@ -79,8 +79,16 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
-PARES_PREFERIDOS = ["USDSGD-OTC", "XAUUSD-OTC"]
-MAX_PARES = 2  # Analiza ambos activos cuando estén abiertos y reconocidos por la API.
+PARES_PREFERIDOS = [
+    "XAUUSD-OTC",       # 1. XAUUSD (OTC)
+    "EURGBP-OTC",       # 2. EUR/GBP (OTC)
+    "USDCHF-OTC",       # 3. USD/CHF (OTC)
+    "AUDCAD-OTC",       # 4. AUD/CAD (OTC)
+    "GOOGLE/MSFT-OTC",  # 5. Alphabet/Microsoft (OTC), nombre del catálogo IQ Option
+    "USDZAR-OTC",       # 6. USD/ZAR (OTC)
+    "USDSGD-OTC",       # 7. USD/SGD (OTC)
+]
+MAX_PARES = 7  # Analiza los siete activos cuando estén abiertos y reconocidos por la API.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1888,12 +1896,12 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis de USDSGD-OTC y XAUUSD-OTC (si están abiertos) | "
+        "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
         "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       "Pares permitidos: USDSGD-OTC y XAUUSD-OTC\n"
+       "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
@@ -2102,7 +2110,7 @@ def run():
 
                         # Lista cerrada de activos autorizados. Cada par conserva sus estadísticas
                         # independientes en PostgreSQL.
-                        if pair not in {"USDSGD-OTC", "XAUUSD-OTC"}:
+                        if pair not in set(PARES_PREFERIDOS):
                             logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                             continue
 

@@ -1,11 +1,16 @@
-BOT IQ OPTION — PERFIL USDSGD-OTC + XAUUSD-OTC M1 — PRACTICE
+BOT IQ OPTION — PRIMEROS 7 PARES OTC M1 — PRACTICE
 Fecha: 27-12-2026
 
 OBJETIVO
-Esta versión parte del paquete V2 y limita el universo operativo a USDSGD-OTC y XAUUSD-OTC.
-Cualquier otro par queda fuera del análisis/ejecución por la lista cerrada de pares
-y por una segunda comprobación antes de enviar la orden. Cada activo se valida por
-separado y conserva estadísticas independientes en PostgreSQL.
+Esta versión analiza y puede ejecutar únicamente los primeros siete activos visibles en la captura del usuario, en este orden:
+1. XAUUSD-OTC
+2. EURGBP-OTC
+3. USDCHF-OTC
+4. AUDCAD-OTC
+5. GOOGLE/MSFT-OTC (nombre técnico del catálogo para Alphabet/Microsoft)
+6. USDZAR-OTC
+7. USDSGD-OTC
+Cualquier otro par queda fuera del análisis/ejecución por la lista cerrada y una segunda comprobación antes de enviar la orden. Cada activo conserva estadísticas independientes en PostgreSQL.
 
 BASE ESTADÍSTICA DISPONIBLE (learning_shadow; simulaciones, no P&L del broker)
 - USDSGD-OTC PUT: 48 ganadas, 20 perdidas, 68 muestras; 70,59%.
@@ -27,10 +32,9 @@ SEGURIDAD CONSERVADA
 - Expiración 1 minuto; velas M1.
 - Máximo 1 orden por minuto.
 - Sin martingala ni progresión.
-- XAUUSD-OTC se incorpora al análisis y ejecución cuando IQ Option lo confirme abierto
-  en TURBO y reconocido por la API. Si no está disponible, se omite sin sustituirlo.
+- Los siete activos se analizan cuando IQ Option los confirme abiertos en TURBO y reconocidos por la API. Si alguno no está disponible/reconocido, se omite y queda reportado en logs; no se sustituye por otro.
 - El resto de pares queda bloqueado.
-- Máximo dos pares analizados por ciclo y una sola orden total por minuto.
+- Máximo siete pares analizados por ciclo y una sola orden total por minuto. La orden puede proceder del primer candidato elegible encontrado; no se envían siete órdenes.
 - Filtro adicional de continuaciones: bloquea cuando M5 y el contexto de 50 velas
   contradicen la señal sin ruptura, o cuando el cuerpo de la vela es inferior al 35%
   sin ruptura. No se aplica a patrones de rechazo/reversión.
@@ -54,8 +58,8 @@ INSTALACIÓN
 3. Conserva las variables actuales de Railway; no pegues credenciales en el código.
 4. Verifica que el Worker siga ejecutando: python bot.py
 5. Despliega y revisa que el log indique USDSGD-OTC / XAUUSD-OTC y PRACTICE.
-6. Si USDSGD-OTC no está abierto/reconocido en TURBO, el bot espera; no sustituye por
-   otro par.
+6. Comprueba el log UNIVERSO OTC UTILIZABLE: debe mostrar hasta 7 pares seleccionados.
+   Los activos no reconocidos por iqoptionapi se omiten con advertencia; no se inventan alias.
 
 VALIDACIÓN LOCAL
 python -m unittest -v test_strategy_guard.py test_usdsgd_profile.py
