@@ -4,6 +4,7 @@ The parser is loaded from bot.py's AST so these tests do not import the live
 trading bot or connect to IQ Option/PostgreSQL.
 """
 import ast
+import logging
 import math
 import pathlib
 import unittest
@@ -15,7 +16,7 @@ PARSER_NODE = next(
     node for node in TREE.body
     if isinstance(node, ast.FunctionDef) and node.name == "_extract_betinfo_profit"
 )
-NAMESPACE = {"math": math}
+NAMESPACE = {"math": math, "logging": logging}
 exec(compile(ast.Module(body=[PARSER_NODE], type_ignores=[]), "bot.py", "exec"), NAMESPACE)
 extract_profit = NAMESPACE["_extract_betinfo_profit"]
 
