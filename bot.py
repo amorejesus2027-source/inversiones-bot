@@ -1926,26 +1926,41 @@ def risk_guard():
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
-        tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
+        tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
         return False
 
     risk_ok, risk_reason = risk_guard()
     if not risk_ok:
         logging.warning("FRENO DE RIESGO | %s | %s", par, risk_reason)
-        tg(f"🛑 ORDEN BLOQUEADA POR PROTECCIÓN DE RIESGO\nPar: {par}\nDirección analizada: {direccion.upper()}\nMotivo: {risk_reason}")
+        tg(f"🛑 ORDEN BLOQUEADA POR PROTECCIÓN DE RIESGO\\nPar: {par}\\nDirección analizada: {direccion.upper()}\\nMotivo: {risk_reason}")
+        return False
+
+    # Durable write-ahead intent: if PostgreSQL cannot persist this row, do not
+    # send the broker order. This closes the pre-buy / post-buy crash gap.
+    intent_token = create_trade_intent(
+        par, signal_direction, direccion, fuerza, tipo
+    )
+    if intent_token is None:
+        tg(
+            "🛑 ORDEN NO ENVIADA: NO SE PUDO REGISTRAR LA INTENCIÓN EN POSTGRESQL\\n"
+            f"Par: {par}\\nDirección: {direccion.upper()}\\n"
+            "No se contactó IQ Option para evitar una operación sin trazabilidad."
+        )
         return False
 
     try:
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
-        logging.exception("Error enviando orden a IQ Option.")
-        save_trade(
-            None, par, signal_direction, direccion, fuerza, tipo, False,
-            reject_reason=f"Exception: {exc}"
+        logging.exception("Error enviando orden a IQ Option; aceptación ambigua.")
+        finalized = finalize_trade_intent(
+            intent_token, None, False, reject_reason=f"Exception: {exc}"
         )
         tg(
-            f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
-            f"Dirección: {direccion.upper()}\nDetalle: {str(exc)[:250]}"
+            "🚨 RESULTADO DE ENVÍO INCIERTO\\n"
+            f"Par: {par}\\nDirección: {direccion.upper()}\\n"
+            f"Token de conciliación: {intent_token}\\n"
+            "No se reintentó la compra. Revisar historial del broker."
+            + ("" if finalized else "\\nAdemás, falló la actualización del estado en PostgreSQL.")
         )
         return False
 
@@ -1954,40 +1969,46 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
             direccion.upper(), par, id_op
         )
-        trade_saved = save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        trade_saved = finalize_trade_intent(
+            intent_token, id_op, True
+        )
         if trade_saved:
             save_trade_features(db_conn, id_op, par, direccion, LAST_AI_CANDLE, LAST_AI_FEATURES)
         else:
-            # IQ Option ya aceptó la orden: nunca repetir la compra por un fallo DB.
-            # Alertar para conciliación manual del ID; no fingir que quedó registrada.
+            # The durable pre-order intent remains in PostgreSQL for reconciliation.
             tg(
-                "🚨 ALERTA CRÍTICA: ORDEN ACEPTADA PERO NO REGISTRADA EN POSTGRESQL\\n"
+                "🚨 ALERTA CRÍTICA: ORDEN ACEPTADA; INTENCIÓN SIN CONCILIAR\\n"
                 f"Par: {par}\\nID IQ Option: {id_op}\\n"
-                "No se reintentó la compra. Requiere conciliación del historial."
+                f"Token: {intent_token}\\n"
+                "No se reintentó la compra. Revisar historial del broker."
             )
         tg(
-            "✅ ENTRADA EJECUTADA\n"
-            f"Par: {par}\n"
-            f"Dirección ejecutada: {direccion.upper()}\n"
-            f"Señal original: {signal_direction.upper()}\n"
-            f"Importe: {BASE_AMOUNT}\n"
-            f"Expiración: {EXPIRATION} minuto\n"
-            f"Índice del análisis: {float(fuerza):.0f}/100\n"
-            f"Estrategia: {tipo}\n"
+            "✅ ENTRADA EJECUTADA\\n"
+            f"Par: {par}\\n"
+            f"Dirección ejecutada: {direccion.upper()}\\n"
+            f"Señal original: {signal_direction.upper()}\\n"
+            f"Importe: {BASE_AMOUNT}\\n"
+            f"Expiración: {EXPIRATION} minuto\\n"
+            f"Índice del análisis: {float(fuerza):.0f}/100\\n"
+            f"Estrategia: {tipo}\\n"
             f"ID: {id_op}"
         )
         return True
     else:
         logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
         rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
-        save_trade(
-            None, par, signal_direction, direccion, fuerza, tipo, False,
-            reject_reason=rejection_reason
+        finalized = finalize_trade_intent(
+            intent_token, None, False, reject_reason=rejection_reason
         )
+        if not finalized:
+            tg(
+                "🚨 ALERTA: ORDEN RECHAZADA, PERO NO SE PUDO ACTUALIZAR EL REGISTRO\\n"
+                f"Token: {intent_token}"
+            )
         tg(
-            f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
-            f"Dirección solicitada: {direccion.upper()}\n"
-            f"Índice del análisis: {float(fuerza):.0f}/100\n"
+            f"⛔ ORDEN RECHAZADA\\nPar: {par}\\n"
+            f"Dirección solicitada: {direccion.upper()}\\n"
+            f"Índice del análisis: {float(fuerza):.0f}/100\\n"
             f"Motivo devuelto: {rejection_reason[:250]}"
         )
         return False
