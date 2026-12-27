@@ -349,6 +349,51 @@ def _full_market_diagnostics(candles):
         }
     }
 
+def _continuation_extension_guard(candidate, details, market, config):
+    """Bloqueo experimental de continuaciones tardías contra el contexto largo.
+
+    Solo afecta a lógicas de continuación (no a rechazos ni barridos/reversiones).
+    Se activa cuando el contexto de 50 velas contradice la dirección, el contexto
+    de 20 velas intenta girar, RSI está extendido y no existe ruptura real de 20 velas.
+    """
+    enabled = config.get("continuation_extension_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled:
+        return False, ""
+
+    logic = str(candidate.get("logic", "")).upper()
+    continuation_logics = {
+        "IMPULSO",
+        "PRESION_5_VELAS",
+        "RETROCESO_Y_REANUDACION",
+    }
+    if logic not in continuation_logics:
+        return False, ""
+
+    side = str(candidate.get("direction", "")).lower()
+    rsi = float(market.get("rsi_14", 50.0) or 50.0)
+    directional_rsi = rsi if side == "call" else (100.0 - rsi)
+    threshold = float(config.get("continuation_extension_guard_rsi", 72.0))
+    long_direction = str(details.get("context_50_direction", "NEUTRAL"))
+    short_direction = str(details.get("context_20_direction", "NEUTRAL"))
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    opposite = "BAJISTA" if side == "call" else "ALCISTA"
+    long_opposes = long_direction == opposite
+    short_aligned = short_direction == expected
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+
+    if long_opposes and short_aligned and directional_rsi >= threshold and not breakout:
+        comparison = f"RSI {rsi:.2f} >= {threshold:.1f}" if side == "call" else f"RSI {rsi:.2f} <= {100.0-threshold:.1f}"
+        reason = (
+            f"{side.upper()} de continuación en observación: {comparison}, "
+            f"contexto 50 velas {long_direction.lower()} "
+            f"y sin ruptura confirmada de 20 velas."
+        )
+        return True, reason
+    return False, ""
+
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
@@ -408,9 +453,14 @@ def _analyze(df, config=None):
 
     candidates, details = _evaluate(candles, config)
     result.update(details)
+    market = result.get("market_report", {})
+    result["rsi_14"] = market.get("rsi_14")
+    result["ema_alignment"] = market.get("ema_alignment")
+    result["m5_direction"] = market.get("m5_synthetic", {}).get("direction")
+    result["m15_direction"] = market.get("m15_synthetic", {}).get("direction")
 
-    # Los indicadores y contextos sintéticos participan como ajustes suaves,
-    # nunca como órdenes independientes ni filtros absolutos.
+    # Indicadores y contextos aportan ajustes graduales. RSI alto/bajo se trata
+    # como extensión, no como señal de giro por sí solo.
     market = result.get("market_report", {})
     for candidate in candidates:
         side = candidate["direction"]
@@ -427,11 +477,6 @@ def _analyze(df, config=None):
                 adjustment += 1.5
             elif trend in ("ALCISTA", "BAJISTA"):
                 adjustment -= 1.5
-        rsi = float(market.get("rsi_14", 50.0))
-        if side == "call" and rsi >= 75.0:
-            adjustment -= 2.0
-        elif side == "put" and rsi <= 25.0:
-            adjustment -= 2.0
         macd = float(market.get("macd_12_26", 0.0))
         if (side == "call" and macd > 0) or (side == "put" and macd < 0):
             adjustment += 1.0
@@ -484,45 +529,102 @@ def _analyze(df, config=None):
         rebound_factor = max(0.0, min(1.5, float(config.get("rebound_risk_penalty_factor", 1.0))))
         rebound_penalty *= rebound_factor
 
-        opposing_context = (
-            direction == "call"
-            and details.get("context_20_direction") == "BAJISTA"
-            and details.get("context_50_direction") == "BAJISTA"
-        ) or (
-            direction == "put"
-            and details.get("context_20_direction") == "ALCISTA"
-            and details.get("context_50_direction") == "ALCISTA"
+        expected = "ALCISTA" if direction == "call" else "BAJISTA"
+        opposite = "BAJISTA" if direction == "call" else "ALCISTA"
+        context20 = details.get("context_20_direction")
+        context50 = details.get("context_50_direction")
+        context20_opposes = context20 == opposite
+        context50_opposes = context50 == opposite
+        # El contexto largo ya no desaparece cuando el corto intenta girar:
+        # se aplica una penalización parcial si solo 50 velas contradicen la señal.
+        if context20_opposes and context50_opposes:
+            context_penalty = trend_penalty
+        elif context50_opposes:
+            efficiency50 = float(details.get("context_50_efficiency") or 0.0)
+            context_penalty = trend_penalty * (0.75 if efficiency50 >= 0.02 else 0.35)
+        elif context20_opposes:
+            context_penalty = trend_penalty * 0.50
+        else:
+            context_penalty = 0.0
+
+        rsi = float(market.get("rsi_14", 50.0) or 50.0)
+        rsi_start = float(config.get("rsi_extension_start", 70.0))
+        rsi_full = max(rsi_start + 1.0, float(config.get("rsi_extension_full", 80.0)))
+        rsi_max_penalty = max(0.0, min(12.0, float(config.get("rsi_extension_penalty_max", 8.0))))
+        directional_rsi = rsi if direction == "call" else (100.0 - rsi)
+        rsi_extension_penalty = 0.0
+        if directional_rsi > rsi_start:
+            rsi_extension_penalty = min(
+                rsi_max_penalty,
+                (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
+            )
+
+        blocked_by_guard, guard_reason = _continuation_extension_guard(
+            candidate, details, market, config
         )
-        context_penalty = trend_penalty if opposing_context else 0.0
-        total_penalty = (zone_penalty * room_factor) + context_penalty + rebound_penalty
+        total_penalty = (
+            (zone_penalty * room_factor)
+            + context_penalty
+            + rebound_penalty
+            + rsi_extension_penalty
+        )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
         candidate["rebound_risk_penalty"] = round(rebound_penalty, 2)
         candidate["previous_counter_candle_ratio"] = round(rebound_ratio, 3)
         candidate["countertrend_penalty"] = round(context_penalty, 2)
+        candidate["rsi_extension_penalty"] = round(rsi_extension_penalty, 2)
+        candidate["blocked_by_guard"] = bool(blocked_by_guard)
+        candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
 
-    if candidates:
-        best_diag = max(candidates, key=lambda x: x["score"])
-        result.update({
-            "zone_room_penalty": best_diag.get("zone_room_penalty", 0.0),
-            "rebound_risk_penalty": best_diag.get("rebound_risk_penalty", 0.0),
-            "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
-            "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
-            "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
-            "available_room_ranges": round(
-                max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
-                3
-            ) if typical > 0 else None,
-        })
     candidates.sort(key=lambda x: x["score"], reverse=True)
     result["candidates"] = candidates
+    if candidates:
+        top_direction = candidates[0]["direction"]
+        result["candidate_count_same_direction"] = sum(
+            1 for item in candidates if item["direction"] == top_direction
+        )
+        result["guarded_candidates"] = sum(
+            1 for item in candidates if item.get("blocked_by_guard", False)
+        )
+    else:
+        result["candidate_count_same_direction"] = 0
+        result["guarded_candidates"] = 0
     if not candidates:
         result["reasons"].append("Ninguna lógica adaptativa encontró una configuración confirmada.")
         return result
 
-    best = candidates[0]
-    opposite = next((x for x in candidates[1:] if x["direction"] != best["direction"]), None)
+    eligible = [x for x in candidates if not x.get("blocked_by_guard", False)]
+    best_diag = eligible[0] if eligible else candidates[0]
+    result.update({
+        "zone_room_penalty": best_diag.get("zone_room_penalty", 0.0),
+        "rebound_risk_penalty": best_diag.get("rebound_risk_penalty", 0.0),
+        "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
+        "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
+        "rsi_extension_penalty": best_diag.get("rsi_extension_penalty", 0.0),
+        "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
+        "candidate_direction": best_diag.get("direction"),
+        "candidate_logic": best_diag.get("logic"),
+        "continuation_guard": bool(not eligible and any(x.get("blocked_by_guard") for x in candidates)),
+        "continuation_guard_reason": (
+            next((x.get("guard_reason") for x in candidates if x.get("blocked_by_guard")), "")
+            if not eligible else ""
+        ),
+        "available_room_ranges": round(
+            max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
+            3
+        ) if typical > 0 else None,
+    })
+    if not eligible:
+        result["reasons"].append(result["continuation_guard_reason"] or "Todas las candidatas quedaron bloqueadas por filtros experimentales.")
+        result["score"] = 0.0
+        result["force_pct"] = 0.0
+        result["confidence"] = 0.0
+        return result
+
+    best = eligible[0]
+    opposite = next((x for x in eligible[1:] if x["direction"] != best["direction"]), None)
     margin = best["score"] - opposite["score"] if opposite else 100.0
     result["score"] = best["score"]
     result["force_pct"] = best["score"]

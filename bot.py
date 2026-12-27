@@ -1988,7 +1988,29 @@ def run():
                         except Exception:
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
+                        candle_from = candle_epoch(df.iloc[-1])
+                        # Registrar también las candidatas que el nuevo guard deja
+                        # en observación. Así se podrá medir qué habría ocurrido
+                        # sin convertirlas en órdenes ni contaminar el P&L real.
+                        candidate_direction = (
+                            signal[0] if signal else
+                            diag.get("candidate_direction") or
+                            ((diag.get("candidates") or [{}])[0].get("direction")) or
+                            "none"
+                        )
+                        try:
+                            record_features(db_conn, pair, candle_from, candidate_direction, diag)
+                        except Exception:
+                            logging.exception("No se pudieron registrar features de %s.", pair)
+
                         if not signal:
+                            if diag.get("continuation_guard"):
+                                logging.info(
+                                    "CONTINUATION_EXTENSION_GUARD | par=%s | dirección=%s | lógica=%s | motivo=%s",
+                                    pair, diag.get("candidate_direction"),
+                                    diag.get("candidate_logic"),
+                                    diag.get("continuation_guard_reason")
+                                )
                             send_pair_analysis(pair, df, None, diag)
                             logging.info("ANÁLISIS COMPLETADO | %s | sin señal", pair)
                             continue
@@ -2002,11 +2024,9 @@ def run():
                         global LAST_AI_FEATURES, LAST_AI_CANDLE
                         LAST_AI_FEATURES = ai_features
                         signals += 1
-                        candle_from = candle_epoch(df.iloc[-1])
                         LAST_AI_CANDLE = candle_from
                         entry_price = float(df.iloc[-1]["close"])
                         try:
-                            record_features(db_conn, pair, candle_from, direction, diag)
                             record_shadow_signal(
                                 db_conn, pair, candle_from, direction, force, entry_price, diag
                             )
