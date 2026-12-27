@@ -21,8 +21,10 @@ class DiagnosticSafetyTests(unittest.TestCase):
         self.assertIn('iq.change_balance("PRACTICE")', SOURCE)
 
     def test_history_request_has_bounded_wait(self):
-        self.assertIn('iq.api.get_options_v2(10, "binary,turbo")', SOURCE)
-        self.assertIn('time.monotonic() + 15.0', SOURCE)
+        self.assertIn('iq.get_optioninfo(10)', SOURCE)
+        self.assertIn('history_done.wait(15.0)', SOURCE)
+        self.assertIn('request_history', SOURCE)
+        self.assertNotIn('iq.api.get_options_v2(', SOURCE)
 
     def test_connection_and_practice_selection_are_bounded(self):
         self.assertIn("socket.setdefaulttimeout(10.0)", SOURCE)
