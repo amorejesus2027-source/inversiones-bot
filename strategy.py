@@ -392,6 +392,29 @@ def _continuation_extension_guard(candidate, details, market, config):
     return False, ""
 
 
+def _continuation_alignment_guard(candidate, details, market, config):
+    """Bloquea continuaciones con contexto M5/largo contrario o vela muy débil.
+    Los patrones de reversión y rechazo quedan fuera de este filtro.
+    """
+    enabled = config.get("continuation_alignment_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or not _is_continuation_logic(candidate):
+        return False, ""
+    side = str(candidate.get("direction", "")).lower()
+    opposite = "BAJISTA" if side == "call" else "ALCISTA"
+    m5 = str(details.get("m5_direction", market.get("m5_direction", "NEUTRAL"))).upper()
+    long_context = str(details.get("context_50_direction", "NEUTRAL")).upper()
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+    if m5 == opposite and long_context == opposite and not breakout:
+        return True, f"Continuación {side.upper()} bloqueada: M5 y contexto de 50 velas contradicen la señal, sin ruptura."
+    body_pct = float(details.get("last_body_ratio_pct", market.get("last_body_ratio_pct", 100.0)) or 0.0)
+    min_body = float(config.get("continuation_min_body_pct", 35.0))
+    if body_pct < min_body and not breakout:
+        return True, f"Continuación {side.upper()} bloqueada: cuerpo {body_pct:.1f}% inferior al mínimo {min_body:.1f}% y sin ruptura."
+    return False, ""
+
+
 def _continuation_room_guard(candidate, details, market, config):
     """Bloquea continuaciones sin recorrido suficiente hasta la zona contraria.
 
@@ -604,13 +627,18 @@ def _analyze(df, config=None):
         extension_blocked, extension_reason = _continuation_extension_guard(
             candidate, details, market, config
         )
+        alignment_blocked, alignment_reason = _continuation_alignment_guard(
+            candidate, details, market, config
+        )
         room_blocked, room_reason = _continuation_room_guard(
             candidate, details, market, config
         )
-        blocked_by_guard = extension_blocked or room_blocked
-        guard_reason = extension_reason or room_reason
+        blocked_by_guard = extension_blocked or alignment_blocked or room_blocked
+        guard_reason = extension_reason or alignment_reason or room_reason
         candidate["room_guard_blocked"] = bool(room_blocked)
         candidate["room_guard_reason"] = room_reason
+        candidate["alignment_guard_blocked"] = bool(alignment_blocked)
+        candidate["alignment_guard_reason"] = alignment_reason
         total_penalty = (
             (zone_penalty * room_factor)
             + context_penalty

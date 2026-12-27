@@ -79,8 +79,8 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
-PARES_PREFERIDOS = ["USDSGD-OTC"]
-MAX_PARES = 1  # Perfil especializado: solo USDSGD-OTC; los demás pares se bloquean.
+PARES_PREFERIDOS = ["USDSGD-OTC", "XAUUSD-OTC"]
+MAX_PARES = 2  # Analiza ambos activos cuando estén abiertos y reconocidos por la API.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1888,12 +1888,12 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis exclusivo de USDSGD-OTC (si está abierto) | "
+        "Bot listo | OTC TURBO | análisis de USDSGD-OTC y XAUUSD-OTC (si están abiertos) | "
         "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       "Único par permitido: USDSGD-OTC\n"
+       "Pares permitidos: USDSGD-OTC y XAUUSD-OTC\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
@@ -2100,11 +2100,10 @@ def run():
                             )
                             continue
 
-                        # Perfil especializado autorizado: USDSGD-OTC.
-                        # Los demás pares quedan bloqueados incluso si por error llegan
-                        # desde el catálogo; no se exige historial rentable previo.
-                        if pair != "USDSGD-OTC":
-                            logging.warning("USDSGD_PROFILE_BLOCK | par_no_autorizado=%s", pair)
+                        # Lista cerrada de activos autorizados. Cada par conserva sus estadísticas
+                        # independientes en PostgreSQL.
+                        if pair not in {"USDSGD-OTC", "XAUUSD-OTC"}:
+                            logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                             continue
 
                         if not claim_signal_once(key):

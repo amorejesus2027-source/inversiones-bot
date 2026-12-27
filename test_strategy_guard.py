@@ -1,7 +1,7 @@
 import unittest
 import pandas as pd
 
-from strategy import (_continuation_extension_guard, _continuation_room_guard, get_reversal_diagnostics, get_reversal_signal)
+from strategy import (_continuation_extension_guard, _continuation_alignment_guard, _continuation_room_guard, get_reversal_diagnostics, get_reversal_signal)
 
 
 class ContinuationExtensionGuardTests(unittest.TestCase):
@@ -129,3 +129,31 @@ class ContinuationExtensionGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ContinuationAlignmentGuardTests(unittest.TestCase):
+    def test_blocks_put_when_m5_and_long_context_are_bullish(self):
+        blocked, reason = _continuation_alignment_guard(
+            {"logic": "RETROCESO_Y_REANUDACION", "direction": "put"},
+            {"m5_direction": "ALCISTA", "context_50_direction": "ALCISTA", "last_body_ratio_pct": 55},
+            {"breakout_down": False}, {},
+        )
+        self.assertTrue(blocked)
+        self.assertIn("M5", reason)
+
+    def test_blocks_weak_continuation_candle_without_breakout(self):
+        blocked, reason = _continuation_alignment_guard(
+            {"logic": "PRESION_5_VELAS", "direction": "call"},
+            {"m5_direction": "ALCISTA", "context_50_direction": "ALCISTA", "last_body_ratio_pct": 22},
+            {"breakout_up": False}, {},
+        )
+        self.assertTrue(blocked)
+        self.assertIn("22.0%", reason)
+
+    def test_does_not_block_reversal_pattern(self):
+        blocked, _ = _continuation_alignment_guard(
+            {"logic": "RECHAZO_EN_SOPORTE", "direction": "call"},
+            {"m5_direction": "BAJISTA", "context_50_direction": "BAJISTA", "last_body_ratio_pct": 10},
+            {"breakout_up": False}, {},
+        )
+        self.assertFalse(blocked)

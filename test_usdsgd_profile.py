@@ -8,12 +8,12 @@ class USDSGDProfileTests(unittest.TestCase):
     def setUpClass(cls):
         cls.source = Path(__file__).with_name("bot.py").read_text(encoding="utf-8")
 
-    def test_only_usdsgd_is_preferred(self):
-        self.assertIn('PARES_PREFERIDOS = ["USDSGD-OTC"]', self.source)
-        self.assertIn('MAX_PARES = 1', self.source)
+    def test_usdsgd_and_xauusd_are_preferred(self):
+        self.assertIn('PARES_PREFERIDOS = ["USDSGD-OTC", "XAUUSD-OTC"]', self.source)
+        self.assertIn('MAX_PARES = 2', self.source)
 
     def test_execution_has_second_pair_guard(self):
-        self.assertIn('if pair != "USDSGD-OTC":', self.source)
+        self.assertIn('if pair not in {"USDSGD-OTC", "XAUUSD-OTC"}:', self.source)
         self.assertNotIn('if pair != "GBPUSD-OTC":', self.source)
 
     def test_fixed_risk_profile_is_preserved(self):
