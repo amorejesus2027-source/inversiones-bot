@@ -511,6 +511,7 @@ def init_database():
     if not init_ai_model(db_conn):
         logging.warning("Modelo IA supervisado no disponible; el bot conserva su estrategia base.")
     logging.info("PostgreSQL, memoria vela-a-vela, aprendizaje sombra y motor evolutivo inicializados.")
+    audit_unresolved_trade_intents()
 
 
 def candle_epoch(row):
