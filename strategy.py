@@ -266,6 +266,60 @@ def _analyze(df, config=None):
 
     candidates, details = _evaluate(candles, config)
     result.update(details)
+
+    # Ajuste suave por recorrido disponible hasta la zona contraria.
+    # No bloquea señales: reduce gradualmente la puntuación cuando el precio
+    # está demasiado cerca de la resistencia (CALL) o del soporte (PUT).
+    # La escala usa el rango mediano reciente para adaptarse a la volatilidad.
+    typical = float(details.get("typical_recent_range") or 0.0)
+    support_distance = details.get("support_distance")
+    resistance_distance = details.get("resistance_distance")
+    room_factor = float(config.get("zone_room_penalty_factor", 1.0))
+    room_factor = max(0.0, min(1.5, room_factor))
+    trend_penalty = float(config.get("countertrend_penalty", 3.0))
+    trend_penalty = max(0.0, min(8.0, trend_penalty))
+    for candidate in candidates:
+        direction = candidate["direction"]
+        # Un nivel ya superado no se considera obstáculo delante del precio.
+        room = resistance_distance if direction == "call" else support_distance
+        zone_penalty = 0.0
+        if typical > 0 and room is not None and float(room) >= 0:
+            room_in_ranges = float(room) / typical
+            if room_in_ranges < 0.25:
+                zone_penalty = 8.0
+            elif room_in_ranges < 0.50:
+                zone_penalty = 5.5
+            elif room_in_ranges < 0.75:
+                zone_penalty = 3.0
+            elif room_in_ranges < 1.00:
+                zone_penalty = 1.0
+        opposing_context = (
+            direction == "call"
+            and details.get("context_20_direction") == "BAJISTA"
+            and details.get("context_50_direction") == "BAJISTA"
+        ) or (
+            direction == "put"
+            and details.get("context_20_direction") == "ALCISTA"
+            and details.get("context_50_direction") == "ALCISTA"
+        )
+        context_penalty = trend_penalty if opposing_context else 0.0
+        total_penalty = (zone_penalty * room_factor) + context_penalty
+        candidate["raw_score"] = candidate["score"]
+        candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
+        candidate["countertrend_penalty"] = round(context_penalty, 2)
+        candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
+
+    if candidates:
+        best_diag = max(candidates, key=lambda x: x["score"])
+        result.update({
+            "zone_room_penalty": best_diag.get("zone_room_penalty", 0.0),
+            "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
+            "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
+            "available_room_ranges": round(
+                max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
+                3
+            ) if typical > 0 else None,
+        })
     candidates.sort(key=lambda x: x["score"], reverse=True)
     result["candidates"] = candidates
     if not candidates:
