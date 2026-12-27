@@ -587,7 +587,8 @@ def save_trade(
     order_id, pair, signal_direction, execution_direction,
     force, strategy_name, accepted, reject_reason=None
 ):
-    db_execute(
+    """Persist an accepted/rejected order and report whether the DB commit succeeded."""
+    saved = db_execute(
         """
         INSERT INTO trade_history
             (iq_order_id, pair, signal_direction, execution_direction,
@@ -608,6 +609,14 @@ def save_trade(
             str(reject_reason)[:500] if reject_reason else None,
         ),
     )
+    if not saved:
+        logging.critical(
+            "TRADE_HISTORY_SAVE_FAILED | order_id=%s | accepted=%s | "
+            "IQ Option may have accepted the order; do not retry the purchase.",
+            order_id, accepted
+        )
+        return False
+    return True
 
 
 def get_pair_win_rate(pair):
