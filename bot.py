@@ -1226,28 +1226,56 @@ def maybe_send_daily_statistics():
 
 
 def connect():
+    """Conecta a IQ Option con reintentos indefinidos y backoff acotado.
+
+    La librería iqoptionapi puede recibir una respuesta vacía tras un timeout y
+    lanzar JSONDecodeError dentro de IQ_Option.connect(). Ese error no debe
+    tumbar el worker: no se habilita análisis ni trading hasta confirmar conexión
+    y seleccionar PRACTICE.
+    """
     global iq, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
-    iq = IQ_Option(EMAIL, PASSWORD)
-    with _INIT_V2_LOCK:
-        _INIT_V2_RESULT = None
-        _INIT_V2_ERROR = None
-        _INIT_V2_FETCHED_AT = 0.0
+    attempt = 0
+    delay = 3.0
+    while True:
+        attempt += 1
+        candidate = None
+        try:
+            candidate = IQ_Option(EMAIL, PASSWORD)
+            with _INIT_V2_LOCK:
+                _INIT_V2_RESULT = None
+                _INIT_V2_ERROR = None
+                _INIT_V2_FETCHED_AT = 0.0
 
-    # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital:
-    # algunas versiones de iqoptionapi dejan esperando ese hilo y bloquean
-    # get_all_open_time(). Devolvemos una estructura vacía compatible.
-    def safe_digital_underlying_data(*args, **kwargs):
-        return {"underlying": []}
+            # Este bot opera exclusivamente Binary/Turbo. No solicita datos Digital.
+            def safe_digital_underlying_data(*args, **kwargs):
+                return {"underlying": []}
 
-    iq.get_digital_underlying_list_data = safe_digital_underlying_data
-    iq.connect()
+            candidate.get_digital_underlying_list_data = safe_digital_underlying_data
+            result = candidate.connect()
+            if not candidate.check_connect():
+                raise ConnectionError(
+                    "IQ Option no confirmó la conexión" +
+                    (f" (respuesta={result!r})" if result is not None else "")
+                )
 
-    if iq.check_connect():
-        iq.change_balance("PRACTICE")
-        logging.info("Conectado a IQ Option en cuenta PRACTICE.")
-        tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
-    else:
-        raise ConnectionError("No se pudo conectar a IQ Option.")
+            candidate.change_balance("PRACTICE")
+            if not candidate.check_connect():
+                raise ConnectionError("La conexión se perdió al seleccionar PRACTICE.")
+
+            iq = candidate
+            logging.info("Conectado a IQ Option en cuenta PRACTICE | intento=%s.", attempt)
+            tg("🟢 Conexión con IQ Option establecida. Cuenta: PRACTICE.")
+            return True
+        except Exception as exc:
+            # No imprimir credenciales ni objetos de sesión. El mensaje de la
+            # excepción sirve para distinguir timeout, JSON vacío y otros fallos.
+            logging.warning(
+                "IQ_OPTION_CONNECT_RETRY | intento=%s | error=%s: %s | próximo_intento_en=%.1fs",
+                attempt, type(exc).__name__, str(exc)[:240], delay
+            )
+            iq = None
+            time.sleep(delay)
+            delay = min(delay * 2.0, 60.0)
 
 
 def _candle_fetch_worker(par, server_time):
