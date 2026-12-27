@@ -79,8 +79,8 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
-PARES_PREFERIDOS = ["GBPUSD-OTC"]
-MAX_PARES = 1  # Solo GBPUSD-OTC; no se analiza ni sustituye otro par.
+PARES_PREFERIDOS = ["USDSGD-OTC"]
+MAX_PARES = 1  # Perfil especializado: solo USDSGD-OTC; los demás pares se bloquean.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1888,12 +1888,12 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis exclusivo de GBPUSD-OTC (si está abierto) | "
+        "Bot listo | OTC TURBO | análisis exclusivo de USDSGD-OTC (si está abierto) | "
         "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       "Único par permitido: GBPUSD-OTC\n"
+       "Único par permitido: USDSGD-OTC\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
@@ -2100,11 +2100,11 @@ def run():
                             )
                             continue
 
-                        # Par fijo autorizado por el usuario: GBPUSD-OTC.
-                        # No se exige un historial rentable previo para permitir una
-                        # primera operación PRACTICE; se mantienen los demás bloqueos.
-                        if pair != "GBPUSD-OTC":
-                            logging.warning("ORDEN BLOQUEADA: par no autorizado: %s", pair)
+                        # Perfil especializado autorizado: USDSGD-OTC.
+                        # Los demás pares quedan bloqueados incluso si por error llegan
+                        # desde el catálogo; no se exige historial rentable previo.
+                        if pair != "USDSGD-OTC":
+                            logging.warning("USDSGD_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                             continue
 
                         if not claim_signal_once(key):
