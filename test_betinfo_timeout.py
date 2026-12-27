@@ -106,6 +106,44 @@ class BoundedBetinfoTimeoutTests(unittest.TestCase):
         self.assertFalse(lock.locked())
 
 
+    def test_broker_exception_returns_none_and_releases_lock(self):
+        class ErrorAPI(FakeAPI):
+            def get_betinfo(self, order_id):
+                self.calls.append(order_id)
+                raise RuntimeError("simulated broker disconnect")
+
+        api = ErrorAPI()
+        lock = threading.Lock()
+        get_betinfo = make_function(api, lock, timeout=0.20)
+
+        self.assertIsNone(get_betinfo(404, timeout=0.20))
+        self.assertEqual(api.calls, [404])
+        self.assertTrue(wait_until_unlocked(lock))
+
+    def test_late_response_does_not_poison_next_recovery_request(self):
+        release = threading.Event()
+        api = FakeAPI(
+            release_event=release,
+            payload={"result": {"data": {"505": {"id": 505, "win": "win"}}}},
+        )
+        lock = threading.Lock()
+        get_betinfo = make_function(api, lock, timeout=0.03)
+
+        # First call times out, but its worker retains the lock until the
+        # broker response really completes; no second ID can read stale data.
+        self.assertIsNone(get_betinfo(505, timeout=0.03))
+        self.assertIsNone(get_betinfo(606, timeout=0.03))
+        self.assertEqual(api.calls, [505])
+
+        release.set()
+        self.assertTrue(wait_until_unlocked(lock))
+        result = get_betinfo(505, timeout=0.20)
+        self.assertEqual(result, (
+            True, {"result": {"data": {"505": {"id": 505, "win": "win"}}}}
+        ))
+        self.assertEqual(api.calls, [505, 505])
+
+
 def wait_until_unlocked(lock, timeout=0.5):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
