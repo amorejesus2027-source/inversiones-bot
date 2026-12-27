@@ -20,6 +20,8 @@ jobs:
         run: python -m unittest -v test_betinfo_parser.py
       - name: Run bounded timeout simulations
         run: python -m unittest -v test_betinfo_timeout.py
+      - name: Run accepted-order persistence tests
+        run: python -m unittest -v test_trade_persistence.py
       - name: Run settlement recovery tests
         run: python -m unittest -v test_settlement_recovery.py
       - name: Run existing strategy guard tests
