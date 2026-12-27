@@ -16,7 +16,7 @@ from pathlib import Path
 from iqoptionapi.stable_api import IQ_Option
 
 SENSITIVE_KEY = re.compile(
-    r"(password|passwd|token|cookie|authorization|email|balance_id|account_id|user_id|ssid|session)",
+    r"(password|passwd|token|cookie|authorization|email|balance|account_id|user_id|ssid|session|phone|nickname|full_name)",
     re.IGNORECASE,
 )
 
