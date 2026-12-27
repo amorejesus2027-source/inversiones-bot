@@ -1007,27 +1007,29 @@ def settle_pending_trades():
                                   else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
                         )
                 if raw_result is None:
-                    # No enviar órdenes históricas al canal betinfo compartido.
-                    # En algunos forks, get_betinfo puede quedar bloqueado; como la
-                    # llamada usa un objeto compartido, una consulta antigua colgada
-                    # impediría consultar liquidaciones recientes. Para órdenes
-                    # antiguas solo se acepta el evento terminal ya cacheado arriba.
+                    # Recuperar también órdenes antiguas mediante la consulta de
+                    # bajo nivel con timeout y lock compartido. Nunca se consulta
+                    # en paralelo: si una petición queda colgada, el lock impide
+                    # contaminar la respuesta de otra orden y el lote rota.
                     if created is not None:
                         if created.tzinfo is None:
                             created = created.replace(tzinfo=timezone.utc)
-                        age = (datetime.now(timezone.utc) - created).total_seconds()
+                        age = max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
                     else:
                         age = 0.0
                     if age >= 3600:
-                        logging.warning(
-                            "LIQUIDACION_ANTIGUA_SIN_CACHE | id=%s | edad_horas=%.1f | "
-                            "no se consulta betinfo compartido; se conserva pendiente",
+                        logging.info(
+                            "LIQUIDACION_RECUPERACION_ANTIGUA | id=%s | edad_horas=%.1f | "
+                            "consulta_betinfo_acotada=true",
                             order_id, age / 3600.0
                         )
-                        continue
                     raw_result = _get_betinfo_bounded(int(order_id))
                     if raw_result is None:
-                        logging.warning("LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente", order_id)
+                        logging.warning(
+                            "LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | edad_segundos=%.1f | "
+                            "se conserva pendiente",
+                            order_id, age
+                        )
                         continue
                     profit = _extract_betinfo_profit(raw_result, order_id)
                 else:
