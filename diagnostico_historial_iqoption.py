@@ -80,20 +80,39 @@ def main():
         return 1
 
     try:
-        # The library's stable wrapper busy-waits indefinitely. Use the lower
-        # level request and a bounded poll instead; no trading method is called.
-        iq.api.get_options_v2_data = None
-        iq.api.get_options_v2(10, "binary,turbo")
-        deadline = time.monotonic() + 15.0
-        response = None
-        while time.monotonic() < deadline:
-            response = iq.api.get_options_v2_data
-            if response is not None:
-                break
-            time.sleep(0.1)
+        # The pinned iqoptionapi commit defines get_options_v2_data and sends
+        # the get-options request, but has no websocket receiver that assigns
+        # its response. That path therefore times out even when the socket works.
+        # Use the legacy binary-history request, whose receiver is present in
+        # this exact pinned commit. Its wrapper can busy-wait, so isolate it in
+        # a daemon thread and enforce a hard deadline from this process.
+        history_result = {}
+        history_done = threading.Event()
 
+        def request_history():
+            try:
+                history_result["response"] = iq.get_optioninfo(10)
+            except Exception as exc:
+                history_result["error"] = str(exc)[:200]
+            finally:
+                history_done.set()
+
+        threading.Thread(
+            target=request_history,
+            name="iq-practice-history",
+            daemon=True,
+        ).start()
+
+        if not history_done.wait(15.0):
+            print("Timeout: historial binario no recibido en 15 segundos.")
+            return 1
+        if "error" in history_result:
+            print("Error consultando historial:", history_result["error"])
+            return 1
+
+        response = history_result.get("response")
         if response is None:
-            print("Timeout: IQ Option no devolvió historial en 15 segundos.")
+            print("Respuesta vacía del historial de IQ Option.")
             return 1
 
         output = {
@@ -101,7 +120,7 @@ def main():
             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
             "account_mode": "PRACTICE",
             "requested_limit": 10,
-            "instrument_type": "binary,turbo",
+            "instrument_type": "binary,turbo (legacy history endpoint)",
             "response": redact(response),
         }
         print("BEGIN_REDACTED_IQOPTION_HISTORY_JSON")
