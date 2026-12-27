@@ -20,6 +20,8 @@ jobs:
         run: python -m unittest -v test_betinfo_parser.py
       - name: Run bounded timeout simulations
         run: python -m unittest -v test_betinfo_timeout.py
+      - name: Run bounded IQ Option connect timeout tests
+        run: python -m unittest -v test_connect_timeout.py
       - name: Run accepted-order persistence tests
         run: python -m unittest -v test_trade_persistence.py
       - name: Run settlement recovery tests
