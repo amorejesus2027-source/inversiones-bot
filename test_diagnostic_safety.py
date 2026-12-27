@@ -1,0 +1,45 @@
+"""Safety checks for the read-only PRACTICE history diagnostic."""
+import ast
+import pathlib
+import unittest
+
+SOURCE = pathlib.Path(__file__).with_name("diagnostico_historial_iqoption.py").read_text(encoding="utf-8")
+TREE = ast.parse(SOURCE)
+
+
+class DiagnosticSafetyTests(unittest.TestCase):
+    def test_diagnostic_never_calls_order_placement(self):
+        forbidden = {"buy", "buy_multi", "buy_digital_spot", "buy_order"}
+        calls = {
+            node.func.attr for node in ast.walk(TREE)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        self.assertTrue(forbidden.isdisjoint(calls))
+
+    def test_practice_confirmation_is_required(self):
+        self.assertIn('IQ_DIAGNOSTIC_ALLOW_PRACTICE', SOURCE)
+        self.assertIn('iq.change_balance("PRACTICE")', SOURCE)
+
+    def test_history_request_has_bounded_wait(self):
+        self.assertIn('iq.api.get_options_v2(10, "binary,turbo")', SOURCE)
+        self.assertIn('time.monotonic() + 15.0', SOURCE)
+
+    def test_sensitive_fields_are_redacted(self):
+        redact_node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "redact")
+        namespace = {"SENSITIVE_KEY": __import__("re").compile(
+            r"(password|passwd|token|cookie|authorization|email|balance_id|account_id|user_id|ssid|session)",
+            __import__("re").IGNORECASE)}
+        exec(compile(ast.Module(body=[redact_node], type_ignores=[]), "diagnostic.py", "exec"), namespace)
+        clean = namespace["redact"]({
+            "msg": {"id": 123, "active": "GBPUSD", "amount": 500},
+            "user_id": "private", "ssid": "secret", "token": "secret"
+        })
+        self.assertEqual(clean["msg"]["id"], 123)
+        self.assertEqual(clean["msg"]["active"], "GBPUSD")
+        self.assertEqual(clean["user_id"], "[REDACTED]")
+        self.assertEqual(clean["ssid"], "[REDACTED]")
+        self.assertEqual(clean["token"], "[REDACTED]")
+
+
+if __name__ == "__main__":
+    unittest.main()
