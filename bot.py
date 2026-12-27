@@ -123,6 +123,8 @@ LAST_RESULT_CHECK = 0.0
 # Cursor de rotación en memoria: evita consultar siempre las mismas órdenes antiguas.
 LAST_SETTLEMENT_ROW_ID = 0
 BETINFO_TIMEOUT_SECONDS = max(3.0, float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
+IQ_CONNECT_TIMEOUT_SECONDS = max(5.0, float(os.getenv("IQ_CONNECT_TIMEOUT_SECONDS", "20")))
+IQ_CONNECT_LOCK = threading.Lock()
 MAX_SETTLEMENTS_PER_PASS = max(2, int(os.getenv("MAX_SETTLEMENTS_PER_PASS", "4")))
 LAST_EVOLUTION_CHECK = 0.0
 EVOLUTION_ENABLED = os.getenv("EVOLUTION_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
@@ -1402,6 +1404,44 @@ def maybe_send_daily_statistics():
             STATS_LAST_REPORTED_DATE = now.date()
 
 
+def _connect_candidate_bounded(candidate, timeout=None):
+    """Run IQ_Option.connect() in an isolated daemon thread with a hard caller timeout.
+
+    A timed-out worker keeps the global lock until the underlying call really
+    finishes. This prevents overlapping connect() calls against the same process
+    and makes retries fail fast while a previous socket handshake is still stuck.
+    """
+    timeout = float(timeout or IQ_CONNECT_TIMEOUT_SECONDS)
+    if not IQ_CONNECT_LOCK.acquire(timeout=min(0.25, timeout)):
+        raise TimeoutError("IQ_OPTION_CONNECT_BUSY: intento anterior todavía activo")
+
+    completed = threading.Event()
+    result = {"value": None, "error": None}
+
+    def connect_worker():
+        try:
+            result["value"] = candidate.connect()
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            completed.set()
+            IQ_CONNECT_LOCK.release()
+
+    threading.Thread(
+        target=connect_worker,
+        name="iq-option-connect",
+        daemon=True,
+    ).start()
+
+    if not completed.wait(timeout):
+        raise TimeoutError(
+            f"IQ_OPTION_CONNECT_TIMEOUT: connect() superó {timeout:.1f}s"
+        )
+    if result["error"] is not None:
+        raise result["error"]
+    return result["value"]
+
+
 def connect():
     """Conecta a IQ Option con reintentos indefinidos y backoff acotado.
 
@@ -1428,7 +1468,7 @@ def connect():
                 return {"underlying": []}
 
             candidate.get_digital_underlying_list_data = safe_digital_underlying_data
-            result = candidate.connect()
+            result = _connect_candidate_bounded(candidate)
             if not candidate.check_connect():
                 raise ConnectionError(
                     "IQ Option no confirmó la conexión" +
