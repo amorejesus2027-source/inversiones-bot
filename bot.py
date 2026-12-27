@@ -798,6 +798,20 @@ def _extract_betinfo_profit(response, order_id):
             item = data
         if not isinstance(item, dict):
             return None
+
+        # La clave del diccionario no basta: exigir también el ID interno
+        # del registro devuelto por el broker. Ante un campo ausente,
+        # malformado o distinto, no se atribuye ningún resultado a la orden.
+        returned_id = item.get("id")
+        if returned_id is None or isinstance(returned_id, bool):
+            return None
+        if str(returned_id).strip() != str(order_id).strip():
+            logging.error(
+                "BETINFO_ID_MISMATCH | solicitado=%s | recibido=%s | se conserva pendiente",
+                order_id, returned_id
+            )
+            return None
+
         win_state = str(item.get("win", item.get("status", ""))).strip().lower()
         if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
             return None
