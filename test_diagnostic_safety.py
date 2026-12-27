@@ -24,6 +24,24 @@ class DiagnosticSafetyTests(unittest.TestCase):
         self.assertIn('iq.api.get_options_v2(10, "binary,turbo")', SOURCE)
         self.assertIn('time.monotonic() + 15.0', SOURCE)
 
+    def test_connection_and_practice_selection_are_bounded(self):
+        self.assertIn("socket.setdefaulttimeout(10.0)", SOURCE)
+        self.assertIn("connect_done.wait(20.0)", SOURCE)
+        self.assertIn("iq.change_balance(\"PRACTICE\")", SOURCE)
+
+    def test_diagnostic_has_no_database_or_order_path(self):
+        tree = ast.parse(SOURCE)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+        self.assertTrue({"psycopg2", "sqlalchemy", "sqlite3"}.isdisjoint(imported))
+        forbidden = {"buy", "buy_multi", "buy_digital_spot", "buy_order"}
+        called = {node.func.attr for node in ast.walk(tree)
+                  if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        self.assertTrue(forbidden.isdisjoint(called))
     def test_sensitive_fields_are_redacted(self):
         redact_node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "redact")
         namespace = {"SENSITIVE_KEY": __import__("re").compile(
