@@ -766,26 +766,37 @@ def count_pending_trades():
 
 
 def _extract_betinfo_profit(response, order_id):
-    """Extrae P&L neto solo de una respuesta terminal y reconocida del broker."""
-    if not isinstance(response, (tuple, list)) or len(response) < 2:
-        return None
-    successful, payload = response[0], response[1]
-    if successful is not True or not isinstance(payload, dict):
+    """Extrae P&L neto de formatos conocidos de betinfo, solo si son terminales.
+
+    Los forks de iqoptionapi han entregado tanto (success, payload) como el
+    payload directamente. Se acepta únicamente el registro cuyo ID coincide;
+    una respuesta vacía, parcial o con estado desconocido queda pendiente.
+    """
+    payload = response
+    if isinstance(response, (tuple, list)):
+        if len(response) < 2 or response[0] is not True:
+            return None
+        payload = response[1]
+    if not isinstance(payload, dict):
         return None
     try:
-        result = payload.get("result") or {}
-        data = result.get("data") or {}
+        result = payload.get("result") or payload
+        data = result.get("data") or result
+        if not isinstance(data, dict):
+            return None
         item = data.get(str(order_id)) or data.get(int(order_id))
+        if item is None and str(data.get("id", "")) == str(order_id):
+            item = data
         if not isinstance(item, dict):
             return None
-        win_state = str(item.get("win", "")).strip().lower()
+        win_state = str(item.get("win", item.get("status", ""))).strip().lower()
         if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
             return None
         profit = float(item["profit"])
-        deposit = float(item["deposit"])
+        deposit = float(item.get("deposit", 0) or 0)
         net = profit - deposit
         return net if math.isfinite(net) else None
-    except (KeyError, TypeError, ValueError, OverflowError):
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return None
 
 
@@ -974,10 +985,17 @@ def settle_pending_trades():
                     cur.execute(
                         """UPDATE trade_history
                            SET outcome=%s, result_profit=%s, closed_at=%s
-                           WHERE iq_order_id=%s AND outcome IS NULL""",
-                        (outcome, profit, closed_at, str(order_id)),
+                           WHERE id=%s AND iq_order_id=%s AND outcome IS NULL""",
+                        (outcome, profit, closed_at, int(trade["row_id"]), str(order_id)),
                     )
+                updated_rows = cur.rowcount
                 settle_conn.commit()
+                if updated_rows != 1:
+                    logging.warning(
+                        "LIQUIDACION_NO_ACTUALIZADA | fila=%s | id=%s | filas=%s",
+                        trade.get("row_id"), order_id, updated_rows
+                    )
+                    continue
                 # La etiqueta IA solo se crea después de confirmar la liquidación del broker.
                 if settle_ai_sample(settle_conn, order_id, outcome, profit):
                     ai_report = train_from_settled(settle_conn)
