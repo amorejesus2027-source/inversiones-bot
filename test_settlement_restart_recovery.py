@@ -6,6 +6,7 @@ Railway service, or trading account is accessed.
 import ast
 import datetime as dt
 import logging
+import math
 import pathlib
 import time
 import unittest
@@ -132,6 +133,7 @@ def make_settlement(db, broker_response):
         "timedelta": dt.timedelta,
         "os": __import__("os"),
         "logging": logging,
+        "math": math,
         "RESULT_CHECK_INTERVAL": 0,
         "LAST_RESULT_CHECK": 0,
         "LAST_SETTLEMENT_ROW_ID": 0,
