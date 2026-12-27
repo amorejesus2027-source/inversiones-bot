@@ -16,6 +16,10 @@ jobs:
           python-version: "3.11"
       - name: Install test dependency
         run: python -m pip install --upgrade pip pandas
+      - name: Run betinfo parser tests
+        run: python -m unittest -v test_betinfo_parser.py
+      - name: Run bounded timeout simulations
+        run: python -m unittest -v test_betinfo_timeout.py
       - name: Run settlement recovery tests
         run: python -m unittest -v test_settlement_recovery.py
       - name: Run existing strategy guard tests
