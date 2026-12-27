@@ -1,0 +1,38 @@
+IQ OPTION GBPUSD-OTC — v3.2.5 HOTFIX DE LIQUIDACIÓN Y RIESGO SUAVE DE REBOTE
+
+INSTALACIÓN LIMPIA
+1. Detén el worker actual desde Railway si está reiniciándose continuamente.
+2. En la MISMA rama conectada a Railway, reemplaza los archivos de la raíz del repositorio por TODOS los archivos de este ZIP.
+3. Verifica que bot.py y evolution.py estén juntos en la raíz (no dentro de una carpeta adicional).
+4. Confirma que evolution.py contiene init_evolution, active_config, record_features y run_evolution.
+5. Haz un único commit con todos los archivos y despliega esa misma rama.
+6. Mantén el Start Command: python bot.py.
+7. No cambies las variables existentes ni compartas secretos.
+
+DIAGNÓSTICO
+- El ZIP incluye railway_preflight.py. Antes de desplegar, puede ejecutarse con: python railway_preflight.py
+- Debe mostrar DEPLOY_PREFLIGHT_OK y la ruta /app/evolution.py en Railway si se ejecuta en ese entorno.
+- Después, los logs deben mostrar el arranque del worker. La conexión IQ Option puede seguir reintentando si el servicio externo no responde.
+
+CONFIGURACIÓN CONSERVADA
+- GBPUSD-OTC exclusivamente; PRACTICE; importe fijo 500; expiración 1 minuto; máximo una operación por minuto.
+- No se modifican credenciales ni se garantiza conexión externa.
+- La evaluación evolutiva registra propuestas; no activa automáticamente cambios experimentales.
+
+IMPORTANTE
+No copies solamente bot.py. Despliega el conjunto completo de archivos de la misma versión.
+
+
+CAMBIOS v3.2.5
+- El parser de betinfo acepta los dos envoltorios conocidos: (success, payload) y payload directo.
+- El estado terminal explícito del broker manda: `loose`/`lose`/`loss` => pérdida del depósito; `equal`/`draw` => 0; `win` => payout menos depósito.
+- Evita el falso WIN producido al calcular payout menos depósito cuando el broker informa `loose`.
+- Las respuestas parciales/desconocidas o sin ID coincidente permanecen pendientes y no entrenan la IA.
+- Añade penalización gradual y no bloqueante ante una vela contraria previa amplia, junto con el ajuste existente por recorrido a soporte/resistencia.
+- No añade filtros duros ni cambia importe, expiración, par o frecuencia.
+- Los registros antiguos no se reescriben automáticamente. El SQL de corrección de la orden 14576823497 requiere revisión y ejecución manual.
+
+VALIDACIÓN REALIZADA EN EL PAQUETE
+- 13 pruebas unitarias: OK.
+- Compilación de módulos Python: OK.
+- No se pudo verificar una liquidación real contra IQ Option desde este entorno; confirma los logs en PRACTICE después del despliegue.
