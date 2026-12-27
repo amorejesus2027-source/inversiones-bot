@@ -2,9 +2,11 @@
 
 Evalúa exclusivamente velas M1 cerradas y selecciona entre varias lógicas:
 1) IMPULSO: continuidad con cuerpo dominante y presión reciente.
-2) RETROCESO: tendencia previa, pausa/corrección y vela de reanudación.
-3) RECHAZO_ZONA: rechazo confirmado en soporte/resistencia reciente.
-4) RUPTURA: cierre claro fuera del rango de las velas previas.
+2) PRESION_5_VELAS: mayoría direccional y continuidad en las últimas velas.
+3) RETROCESO: tendencia previa, pausa/corrección y vela de reanudación.
+4) RECHAZO_ZONA: rechazo confirmado en soporte/resistencia reciente.
+5) BARRIDO_Y_RECUPERACION: falsa ruptura con recuperación del nivel.
+6) RUPTURA: cierre claro fuera del rango de las velas previas.
 
 No usa indicadores clásicos ni datos de la vela en formación. Si dos lógicas
 fuertes discrepan, o ninguna supera los umbrales, no emite señal.
@@ -18,9 +20,9 @@ El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 from statistics import median
 
 MIN_CANDLES = 30
-DEFAULT_MIN_SCORE = 56.0
-DEFAULT_MIN_MARGIN = 7.0
-DEFAULT_MIN_BODY_RATIO = 0.36
+DEFAULT_MIN_SCORE = 53.5
+DEFAULT_MIN_MARGIN = 5.0
+DEFAULT_MIN_BODY_RATIO = 0.28
 DEFAULT_ZONE_LOOKBACK = 60
 DEFAULT_CONTEXT_SHORT = 20
 DEFAULT_CONTEXT_LONG = 50
@@ -29,8 +31,11 @@ DEFAULT_CONTEXT_LONG = 50
 def _num(row, key):
     try:
         value = float(row[key])
-        return value if value == value else 0.0
-    except (KeyError, TypeError, ValueError):
+        # Reject NaN and infinities instead of allowing them into candle math.
+        if value != value or value in (float("inf"), float("-inf")):
+            return 0.0
+        return value
+    except (KeyError, TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -121,7 +126,38 @@ def _evaluate(candles, config):
         candidates.append(_candidate("IMPULSO", "call" if trend_dir > 0 else "put", score,
                                       "Vela cerrada amplia a favor de la presión reciente."))
 
-    # 2) RETROCESO: impulso de fondo, pequeña corrección y reanudación confirmada.
+    # 2) PRESION_5_VELAS: detecta continuidad cuando existe mayoría direccional
+    # aunque la última vela no sea excepcionalmente grande. Esto recupera
+    # oportunidades M1 que el filtro de impulso puro dejaba fuera.
+    last5 = candles[-5:]
+    last3 = candles[-3:]
+    bullish5 = sum(x["direction"] > 0 for x in last5)
+    bearish5 = sum(x["direction"] < 0 for x in last5)
+    bullish3 = sum(x["direction"] > 0 for x in last3)
+    bearish3 = sum(x["direction"] < 0 for x in last3)
+    pressure_dir = 1 if bullish5 >= 4 and bullish3 >= 2 else (
+        -1 if bearish5 >= 4 and bearish3 >= 2 else 0
+    )
+    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.28:
+        pressure_count = bullish5 if pressure_dir > 0 else bearish5
+        aligned_context = ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10
+        opposing_strong_context = (
+            ctx20["direction"] == -pressure_dir
+            and ctx50["direction"] == -pressure_dir
+            and ctx20["efficiency"] >= 0.16
+            and ctx50["efficiency"] >= 0.12
+        )
+        if aligned_context and not opposing_strong_context:
+            score = 37.0 + pressure_count * 3.0 + last["body_ratio"] * 10.0
+            score += min(5.0, ctx20["efficiency"] * 20.0)
+            candidates.append(_candidate(
+                "PRESION_5_VELAS",
+                "call" if pressure_dir > 0 else "put",
+                score,
+                "Mayoría de 4/5 velas y continuidad en la secuencia reciente de 3 velas."
+            ))
+
+    # 3) RETROCESO: impulso de fondo, pequeña corrección y reanudación confirmada.
     prior_dir = ctx20["direction"] if ctx20["direction"] else ctx50["direction"]
     counter = [x for x in prior3 if x["direction"] == -prior_dir]
     prev_body_median = median([x["body"] for x in prior5]) if prior5 else 0.0
@@ -135,7 +171,7 @@ def _evaluate(candles, config):
         candidates.append(_candidate("RETROCESO_Y_REANUDACION", "call" if prior_dir > 0 else "put", score,
                                       "La tendencia previa se reanuda después de una pausa/corrección."))
 
-    # 3) RECHAZO_ZONA: mecha dominante en nivel reciente y cierre alejándose de la zona.
+    # 4) RECHAZO_ZONA: mecha dominante en nivel reciente y cierre alejándose de la zona.
     support, resistance, typical = _zone_levels(candles, int(config.get("zone_lookback", DEFAULT_ZONE_LOOKBACK)))
     tolerance = typical * float(config.get("zone_tolerance_factor", 0.35)) if typical else 0.0
     near_support = support is not None and last["low"] <= support + tolerance and last["close"] > support
@@ -149,7 +185,7 @@ def _evaluate(candles, config):
         candidates.append(_candidate("RECHAZO_EN_RESISTENCIA", "put", score,
                                       "Mecha superior y cierre bajista cerca de la resistencia reciente."))
 
-    # 4) BARRIDO Y RECUPERACION: rompe un extremo reciente y vuelve a cerrar
+    # 5) BARRIDO Y RECUPERACION: rompe un extremo reciente y vuelve a cerrar
     # dentro del rango. La señal exige rechazo visible y no usa la vela abierta.
     sweep_window = candles[-21:-1]
     if len(sweep_window) >= 15:
@@ -171,7 +207,7 @@ def _evaluate(candles, config):
             candidates.append(_candidate("BARRIDO_Y_RECHAZO_PUT", "put", score,
                                           "Barrió el máximo reciente y cerró debajo con rechazo bajista."))
 
-    # 5) RUPTURA: cierre fuera del máximo/mínimo de las 20 velas anteriores.
+    # 6) RUPTURA: cierre fuera del máximo/mínimo de las 20 velas anteriores.
     breakout_window = candles[-21:-1]
     if len(breakout_window) >= 15:
         prior_high = max(x["high"] for x in breakout_window)
@@ -233,11 +269,94 @@ def _evaluate(candles, config):
     return candidates, details
 
 
+
+def _ema(values, period):
+    if not values:
+        return 0.0
+    alpha = 2.0 / (period + 1.0)
+    value = float(values[0])
+    for item in values[1:]:
+        value = alpha * float(item) + (1.0 - alpha) * value
+    return value
+
+
+def _full_market_diagnostics(candles):
+    """Indicadores descriptivos sobre velas M1 cerradas; no cambian el score."""
+    closes = [x["close"] for x in candles]
+    trs = []
+    for i, candle in enumerate(candles):
+        prev_close = closes[i - 1] if i else candle["close"]
+        trs.append(max(candle["high"] - candle["low"],
+                       abs(candle["high"] - prev_close),
+                       abs(candle["low"] - prev_close)))
+    changes = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    gains = [max(0.0, x) for x in changes[-14:]]
+    losses = [max(0.0, -x) for x in changes[-14:]]
+    avg_gain = sum(gains) / max(1, len(gains))
+    avg_loss = sum(losses) / max(1, len(losses))
+    rsi = 100.0 if avg_loss == 0 and avg_gain > 0 else (
+        50.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss))
+    ema9, ema21, ema50 = (_ema(closes[-max(period * 3, period):], period)
+                          for period in (9, 21, 50))
+    macd_fast = _ema(closes[-78:], 12)
+    macd_slow = _ema(closes[-78:], 26)
+    macd = macd_fast - macd_slow
+    atr14 = sum(trs[-14:]) / max(1, len(trs[-14:]))
+    last = candles[-1]
+
+    def aggregate_context(size):
+        # Agrega bloques completos M1 en velas sintéticas; no consulta feeds externos.
+        source = candles[-(size * 12):]
+        groups = []
+        usable = len(source) - (len(source) % size)
+        source = source[-usable:] if usable else []
+        for start in range(0, len(source), size):
+            block = source[start:start + size]
+            if len(block) != size:
+                continue
+            groups.append({"open": block[0]["open"], "close": block[-1]["close"],
+                           "high": max(x["high"] for x in block),
+                           "low": min(x["low"] for x in block)})
+        recent = groups[-6:]
+        up = sum(x["close"] > x["open"] for x in recent)
+        down = sum(x["close"] < x["open"] for x in recent)
+        direction = "ALCISTA" if up > down else ("BAJISTA" if down > up else "NEUTRAL")
+        return {"direction": direction, "bullish": up, "bearish": down,
+                "bars": len(recent), "high": max((x["high"] for x in recent), default=0.0),
+                "low": min((x["low"] for x in recent), default=0.0)}
+
+    recent10 = candles[-10:]
+    recent20 = candles[-20:]
+    last3 = candles[-3:]
+    prior20 = candles[-21:-1]
+    recent_high = max(x["high"] for x in prior20) if prior20 else last["high"]
+    recent_low = min(x["low"] for x in prior20) if prior20 else last["low"]
+    return {
+        "market_report": {
+            "data_source": "OHLC IQ OPTION M1; velas cerradas; M5/M15 sintéticas agregadas desde M1",
+            "last_3_directions": ["ALCISTA" if x["direction"] > 0 else ("BAJISTA" if x["direction"] < 0 else "DOJI") for x in last3],
+            "last_10_counts": {"bullish": sum(x["direction"] > 0 for x in recent10), "bearish": sum(x["direction"] < 0 for x in recent10), "doji": sum(x["direction"] == 0 for x in recent10)},
+            "last_20_counts": {"bullish": sum(x["direction"] > 0 for x in recent20), "bearish": sum(x["direction"] < 0 for x in recent20), "doji": sum(x["direction"] == 0 for x in recent20)},
+            "ema_9": round(ema9, 8), "ema_21": round(ema21, 8), "ema_50": round(ema50, 8),
+            "ema_alignment": "ALCISTA" if ema9 > ema21 > ema50 else ("BAJISTA" if ema9 < ema21 < ema50 else "MIXTA"),
+            "rsi_14": round(rsi, 2), "macd_12_26": round(macd, 8), "atr_14": round(atr14, 8),
+            "m5_synthetic": aggregate_context(5), "m15_synthetic": aggregate_context(15),
+            "recent_20_high": recent_high, "recent_20_low": recent_low,
+            "breakout_up": bool(last["close"] > recent_high), "breakout_down": bool(last["close"] < recent_low),
+            "last_candle": {"open": last["open"], "high": last["high"], "low": last["low"], "close": last["close"],
+                            "range": last["range"], "body": last["body"], "body_ratio_pct": round(last["body_ratio"] * 100, 2),
+                            "upper_wick_pct": round(last["upper_ratio"] * 100, 2), "lower_wick_pct": round(last["lower_ratio"] * 100, 2)},
+        }
+    }
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
     min_margin = float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN))
     min_body = float(config.get("adaptive_min_body_ratio", DEFAULT_MIN_BODY_RATIO))
+    # evolution.py may propose a minimum force from settled broker trades.
+    # It only takes effect after that version is explicitly made active in DB.
+    min_force_pct = float(config.get("min_force_pct", 0.0) or 0.0)
     result = {
         "signal": None, "force_pct": 0.0, "confidence": 0.0,
         "strategy": "ADAPTATIVA OHLC M1", "selected_logic": None,
@@ -255,6 +374,7 @@ def _analyze(df, config=None):
     except Exception as exc:
         result["reasons"].append(f"No se pudieron leer las velas OHLC: {exc}")
         return result
+    result.update(_full_market_diagnostics(candles))
     if any(x["range"] <= 0 for x in candles[-11:]):
         result["reasons"].append("Hay velas recientes sin rango válido; no se genera señal.")
         return result
@@ -288,6 +408,39 @@ def _analyze(df, config=None):
 
     candidates, details = _evaluate(candles, config)
     result.update(details)
+
+    # Los indicadores y contextos sintéticos participan como ajustes suaves,
+    # nunca como órdenes independientes ni filtros absolutos.
+    market = result.get("market_report", {})
+    for candidate in candidates:
+        side = candidate["direction"]
+        expected = "ALCISTA" if side == "call" else "BAJISTA"
+        adjustment = 0.0
+        ema_alignment = market.get("ema_alignment")
+        if ema_alignment == expected:
+            adjustment += 2.0
+        elif ema_alignment in ("ALCISTA", "BAJISTA"):
+            adjustment -= 2.0
+        for key in ("m5_synthetic", "m15_synthetic"):
+            trend = market.get(key, {}).get("direction")
+            if trend == expected:
+                adjustment += 1.5
+            elif trend in ("ALCISTA", "BAJISTA"):
+                adjustment -= 1.5
+        rsi = float(market.get("rsi_14", 50.0))
+        if side == "call" and rsi >= 75.0:
+            adjustment -= 2.0
+        elif side == "put" and rsi <= 25.0:
+            adjustment -= 2.0
+        macd = float(market.get("macd_12_26", 0.0))
+        if (side == "call" and macd > 0) or (side == "put" and macd < 0):
+            adjustment += 1.0
+        elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
+            adjustment -= 1.0
+        adjustment = max(-8.0, min(8.0, adjustment))
+        candidate["pre_technical_score"] = candidate["score"]
+        candidate["technical_adjustment"] = round(adjustment, 2)
+        candidate["score"] = round(max(0.0, min(100.0, candidate["score"] + adjustment)), 1)
 
     # Ajuste suave por recorrido disponible hasta la zona contraria.
     # No bloquea señales: reduce gradualmente la puntuación cuando el precio
@@ -381,6 +534,11 @@ def _analyze(df, config=None):
 
     if best["score"] < min_score:
         result["reasons"].append(f"Mejor lógica {best['logic']} obtuvo {best['score']:.1f}; mínimo {min_score:.1f}.")
+        return result
+    if min_force_pct > 0 and best["score"] < min_force_pct:
+        result["reasons"].append(
+            f"Fuerza {best['score']:.1f} inferior al mínimo evolutivo aprobado {min_force_pct:.1f}."
+        )
         return result
     if opposite and margin < min_margin:
         result["reasons"].append(f"Hay conflicto entre lógicas CALL/PUT; diferencia {margin:.1f}, mínimo {min_margin:.1f}.")

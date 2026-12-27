@@ -1,0 +1,42 @@
+BOT GBPUSD-OTC M1 — ANALISIS COMPLETO Y ADAPTATIVO
+
+Archivos Python incluidos:
+- bot.py
+- strategy.py
+- learning.py
+- evolution.py
+- candle_memory.py
+- ai_model.py
+
+Configuración operativa protegida en bot.py:
+- Cuenta PRACTICE
+- Par GBPUSD-OTC exclusivamente
+- Importe fijo 500
+- Expiración 1 minuto
+- Máximo una orden por minuto
+- Sin martingala
+
+Análisis incorporado:
+- Velas M1 cerradas y secuencias 3/5/10/20/50.
+- Tendencia y eficiencia de movimiento.
+- Soportes, resistencias, distancia a zonas y rupturas.
+- Retroceso, rechazo, barridos y reanudación.
+- EMA 9/21/50, RSI 14, MACD 12/26 y ATR 14.
+- Contexto M5/M15 sintético agregado desde velas M1 (no son feeds independientes).
+- Ajustes técnicos suaves en la puntuación; no son probabilidades.
+- Informe JSON completo en los logs de Railway con la etiqueta INFORME_ANALISIS_COMPLETO.
+- Informe resumido por Telegram en cada ciclo, incluso sin señal o sin datos.
+
+Aprendizaje/evolución:
+- El aprendizaje sombra y el registro de resultados continúan.
+- evolution.py crea propuestas inactivas; NO activa automáticamente parámetros nuevos.
+- Las propuestas requieren revisión/aprobación explícita para evitar cambiar la estrategia sin validación.
+- Los indicadores y la puntuación son heurísticos; no garantizan resultados.
+
+Despliegue:
+1. Reemplazar los seis archivos en el repositorio manteniendo exactamente esos nombres.
+2. Conservar las variables de conexión existentes (IQ_EMAIL, IQ_PASSWORD, DATABASE_URL, etc.).
+3. No cambiar la cuenta a REAL ni modificar el importe/expiración/límite.
+4. Revisar Railway logs buscando INFORME_ANALISIS_COMPLETO.
+
+Nota: los requisitos y el comando de inicio existentes del proyecto se mantienen; no se ha alterado requirements.txt ni Procfile.

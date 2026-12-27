@@ -2,6 +2,7 @@ import time
 import os
 import logging
 import math
+import json
 import queue
 import threading
 from decimal import Decimal
@@ -1685,11 +1686,9 @@ def candle_time(row):
 def send_pair_analysis(pair, df, resultado, diagnostico=None):
     """Envía análisis de contexto M1 multiescala y detalle de las últimas diez velas cerradas."""
     if df is None or df.empty:
-        tg(
-            f"📊 ANÁLISIS M1 | {pair}\n"
-            "No se recibieron velas cerradas de IQ Option."
-        )
-        logging.warning("%s: informe sin velas enviado a la cola.", pair)
+        reason = "No se recibieron velas cerradas de IQ Option."
+        tg(f"📊 ANÁLISIS M1 | {pair}\n{reason}")
+        logging.warning("INFORME_ANALISIS_COMPLETO | par=%s | resultado=SIN_DATOS | diagnostico=%s", pair, json.dumps(diagnostico or {"reasons": [reason]}, ensure_ascii=False, default=str))
         return
 
     last = df.iloc[-1]
@@ -1745,6 +1744,17 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
                     for item in candidates[:4]
                 )
 
+    market = (diagnostico or {}).get("market_report", {})
+    m5 = market.get("m5_synthetic", {})
+    m15 = market.get("m15_synthetic", {})
+    market_text = (
+        "\n📐 CONTEXTO TÉCNICO\n"
+        f"EMA 9/21/50: {market.get('ema_9', 0):.6f} / {market.get('ema_21', 0):.6f} / {market.get('ema_50', 0):.6f} ({market.get('ema_alignment', 'N/D')})\n"
+        f"RSI 14: {market.get('rsi_14', 0):.1f} | MACD 12/26: {market.get('macd_12_26', 0):.8f} | ATR 14: {market.get('atr_14', 0):.8f}\n"
+        f"M5 sintético: {m5.get('direction', 'N/D')} ({m5.get('bullish', 0)} alcistas/{m5.get('bearish', 0)} bajistas)\n"
+        f"M15 sintético: {m15.get('direction', 'N/D')} ({m15.get('bullish', 0)} alcistas/{m15.get('bearish', 0)} bajistas)\n"
+    ) if market else ""
+
     message = (
         f"📊 ANÁLISIS M1 | {pair}\n"
         f"Vela más reciente: {candle_time(last)} (hora Colombia)\n"
@@ -1765,12 +1775,19 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + f"Rango: {m['range']:.8f}\n"
         + f"Cuerpo: {m['body']:.8f}\n"
         + f"Mecha superior: {m['upper']:.8f}\n"
-        + f"Mecha inferior: {m['lower']:.8f}\n\n"
+        + f"Mecha inferior: {m['lower']:.8f}\n"
+        + market_text + "\n"
         + signal_text
     )
 
     tg(message)
-    logging.info("%s: análisis M1 enviado a Telegram.", pair)
+    report = diagnostico or {}
+    logging.info(
+        "INFORME_ANALISIS_COMPLETO | par=%s | resultado=%s | vela=%s | diagnostico=%s",
+        pair, (resultado[0].upper() if resultado else "SIN_ENTRADA"),
+        candle_time(last), json.dumps(report, ensure_ascii=False, default=str, separators=(",", ":"))
+    )
+    logging.info("%s: informe completo M1 enviado a Telegram/registro.", pair)
 
 
 
@@ -1872,7 +1889,7 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis exclusivo de GBPUSD-OTC (si está abierto) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC (impulso/retroceso/rechazo/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | aprendizaje evolutivo=%s.",
+        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
@@ -1888,8 +1905,15 @@ def run():
                 LAST_EVOLUTION_CHECK = time.time()
                 report = run_evolution(db_conn, min_samples=EVOLUTION_MIN_SAMPLES)
                 logging.info("EVOLUCIÓN | %s", report)
-                if report.get("status") == "UPDATED":
-                    tg("🧬 EVOLUCIÓN APROBADA EN PRACTICE\n" + str(report.get("changes", {})))
+                # La versión instalada de evolution.py crea propuestas inactivas.
+                # Informamos al usuario, pero no activamos parámetros sin revisión.
+                if report.get("status") == "PROPOSAL_ONLY":
+                    tg(
+                        "🧬 PROPUESTA DE EVOLUCIÓN GUARDADA\n"
+                        "No modifica la estrategia activa hasta aprobar la versión en PostgreSQL.\n"
+                        f"Versión: {report.get('version', 'N/D')}\n"
+                        f"Cambios: {report.get('changes', {})}"
+                    )
             # No se consulta get_server_timestamp aquí: algunos forks de iqoptionapi
             # pueden dejar esa llamada esperando y congelar el bucle principal.
             # Railway mantiene el reloj del contenedor sincronizado por UTC.
@@ -1946,10 +1970,10 @@ def run():
                     try:
                         df = get_df(pair, now)
                         if df is None or len(df) < 50:
-                            logging.warning(
-                                "%s: se requieren 50 velas M1 cerradas para contexto multiescala (recibidas=%s).",
-                                pair, 0 if df is None else len(df)
-                            )
+                            received = 0 if df is None else len(df)
+                            reason = f"Se requieren 50 velas M1 cerradas para contexto multiescala; recibidas: {received}."
+                            logging.warning("%s: %s", pair, reason)
+                            send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 50})
                             continue
 
                         save_candles(pair, df)
