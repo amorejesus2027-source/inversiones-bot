@@ -5,7 +5,7 @@ import math
 import queue
 import threading
 from decimal import Decimal
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -67,8 +67,8 @@ if _env_amount is not None:
         if float(_env_amount) != BASE_AMOUNT:
             logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 500.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 333.")
-EXPIRATION = 3
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 500.")
+EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
@@ -113,7 +113,7 @@ LAST_RESULT_CHECK = 0.0
 # Cursor de rotación en memoria: evita consultar siempre las mismas órdenes antiguas.
 LAST_SETTLEMENT_ROW_ID = 0
 BETINFO_TIMEOUT_SECONDS = max(3.0, float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
-MAX_SETTLEMENTS_PER_PASS = max(1, int(os.getenv("MAX_SETTLEMENTS_PER_PASS", "10")))
+MAX_SETTLEMENTS_PER_PASS = max(2, int(os.getenv("MAX_SETTLEMENTS_PER_PASS", "4")))
 LAST_EVOLUTION_CHECK = 0.0
 EVOLUTION_ENABLED = os.getenv("EVOLUTION_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 EVOLUTION_INTERVAL = max(300, int(os.getenv("EVOLUTION_INTERVAL", "900")))
@@ -864,16 +864,32 @@ def settle_pending_trades():
         )
         settle_conn.autocommit = False
         with settle_conn.cursor() as cur:
-            # Rotación por PK: al terminar el último ID, vuelve al principio.
-            # No depende de ALTER TABLE ni cambia el estado de las operaciones.
+            # Prioriza órdenes recientes ya vencidas para que no esperen detrás
+            # de cientos de registros antiguos sin respuesta. Reserva un cupo
+            # por ciclo para rotar el backlog antiguo sin borrarlo ni etiquetarlo.
+            recent_limit = max(1, MAX_SETTLEMENTS_PER_PASS - 1)
             cur.execute(
-                """SELECT id, iq_order_id, pair, created_at
-                   FROM trade_history
-                   WHERE status='accepted' AND outcome IS NULL
-                     AND iq_order_id IS NOT NULL
-                   ORDER BY CASE WHEN id > %s THEN 0 ELSE 1 END, id ASC
-                   LIMIT %s""",
-                (LAST_SETTLEMENT_ROW_ID, MAX_SETTLEMENTS_PER_PASS)
+                """WITH recent AS (
+                       SELECT id, iq_order_id, pair, created_at, 0 AS priority
+                       FROM trade_history
+                       WHERE status='accepted' AND outcome IS NULL
+                         AND iq_order_id IS NOT NULL
+                         AND created_at >= NOW() - INTERVAL '1 hour'
+                       ORDER BY created_at DESC
+                       LIMIT %s
+                   ), stale AS (
+                       SELECT id, iq_order_id, pair, created_at, 1 AS priority
+                       FROM trade_history
+                       WHERE status='accepted' AND outcome IS NULL
+                         AND iq_order_id IS NOT NULL
+                         AND created_at < NOW() - INTERVAL '1 hour'
+                       ORDER BY CASE WHEN id > %s THEN 0 ELSE 1 END, id ASC
+                       LIMIT 1
+                   )
+                   SELECT id, iq_order_id, pair, created_at
+                   FROM (SELECT * FROM recent UNION ALL SELECT * FROM stale) batch
+                   ORDER BY priority ASC, created_at DESC""",
+                (recent_limit, LAST_SETTLEMENT_ROW_ID)
             )
             pending = [
                 {"row_id": row[0], "order_id": row[1], "pair": row[2], "created_at": row[3]}
@@ -904,7 +920,8 @@ def settle_pending_trades():
             order_id = trade.get("order_id")
             # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
             # revisará otro lote y eventualmente volverá a intentar esta orden.
-            LAST_SETTLEMENT_ROW_ID = int(trade.get("row_id") or LAST_SETTLEMENT_ROW_ID)
+            if trade.get("created_at") is not None and trade["created_at"] < datetime.now(timezone.utc) - timedelta(hours=1):
+                LAST_SETTLEMENT_ROW_ID = int(trade.get("row_id") or LAST_SETTLEMENT_ROW_ID)
             if order_id is None:
                 logging.warning("LIQUIDACION_SIN_ID | fila=%s", trade.get("row_id"))
                 continue
