@@ -283,6 +283,7 @@ def _analyze(df, config=None):
         # Un nivel ya superado no se considera obstáculo delante del precio.
         room = resistance_distance if direction == "call" else support_distance
         zone_penalty = 0.0
+        room_in_ranges = None
         if typical > 0 and room is not None and float(room) >= 0:
             room_in_ranges = float(room) / typical
             if room_in_ranges < 0.25:
@@ -293,6 +294,21 @@ def _analyze(df, config=None):
                 zone_penalty = 3.0
             elif room_in_ranges < 1.00:
                 zone_penalty = 1.0
+
+        # Riesgo de rebote tras una vela contraria relativamente amplia.
+        # Es una penalización gradual, nunca un bloqueo: conserva señales
+        # de continuación cuando el impulso posterior es suficientemente fuerte.
+        previous = candles[-2]
+        opposite_previous = (direction == "put" and previous["direction"] > 0) or (
+            direction == "call" and previous["direction"] < 0
+        )
+        rebound_ratio = (previous["body"] / typical) if typical > 0 and opposite_previous else 0.0
+        rebound_penalty = 0.0
+        if rebound_ratio >= 0.70:
+            rebound_penalty = min(4.0, (rebound_ratio - 0.70) * 5.0 + 1.0)
+        rebound_factor = max(0.0, min(1.5, float(config.get("rebound_risk_penalty_factor", 1.0))))
+        rebound_penalty *= rebound_factor
+
         opposing_context = (
             direction == "call"
             and details.get("context_20_direction") == "BAJISTA"
@@ -303,9 +319,11 @@ def _analyze(df, config=None):
             and details.get("context_50_direction") == "ALCISTA"
         )
         context_penalty = trend_penalty if opposing_context else 0.0
-        total_penalty = (zone_penalty * room_factor) + context_penalty
+        total_penalty = (zone_penalty * room_factor) + context_penalty + rebound_penalty
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
+        candidate["rebound_risk_penalty"] = round(rebound_penalty, 2)
+        candidate["previous_counter_candle_ratio"] = round(rebound_ratio, 3)
         candidate["countertrend_penalty"] = round(context_penalty, 2)
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
 
@@ -313,6 +331,8 @@ def _analyze(df, config=None):
         best_diag = max(candidates, key=lambda x: x["score"])
         result.update({
             "zone_room_penalty": best_diag.get("zone_room_penalty", 0.0),
+            "rebound_risk_penalty": best_diag.get("rebound_risk_penalty", 0.0),
+            "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
             "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
             "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
             "available_room_ranges": round(
