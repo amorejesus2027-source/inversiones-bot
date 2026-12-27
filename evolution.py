@@ -69,7 +69,9 @@ def record_features(conn, pair, epoch, direction, diag):
              "context_ready","context_20_direction","context_50_direction",
              "context_20_efficiency","context_50_efficiency","context_20_bull_bear",
              "context_50_bull_bear","context_20_high","context_20_low",
-             "context_50_high","context_50_low")
+             "context_50_high","context_50_low", "zone_room_penalty",
+             "countertrend_penalty", "score_before_context_adjustment",
+             "available_room_ranges")
     feat={k:diag.get(k) for k in allowed if k in diag}
     try:
         with conn.cursor() as cur:
@@ -108,9 +110,26 @@ def run_evolution(conn, min_samples=40):
                 FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
                 ORDER BY created_at DESC LIMIT 2000""")
             trades=cur.fetchall()
+            # Panel automático de evaluación por estrategia y dirección. Es
+            # descriptivo: no activa ni bloquea estrategias con muestras pequeñas.
+            cur.execute("""SELECT pair, strategy, LOWER(execution_direction), COUNT(*) n,
+                COUNT(*) FILTER(WHERE outcome='win') wins,
+                COUNT(*) FILTER(WHERE outcome='loss') losses,
+                COALESCE(SUM(result_profit),0) pnl
+                FROM trade_history
+                WHERE status='accepted' AND outcome IN ('win','loss')
+                GROUP BY pair, strategy, LOWER(execution_direction)
+                ORDER BY COUNT(*) DESC""")
+            strategy_rows=cur.fetchall()
         for pair,side,n,wins,losses,pnl in groups:
             n=int(n); wins=int(wins); losses=int(losses); rate=wins/n
             details["groups"].append({"pair":pair,"direction":side,"n":n,"wins":wins,"losses":losses,"win_rate":round(rate*100,2),"pnl":float(pnl or 0),"wilson_lower":round(_wilson_lower(wins,n),4)})
+        details["strategy_direction_stats"] = [
+            {"pair":r[0], "strategy":r[1], "direction":r[2], "n":int(r[3]),
+             "wins":int(r[4]), "losses":int(r[5]),
+             "win_rate":round(100.0*int(r[4])/max(1,int(r[3])),2), "pnl":float(r[6] or 0)}
+            for r in strategy_rows
+        ]
         # Se cambia la exigencia de fuerza según resultados de operaciones reales
         # con fuerza registrada; se exige muestra y rentabilidad positiva.
         force_rows=[r for r in trades if r[2] is not None]
