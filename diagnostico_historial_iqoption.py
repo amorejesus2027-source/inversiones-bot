@@ -80,6 +80,14 @@ def main():
         return 1
 
     try:
+        selected_mode = iq.get_balance_mode()
+        if selected_mode != "PRACTICE":
+            print(
+                "Bloqueado: la cuenta activa no confirmó PRACTICE "
+                f"(modo informado: {selected_mode!r}). No se consultará historial."
+            )
+            return 1
+
         # The pinned iqoptionapi commit defines get_options_v2_data and sends
         # the get-options request, but has no websocket receiver that assigns
         # its response. That path therefore times out even when the socket works.
