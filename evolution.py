@@ -1,179 +1,380 @@
-"""Motor evolutivo conservador para IQ Option.
+"""Aprendizaje estadístico en sombra para el bot IQ Option.
 
-Separa datos reales del broker (trade_history) de señales sombra (learning_shadow).
-Solo usa operaciones aceptadas y liquidadas. Los candidatos se evalúan en orden
-cronológico con train/test; no modifica importe, cuenta ni expiración.
+Este módulo usa la conexión PostgreSQL que ya administra bot.py.
+No ejecuta órdenes, no cambia umbrales y no modifica strategy.py.
+Las señales simuladas se guardan en learning_shadow y se resuelven
+con la vela M1 siguiente a la vela de entrada.
 """
 from __future__ import annotations
-import json, logging, math
-from datetime import datetime, timezone
 
-DEFAULTS = {
-    "min_force_pct": 0.0, "min_directional_candles": 3,
-    "min_score": 0.18, "min_net_progress": 0.08,
-    "max_opposite_wick_ratio": 0.65, "min_last_body_ratio": 0.12,
-    "support_min_touches": 2, "support_tolerance_factor": 0.40,
-    "support_recent_bars": 5, "pair_policy": "all_open",
-    "allowed_hours_utc": list(range(24)), "max_trades_per_minute": 1,
-    "expiration_minutes": 1,
-}
-BOUNDS = {
-    "min_force_pct": (0.0, 95.0), "min_directional_candles": (2, 5),
-    "min_score": (0.08, 0.45), "min_net_progress": (0.02, 0.25),
-    "max_opposite_wick_ratio": (0.35, 0.85), "min_last_body_ratio": (0.05, 0.55),
-    "support_min_touches": (2, 5), "support_tolerance_factor": (0.20, 0.80),
-    "support_recent_bars": (2, 8), "max_trades_per_minute": (1, 1),
-    "expiration_minutes": (1, 1),
-}
+import logging
+from typing import Any
+
+import pandas as pd
 
 
-def init_evolution(conn):
-    sql = [
-      """CREATE TABLE IF NOT EXISTS evolution_config (id BIGSERIAL PRIMARY KEY, version INTEGER NOT NULL, config JSONB NOT NULL, source TEXT NOT NULL, metrics JSONB NOT NULL, active BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""",
-      "CREATE UNIQUE INDEX IF NOT EXISTS uq_evolution_active ON evolution_config ((active)) WHERE active",
-      """CREATE TABLE IF NOT EXISTS evolution_runs (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), status TEXT NOT NULL, details JSONB NOT NULL)""",
-      """CREATE TABLE IF NOT EXISTS signal_features (id BIGSERIAL PRIMARY KEY, pair TEXT NOT NULL, candle_from BIGINT NOT NULL, direction TEXT NOT NULL, features JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE(pair,candle_from,direction))""",
+def _safe_float(value: Any, default: float | None = None) -> float | None:
+    try:
+        if value is None:
+            return default
+        result = float(value)
+        if pd.isna(result):
+            return default
+        return result
+    except (TypeError, ValueError):
+        return default
+
+
+def _candle_epoch(row: Any) -> int | None:
+    value = None
+    try:
+        value = row.get("from")
+        if value is None or pd.isna(value):
+            value = row.get("at")
+        if value is None or pd.isna(value):
+            return None
+        return int(value)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def init_learning(db_conn) -> bool:
+    """Crea la tabla/índices si faltan; nunca elimina ni reinicia datos."""
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        logging.error("Aprendizaje sombra: conexión PostgreSQL no disponible.")
+        return False
+
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS learning_shadow (
+            id BIGSERIAL PRIMARY KEY,
+            pair TEXT NOT NULL,
+            candle_from BIGINT NOT NULL,
+            direction TEXT NOT NULL,
+            force DOUBLE PRECISION,
+            entry_price DOUBLE PRECISION,
+            status TEXT NOT NULL DEFAULT 'pending',
+            outcome TEXT,
+            exit_price DOUBLE PRECISION,
+            resolution_candle BIGINT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            resolved_at TIMESTAMPTZ,
+            candle_body_pct DOUBLE PRECISION,
+            support_level DOUBLE PRECISION,
+            resistance_level DOUBLE PRECISION,
+            support_distance DOUBLE PRECISION,
+            resistance_distance DOUBLE PRECISION,
+            near_support BOOLEAN,
+            near_resistance BOOLEAN,
+            broke_recent_level BOOLEAN,
+            rejected_level BOOLEAN,
+            next_favorable_move DOUBLE PRECISION,
+            next_adverse_move DOUBLE PRECISION,
+            UNIQUE (pair, candle_from, direction)
+        )
+        """,
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS candle_body_pct DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS support_level DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS resistance_level DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS support_distance DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS resistance_distance DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS near_support BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS near_resistance BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS broke_recent_level BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS rejected_level BOOLEAN",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS next_favorable_move DOUBLE PRECISION",
+        "ALTER TABLE learning_shadow ADD COLUMN IF NOT EXISTS next_adverse_move DOUBLE PRECISION",
+        "CREATE INDEX IF NOT EXISTS idx_learning_shadow_pending ON learning_shadow (pair, status, candle_from)",
+        "CREATE INDEX IF NOT EXISTS idx_learning_shadow_pair_direction ON learning_shadow (pair, direction, status)",
     ]
     try:
-        with conn.cursor() as cur:
-            for q in sql: cur.execute(q)
-            cur.execute("SELECT config FROM evolution_config WHERE active=TRUE ORDER BY version DESC LIMIT 1")
-            row=cur.fetchone()
-            if not row:
-                cur.execute("INSERT INTO evolution_config(version,config,source,metrics,active) VALUES(1,%s::jsonb,'baseline','{}'::jsonb,TRUE)", (json.dumps(DEFAULTS),))
-        conn.commit(); return True
+        with db_conn.cursor() as cur:
+            for statement in statements:
+                cur.execute(statement)
+        db_conn.commit()
+        logging.info("Aprendizaje sombra PostgreSQL inicializado; historial existente conservado.")
+        return True
     except Exception:
-        conn.rollback(); logging.exception("No se pudo inicializar motor evolutivo"); return False
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo inicializar learning_shadow en PostgreSQL.")
+        return False
 
 
-def active_config(conn):
+def record_shadow_signal(
+    db_conn,
+    pair: str,
+    candle_from: int | None,
+    direction: str,
+    force: float,
+    entry_price: float,
+    diagnostics: dict | None = None,
+) -> bool:
+    """Registra una señal como simulación pendiente, sin enviar una orden."""
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        return False
+    if candle_from is None:
+        logging.warning("Aprendizaje sombra omitido para %s: candle_from no válido.", pair)
+        return False
+
+    diag = diagnostics or {}
+    # En strategy.py, last_force_pct representa el cuerpo de la última vela
+    # expresado en porcentaje (0-100); force es el índice interno de estrategia.
+    body_pct = _safe_float(
+        diag.get("candle_body_pct", diag.get("body_pct", diag.get("last_force_pct")))
+    )
+    body_pct = max(0.0, min(100.0, body_pct)) if body_pct is not None else None
+
     try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT config FROM evolution_config WHERE active=TRUE ORDER BY version DESC LIMIT 1")
-            row=cur.fetchone()
-        if row:
-            value=row[0]
-            return value if isinstance(value,dict) else json.loads(value)
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO learning_shadow
+                    (pair, candle_from, direction, force, entry_price,
+                     status, candle_body_pct, support_level, resistance_level,
+                     support_distance, resistance_distance, near_support, near_resistance,
+                     broke_recent_level, rejected_level)
+                SELECT %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM learning_shadow
+                    WHERE pair = %s AND candle_from = %s AND direction = %s
+                )
+                """,
+                (
+                    str(pair),
+                    int(candle_from),
+                    str(direction).lower(),
+                    _safe_float(force),
+                    _safe_float(entry_price),
+                    body_pct,
+                    _safe_float(diag.get("support_level")),
+                    _safe_float(diag.get("resistance_level")),
+                    _safe_float(diag.get("support_distance")),
+                    _safe_float(diag.get("resistance_distance")),
+                    bool(diag.get("near_support", False)),
+                    bool(diag.get("near_resistance", False)),
+                    bool(diag.get("broke_recent_low" if str(direction).lower()=="put" else "broke_recent_high", False)),
+                    bool(diag.get("rejected_support" if str(direction).lower()=="put" else "rejected_resistance", False)),
+                    str(pair),
+                    int(candle_from),
+                    str(direction).lower(),
+                ),
+            )
+            inserted = cur.rowcount > 0
+        db_conn.commit()
+        return inserted
     except Exception:
-        conn.rollback(); logging.exception("No se pudo leer configuración evolutiva")
-    return dict(DEFAULTS)
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo registrar señal sombra para %s.", pair)
+        return False
 
 
-def record_features(conn, pair, epoch, direction, diag):
-    if conn is None or not epoch: return
-    allowed=("force_pct","score","net_progress","aligned_progress","bullish_count","bearish_count","last_force_pct","last_opposite_wick_pct","exhaustion","support_found","support_touches","support_recent_touch","support_reaction","range_expansion","body_deceleration",
-             "support_level","resistance_level","support_distance","resistance_distance","near_support","near_resistance",
-             "broke_recent_low","broke_recent_high","rejected_support","rejected_resistance",
-             "last_three_directions","pullback_body_ratio","typical_recent_range","one_minute_context",
-             "last_body_ratio_pct","last_upper_wick_pct","last_lower_wick_pct",
-             "context_ready","context_20_direction","context_50_direction",
-             "context_20_efficiency","context_50_efficiency","context_20_bull_bear",
-             "context_50_bull_bear","context_20_high","context_20_low",
-             "context_50_high","context_50_low", "zone_room_penalty",
-             "countertrend_penalty", "score_before_context_adjustment",
-             "available_room_ranges")
-    feat={k:diag.get(k) for k in allowed if k in diag}
+def resolve_shadow_signals(db_conn, pair: str, df) -> int:
+    """Resuelve simulaciones pendientes con el cierre de la vela M1 siguiente."""
+    if db_conn is None or getattr(db_conn, "closed", 1) or df is None or df.empty:
+        return 0
+
+    candles: dict[int, dict] = {}
     try:
-        with conn.cursor() as cur:
-            cur.execute("""INSERT INTO signal_features(pair,candle_from,direction,features) VALUES(%s,%s,%s,%s::jsonb) ON CONFLICT(pair,candle_from,direction) DO UPDATE SET features=EXCLUDED.features""",(pair,int(epoch),direction,json.dumps(feat,default=str)))
-        conn.commit()
+        for _, row in df.iterrows():
+            epoch = _candle_epoch(row)
+            close = _safe_float(row.get("close"))
+            high = _safe_float(row.get("max"))
+            if high is None: high = _safe_float(row.get("high"))
+            low = _safe_float(row.get("min"))
+            if low is None: low = _safe_float(row.get("low"))
+            if epoch is not None and close is not None and high is not None and low is not None:
+                candles[epoch] = {"close": close, "high": high, "low": low}
     except Exception:
-        conn.rollback(); logging.exception("No se pudieron guardar features")
+        logging.exception("No se pudieron preparar velas para resolver aprendizaje sombra (%s).", pair)
+        return 0
 
+    if len(candles) < 2:
+        return 0
+    epochs = sorted(candles)
+    next_candle = {epochs[i]: epochs[i + 1] for i in range(len(epochs) - 1)}
 
-def _wilson_lower(wins, n, z=1.28):
-    if n<=0:return 0.0
-    p=wins/n; den=1+z*z/n
-    return (p+z*z/(2*n)-z*math.sqrt((p*(1-p)+z*z/(4*n))/n))/den
-
-
-def run_evolution(conn, min_samples=40):
-    """Ajusta umbrales solo cuando el histórico real aporta evidencia suficiente.
-
-    Usa datos aceptados/liquidados y evalúa por separado entrenamiento y holdout.
-    Mantiene límites rígidos en riesgo/ejecución. No usa learning_shadow como P&L.
-    """
-    if conn is None or getattr(conn,"closed",1): return {"status":"NO_DB"}
-    current=active_config(conn); candidate=dict(DEFAULTS); candidate.update(current)
-    details={"source":"broker_closed_trades_only","min_samples":min_samples,"changes":{},"groups":[]}
     try:
-        with conn.cursor() as cur:
-            cur.execute("""SELECT pair, LOWER(execution_direction), COUNT(*) n,
-                COUNT(*) FILTER(WHERE outcome='win') wins,
-                COUNT(*) FILTER(WHERE outcome='loss') losses,
-                COALESCE(SUM(result_profit),0) pnl
-                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
-                GROUP BY pair,LOWER(execution_direction) HAVING COUNT(*) >= %s""",(int(min_samples),))
-            groups=cur.fetchall()
-            # Estrategia/dirección se evalúan por ventanas cronológicas de operaciones.
-            cur.execute("""SELECT pair, LOWER(execution_direction), force, outcome, result_profit, created_at
-                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
-                ORDER BY created_at DESC LIMIT 2000""")
-            trades=cur.fetchall()
-            # Panel automático de evaluación por estrategia y dirección. Es
-            # descriptivo: no activa ni bloquea estrategias con muestras pequeñas.
-            cur.execute("""SELECT pair, strategy, LOWER(execution_direction), COUNT(*) n,
-                COUNT(*) FILTER(WHERE outcome='win') wins,
-                COUNT(*) FILTER(WHERE outcome='loss') losses,
-                COALESCE(SUM(result_profit),0) pnl
-                FROM trade_history
-                WHERE status='accepted' AND outcome IN ('win','loss')
-                GROUP BY pair, strategy, LOWER(execution_direction)
-                ORDER BY COUNT(*) DESC""")
-            strategy_rows=cur.fetchall()
-        for pair,side,n,wins,losses,pnl in groups:
-            n=int(n); wins=int(wins); losses=int(losses); rate=wins/n
-            details["groups"].append({"pair":pair,"direction":side,"n":n,"wins":wins,"losses":losses,"win_rate":round(rate*100,2),"pnl":float(pnl or 0),"wilson_lower":round(_wilson_lower(wins,n),4)})
-        details["strategy_direction_stats"] = [
-            {"pair":r[0], "strategy":r[1], "direction":r[2], "n":int(r[3]),
-             "wins":int(r[4]), "losses":int(r[5]),
-             "win_rate":round(100.0*int(r[4])/max(1,int(r[3])),2), "pnl":float(r[6] or 0)}
-            for r in strategy_rows
-        ]
-        # Se cambia la exigencia de fuerza según resultados de operaciones reales
-        # con fuerza registrada; se exige muestra y rentabilidad positiva.
-        force_rows=[r for r in trades if r[2] is not None]
-        if len(force_rows)>=min_samples:
-            # Comparación temporal 70/30: no aprobar un candidato si el holdout empeora.
-            ordered=list(reversed(force_rows)); split=max(1,int(len(ordered)*0.7)); train=ordered[:split]; test=ordered[split:]
-            def stats(rows):
-                if not rows:return (0,0.0)
-                ww=sum(1 for x in rows if x[3]=='win'); return len(rows),ww/len(rows)
-            tn,tr=stats(train); hn,hr=stats(test)
-            details["train"]={"n":tn,"win_rate":round(tr*100,2)}; details["holdout"]={"n":hn,"win_rate":round(hr*100,2)}
-            if tn>=20 and hn>=10 and hr>=0.52 and (not test or hr>=tr-0.05):
-                # Fuerza adaptativa basada en percentil de fuerza de ganadoras;
-                # no se interpreta como probabilidad de éxito.
-                winning=[float(x[2]) for x in train if x[3]=='win' and x[2] is not None]
-                if len(winning)>=15:
-                    winning.sort(); threshold=winning[max(0,int(len(winning)*0.20))]
-                    candidate["min_force_pct"]=max(0.0,min(95.0,round(threshold,1)))
-                    details["changes"]["min_force_pct"]={"from":current.get("min_force_pct",0),"to":candidate["min_force_pct"]}
-        # La selección de pares se mantiene abierta; los pares con evidencia negativa
-        # se filtran por una lista versionada, nunca se infiere de muestras escasas.
-        bad=[g[0] for g in groups if int(g[2])>=min_samples and _wilson_lower(int(g[3]),int(g[2]))<0.45 and float(g[5] or 0)<0]
-        candidate["excluded_pairs"]=sorted(set(bad))
-        details["changes"]["excluded_pairs"]={"from":current.get("excluded_pairs",[]),"to":candidate["excluded_pairs"]}
-        # La configuración solo se versiona si hay evidencia; ejecución y riesgo quedan fijos.
-        changed=candidate!=current
-        if changed:
-            # Los candidatos quedan INACTIVOS. La estrategia activa solo cambia
-            # mediante aprobación explícita y una activación manual/versionada.
-            encoded = json.dumps(candidate)
-            with conn.cursor() as cur:
-                cur.execute("SELECT version FROM evolution_config WHERE active=FALSE AND config=%s::jsonb ORDER BY version DESC LIMIT 1", (encoded,))
-                existing = cur.fetchone()
-                if existing:
-                    version = existing[0]
-                    details["status"] = "PROPOSAL_EXISTS"
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, candle_from, direction, entry_price
+                FROM learning_shadow
+                WHERE pair = %s AND status = 'pending'
+                ORDER BY candle_from
+                """,
+                (str(pair),),
+            )
+            pending = cur.fetchall()
+
+            resolved = 0
+            for row in pending:
+                row_id, candle_from, direction, entry_price = row
+                resolution_epoch = next_candle.get(int(candle_from))
+                if resolution_epoch is None or entry_price is None:
+                    continue
+
+                next_candle_data = candles[resolution_epoch]
+                exit_price = next_candle_data["close"]
+                entry = float(entry_price)
+                side = str(direction).lower()
+                if side == "call":
+                    favorable = max(0.0, next_candle_data["high"] - entry)
+                    adverse = max(0.0, entry - next_candle_data["low"])
                 else:
-                    cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config"); version=cur.fetchone()[0]
-                    cur.execute("INSERT INTO evolution_config(version,config,source,metrics,active) VALUES(%s,%s::jsonb,'real_trade_proposal',%s::jsonb,FALSE)",(version,encoded,json.dumps(details,default=str)))
-                    details["status"] = "PROPOSAL_ONLY"
-            details["version"]=version
-        else: details["status"]="NO_CHANGE"
-        with conn.cursor() as cur: cur.execute("INSERT INTO evolution_runs(status,details) VALUES(%s,%s::jsonb)",(details["status"],json.dumps(details,default=str)))
-        conn.commit(); return details
+                    favorable = max(0.0, entry - next_candle_data["low"])
+                    adverse = max(0.0, next_candle_data["high"] - entry)
+                if exit_price == entry:
+                    outcome = "draw"
+                elif (side == "call" and exit_price > entry) or (
+                    side == "put" and exit_price < entry
+                ):
+                    outcome = "win"
+                else:
+                    outcome = "loss"
+
+                cur.execute(
+                    """
+                    UPDATE learning_shadow
+                    SET status = 'resolved',
+                        outcome = %s,
+                        exit_price = %s,
+                        resolution_candle = %s,
+                        next_favorable_move = %s,
+                        next_adverse_move = %s,
+                        resolved_at = NOW()
+                    WHERE id = %s AND status = 'pending'
+                    """,
+                    (outcome, exit_price, resolution_epoch, favorable, adverse, row_id),
+                )
+                resolved += max(cur.rowcount, 0)
+
+        db_conn.commit()
+        if resolved:
+            logging.info("APRENDIZAJE SOMBRA | %s | resueltas=%s", pair, resolved)
+        return resolved
     except Exception:
-        conn.rollback(); logging.exception("Fallo la evaluación evolutiva")
-        return {"status":"ERROR"}
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudieron resolver señales sombra para %s.", pair)
+        return 0
+
+
+def shadow_pair_stats(db_conn, pair: str | None = None) -> dict:
+    """Devuelve estadísticas simuladas; no representa operaciones reales."""
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        return {"samples": 0, "wins": 0, "losses": 0, "draws": 0, "win_rate": 0.0}
+
+    try:
+        with db_conn.cursor() as cur:
+            if pair is None:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FILTER (WHERE outcome IN ('win','loss','draw')),
+                           COUNT(*) FILTER (WHERE outcome='win'),
+                           COUNT(*) FILTER (WHERE outcome='loss'),
+                           COUNT(*) FILTER (WHERE outcome='draw')
+                    FROM learning_shadow WHERE status='resolved'
+                    """
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FILTER (WHERE outcome IN ('win','loss','draw')),
+                           COUNT(*) FILTER (WHERE outcome='win'),
+                           COUNT(*) FILTER (WHERE outcome='loss'),
+                           COUNT(*) FILTER (WHERE outcome='draw')
+                    FROM learning_shadow
+                    WHERE status='resolved' AND pair=%s
+                    """,
+                    (str(pair),),
+                )
+            samples, wins, losses, draws = cur.fetchone()
+        samples, wins, losses, draws = map(lambda x: int(x or 0), (samples, wins, losses, draws))
+        decisive = wins + losses
+        return {
+            "samples": samples,
+            "wins": wins,
+            "losses": losses,
+            "draws": draws,
+            "win_rate": round(100.0 * wins / decisive, 2) if decisive else 0.0,
+        }
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudieron consultar estadísticas de aprendizaje sombra.")
+        return {"samples": 0, "wins": 0, "losses": 0, "draws": 0, "win_rate": 0.0}
+
+
+def adaptive_trade_decision(
+    db_conn,
+    pair: str,
+    direction: str,
+    window: int = 20,
+    min_samples: int = 20,
+    min_win_rate: float = 65.0,
+) -> dict:
+    """Autoriza únicamente con historial reciente suficiente y tasa mínima."""
+    blocked = {
+        "authorized": False, "status": "BLOCKED", "samples": 0,
+        "wins": 0, "losses": 0, "win_rate": 0.0,
+        "reason": "PostgreSQL no disponible o error de consulta.",
+    }
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        return blocked
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT outcome
+                FROM learning_shadow
+                WHERE pair = %s
+                  AND LOWER(direction) = LOWER(%s)
+                  AND status = 'resolved'
+                  AND outcome IN ('win', 'loss')
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s
+                """,
+                (str(pair), str(direction).lower(), int(window)),
+            )
+            outcomes = [str(row[0]).lower() for row in cur.fetchall()]
+
+        wins = sum(x == "win" for x in outcomes)
+        losses = sum(x == "loss" for x in outcomes)
+        samples = wins + losses
+        rate = round(100.0 * wins / samples, 2) if samples else 0.0
+        if samples < int(min_samples):
+            return {
+                "authorized": False, "status": "INSUFFICIENT_SAMPLE",
+                "samples": samples, "wins": wins, "losses": losses,
+                "win_rate": rate,
+                "reason": f"Muestra insuficiente: {samples}/{min_samples}.",
+            }
+        allowed = rate >= float(min_win_rate)
+        return {
+            "authorized": allowed,
+            "status": "AUTHORIZED" if allowed else "BLOCKED",
+            "samples": samples, "wins": wins, "losses": losses,
+            "win_rate": rate,
+            "reason": (
+                f"Acierto {rate:.2f}% alcanza {min_win_rate:.2f}%."
+                if allowed else
+                f"Acierto {rate:.2f}% inferior a {min_win_rate:.2f}%."
+            ),
+        }
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("Error al evaluar aprendizaje adaptativo: %s %s.", pair, direction)
+        return blocked
