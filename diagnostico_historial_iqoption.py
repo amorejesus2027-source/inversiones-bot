@@ -8,7 +8,8 @@ import getpass
 import json
 import os
 import re
-import sys
+import socket
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,14 +49,37 @@ def main():
         print("Faltan credenciales.")
         return 2
 
+    # Bound socket operations and the complete connect/account-selection sequence.
+    # A daemon worker lets the diagnostic exit even if the library stalls internally.
+    socket.setdefaulttimeout(10.0)
     iq = IQ_Option(email, password, "PRACTICE")
-    try:
-        connected, reason = iq.connect()
-        if not connected:
-            print("No se pudo conectar:", str(reason)[:200])
-            return 1
+    connect_result = {}
+    connect_done = threading.Event()
 
-        iq.change_balance("PRACTICE")
+    def connect_practice():
+        try:
+            connected, reason = iq.connect()
+            if connected:
+                iq.change_balance("PRACTICE")
+            connect_result["connected"] = bool(connected)
+            connect_result["reason"] = str(reason)[:200]
+        except Exception as exc:
+            connect_result["error"] = str(exc)[:200]
+        finally:
+            connect_done.set()
+
+    threading.Thread(target=connect_practice, name="iq-practice-connect", daemon=True).start()
+    if not connect_done.wait(20.0):
+        print("Timeout: conexión/selección PRACTICE excedió 20 segundos; diagnóstico cancelado.")
+        return 1
+    if "error" in connect_result:
+        print("Error al conectar en PRACTICE:", connect_result["error"])
+        return 1
+    if not connect_result.get("connected"):
+        print("No se pudo conectar:", connect_result.get("reason", "sin detalle"))
+        return 1
+
+    try:
         # The library's stable wrapper busy-waits indefinitely. Use the lower
         # level request and a bounded poll instead; no trading method is called.
         iq.api.get_options_v2_data = None
