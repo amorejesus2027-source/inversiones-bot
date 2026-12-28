@@ -155,9 +155,47 @@ def make_settlement(db, broker_response):
 
 
 def win_response():
-    return (True, {"result": {"data": {"8800701": {
-        "id": 8800701, "win": "win", "deposit": 500, "profit": 900
-    }}}})
+    # Match the observed IQ Option legacy history envelope exactly:
+    # msg.result.closed_options with the order ID inside a list.
+    return (True, {
+        "name": "api_game_getoptions_result",
+        "msg": {
+            "isSuccessful": True,
+            "statusCode": 200,
+            "result": {
+                "closed_options": [{
+                    "id": [8800701],
+                    "active": "GBPUSD-OTC",
+                    "amount": 500,
+                    "win_amount": 890,
+                    "win": "win",
+                    "option_type": "turbo",
+                }],
+                "open_options": [],
+            },
+        },
+    })
+
+
+def loss_response():
+    return (True, {
+        "name": "api_game_getoptions_result",
+        "msg": {
+            "isSuccessful": True,
+            "statusCode": 200,
+            "result": {
+                "closed_options": [{
+                    "id": [8800701],
+                    "active": "GBPUSD-OTC",
+                    "amount": 500,
+                    "win_amount": 0,
+                    "win": "loose",
+                    "option_type": "turbo",
+                }],
+                "open_options": [],
+            },
+        },
+    })
 
 
 class RestartRecoveryTests(unittest.TestCase):
@@ -176,8 +214,17 @@ class RestartRecoveryTests(unittest.TestCase):
         second_process()
 
         self.assertEqual(db.trade["outcome"], "win")
-        self.assertEqual(db.trade["result_profit"], 400.0)
+        self.assertEqual(db.trade["result_profit"], 390.0)
         self.assertIsNotNone(db.trade["closed_at"])
+        self.assertEqual(db.update_attempts, 1)
+
+
+    def test_observed_legacy_history_loss_is_settled_as_negative_stake(self):
+        db = FakeDatabase()
+        settle = make_settlement(db, loss_response())
+        settle()
+        self.assertEqual(db.trade["outcome"], "loss")
+        self.assertEqual(db.trade["result_profit"], -500.0)
         self.assertEqual(db.update_attempts, 1)
 
     def test_restarted_process_does_not_settle_an_already_closed_order_again(self):
@@ -191,7 +238,7 @@ class RestartRecoveryTests(unittest.TestCase):
         restarted = make_settlement(db, win_response())
         restarted()
         self.assertEqual(db.update_attempts, 1)
-        self.assertEqual(db.trade["result_profit"], 400.0)
+        self.assertEqual(db.trade["result_profit"], 390.0)
 
 
 if __name__ == "__main__":
