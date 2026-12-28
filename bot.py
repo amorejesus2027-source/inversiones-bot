@@ -2165,7 +2165,7 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         # One canonical snapshot prevents signal/report/learning drift.
                         diag = analyze_market(df, config=evo_cfg) or {}
-                        diag = apply_entry_learning(db_conn, pair, diag) if db_conn is not None else diag
+                        diag = apply_entry_learning(db_conn, pair, diag, config=evo_cfg) if db_conn is not None else diag
                         signal = diag.get("signal")
 
                         try:
