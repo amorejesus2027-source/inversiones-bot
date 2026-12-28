@@ -17,7 +17,7 @@ from iqoptionapi.stable_api import IQ_Option
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import analyze_market
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
-from evolution import init_evolution, active_config, record_features, feature_directions, run_evolution
+from evolution import init_evolution, active_config, record_features, feature_directions, run_evolution, apply_entry_learning
 from candle_memory import init_candle_memory, record_candle_sequence
 from ai_model import (init_ai_model, extract_features, predict_shadow, save_trade_features, settle_ai_sample, train_from_settled)
 
@@ -2165,6 +2165,7 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         # One canonical snapshot prevents signal/report/learning drift.
                         diag = analyze_market(df, config=evo_cfg) or {}
+                        diag = apply_entry_learning(db_conn, pair, diag) if db_conn is not None else diag
                         signal = diag.get("signal")
 
                         try:
