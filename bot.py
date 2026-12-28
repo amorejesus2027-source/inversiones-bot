@@ -74,8 +74,8 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 1
-ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
+ANALYSIS_START = 0
+ENTRY_DEADLINE = 2  # Ventana estricta: solo los primeros 2 segundos de la vela nueva.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
@@ -2293,8 +2293,10 @@ def run():
                     len(ordered_pairs), ordered_pairs[0]
                 )
 
+                cycle_started_at = time.monotonic()
                 for index, pair in enumerate(ordered_pairs, start=1):
                     now = int(time.time())
+                    seconds_into_minute = now - (current_minute * 60)
                     if now // 60 != current_minute:
                         logging.info(
                             "CICLO M1 | se alcanzó el siguiente minuto después de %s/%s pares.",
@@ -2302,7 +2304,9 @@ def run():
                         )
                         break
 
-                    logging.info("LECTURA M1 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
+                    logging.info("LECTURA M1 | par=%s | progreso=%s/%s | segundo_minuto=%.3f",
+                                 pair, index, len(ordered_pairs), seconds_into_minute)
+                    pair_started_at = time.monotonic()
                     try:
                         df = get_df(pair, now)
                         if df is None or len(df) < 50:
@@ -2384,6 +2388,15 @@ def run():
 
                         direction, force, strategy_name = signal
                         force = float(force)
+                        signal_detected_at = time.time()
+                        signal_age_at_detection = signal_detected_at - (current_minute * 60)
+                        logging.info(
+                            "ENTRY_TIMING | par=%s | fase=senal_detectada | segundo_minuto=%.3f | "
+                            "latencia_analisis_ms=%.1f | ciclo_ms=%.1f",
+                            pair, signal_age_at_detection,
+                            (time.monotonic() - pair_started_at) * 1000.0,
+                            (time.monotonic() - cycle_started_at) * 1000.0
+                        )
                         entry_context = diag.get("entry_context") or {}
                         logging.info(
                             "ENTRY_CONTEXT_SNAPSHOT | %s",
@@ -2427,9 +2440,14 @@ def run():
                             logging.info("Señal %s detectada; límite de órdenes alcanzado.", pair)
                             continue
 
-                        if int(time.time()) // 60 != current_minute:
-                            logging.info("Señal vencida antes de validar compra: %s", key)
-                            break
+                        entry_second = time.time() - (current_minute * 60)
+                        if int(time.time()) // 60 != current_minute or entry_second > ENTRY_DEADLINE:
+                            logging.info(
+                                "ENTRY_WINDOW_EXPIRED | par=%s | segundo_minuto=%.3f | "
+                                "limite=%.1fs | no_se_envia_orden=true",
+                                pair, entry_second, float(ENTRY_DEADLINE)
+                            )
+                            continue
                         opened_now = get_open_turbo_assets(current_minute)
                         if opened_now is None or pair not in opened_now:
                             logging.info("%s: señal detectada, pero no se confirmó abierto TURBO.", pair)
@@ -2458,6 +2476,23 @@ def run():
                             logging.info("Señal duplicada o bloqueada por Redis: %s", key)
                             continue
 
+                        # Último control temporal justo antes del envío: todas las validaciones
+                        # anteriores pueden consumir tiempo y no debemos perseguir una vela vieja.
+                        final_entry_second = time.time() - (current_minute * 60)
+                        if int(time.time()) // 60 != current_minute or final_entry_second > ENTRY_DEADLINE:
+                            logging.info(
+                                "ENTRY_WINDOW_EXPIRED | par=%s | fase=antes_de_ejecutar | "
+                                "segundo_minuto=%.3f | limite=%.1fs | no_se_envia_orden=true",
+                                pair, final_entry_second, float(ENTRY_DEADLINE)
+                            )
+                            continue
+                        logging.info(
+                            "ENTRY_TIMING | par=%s | fase=envio_orden | segundo_minuto=%.3f | "
+                            "latencia_total_ms=%.1f | ventana_ms_restante=%.1f",
+                            pair, final_entry_second,
+                            (time.time() - signal_detected_at) * 1000.0,
+                            max(0.0, (ENTRY_DEADLINE - final_entry_second) * 1000.0)
+                        )
                         SEÑAL = (pair, direction, force, strategy_name, df, key)
                         ULTIMA_VELA = current_minute
                         logging.info(
