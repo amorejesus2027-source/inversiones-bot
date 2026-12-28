@@ -1065,6 +1065,55 @@ def _get_recent_options_history_bounded(limit=10, timeout=8.0):
     return result["value"]
 
 
+def _get_betinfo_probe_bounded(order_id, timeout=8.0):
+    """Consulta get_betinfo por ID exacto en modo diagnóstico; nunca modifica PostgreSQL."""
+    method = getattr(iq, "get_betinfo", None) if iq is not None else None
+    if not callable(method) or order_id is None:
+        return None
+    if not BETINFO_REQUEST_LOCK.acquire(blocking=False):
+        logging.info("BETINFO_PROBE_BUSY | existe otra consulta por ID en curso.")
+        return None
+    completed = threading.Event()
+    result = {"value": None, "error": None}
+
+    def worker():
+        try:
+            result["value"] = method(int(order_id))
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+        finally:
+            completed.set()
+            BETINFO_REQUEST_LOCK.release()
+
+    threading.Thread(target=worker, name="iq-betinfo-exact-probe", daemon=True).start()
+    if not completed.wait(float(timeout)):
+        logging.warning("BETINFO_PROBE_TIMEOUT | id=%s | espera=%.1fs", order_id, float(timeout))
+        return None
+    if result["error"]:
+        logging.warning("BETINFO_PROBE_ERROR | id=%s | tipo=%s", order_id, result["error"])
+        return None
+    value = result["value"]
+    payload = value[1] if isinstance(value, (tuple, list)) and len(value) > 1 else value
+    if isinstance(payload, dict):
+        msg = payload.get("msg", payload)
+        result_obj = msg.get("result") if isinstance(msg, dict) else None
+        summary = {
+            "response_type": type(value).__name__,
+            "success_flag": value[0] if isinstance(value, (tuple, list)) and value else None,
+            "payload_type": type(payload).__name__,
+            "payload_keys": sorted(str(k) for k in payload.keys()),
+            "msg_type": type(msg).__name__,
+            "msg_keys": sorted(str(k) for k in msg.keys()) if isinstance(msg, dict) else [],
+            "result_type": type(result_obj).__name__,
+            "result_keys": sorted(str(k) for k in result_obj.keys()) if isinstance(result_obj, dict) else [],
+        }
+    else:
+        summary = {"response_type": type(value).__name__, "payload_type": type(payload).__name__}
+    logging.info("BETINFO_EXACT_PROBE | id=%s | estructura=%s", order_id,
+                 json.dumps(summary, ensure_ascii=False, separators=(",", ":"), default=str))
+    return value
+
+
 def _history_payload_shape(response):
     """Return non-sensitive structural metadata for diagnosing broker history."""
     payload = response[1] if isinstance(response, (tuple, list)) and len(response) > 1 else response
@@ -1210,6 +1259,11 @@ def settle_pending_trades():
             len(pending_ids.intersection(returned_ids)),
             len(pending_ids),
         )
+        if pending and not pending_ids.intersection(returned_ids):
+            # El historial general no contiene el ID; probar una sola consulta
+            # individual documentada, sin actualizar resultados hasta validar el payload.
+            _get_betinfo_probe_bounded(pending[0].get("order_id"),
+                                       timeout=float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
         for trade in pending:
             order_id = trade.get("order_id")
             # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
