@@ -428,7 +428,13 @@ def _continuation_room_guard(candidate, details, market, config):
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
-    # Una ruptura no anula el riesgo de entrar directamente contra una zona.
+    # Una ruptura confirmada permite continuar; si no hay ruptura, se exige
+    # un margen mínimo prudente, pero no un rango completo que suprima demasiadas
+    # oportunidades M1. El umbral queda configurable y validable con señales sombra.
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+    if breakout:
+        return False, ""
+
     typical = float(details.get("typical_recent_range") or 0.0)
     room_key = "resistance_distance" if side == "call" else "support_distance"
     room = details.get(room_key)
@@ -442,11 +448,10 @@ def _continuation_room_guard(candidate, details, market, config):
     if room < 0:
         return False, ""
 
-    # Umbral obligatorio: debe quedar al menos un rango típico completo
-    # hasta la resistencia (CALL) o soporte (PUT). La fuerza de la vela
-    # y una ruptura reciente no permiten saltarse esta protección.
-    max_ranges = float(config.get("continuation_room_guard_max_ranges", 1.00))
-    max_ranges = max(1.00, min(2.00, max_ranges))
+    # Umbral experimental moderado: evita entrar pegado a una zona,
+    # sin exigir un rango completo que pueda bloquear casi todo M1.
+    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.30))
+    max_ranges = max(0.05, min(1.50, max_ranges))
     room_ranges = room / typical
     if room_ranges < max_ranges:
         reason = (
@@ -624,14 +629,11 @@ def _analyze(df, config=None):
                 (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
             )
 
-        # Solo se permiten entradas de continuación. Rechazos, barridos y
-        # rupturas aisladas quedan registradas como candidatas bloqueadas.
-        continuation_blocked = not _is_continuation_logic(candidate)
-        continuation_reason = (
-            f"Lógica {candidate.get('logic')} excluida: solo se permiten "
-            "IMPULSO, PRESION_5_VELAS y RETROCESO_Y_REANUDACION."
-            if continuation_blocked else ""
-        )
+        # No se descartan familias completas de estrategia. Rechazos,
+        # barridos y rupturas se evalúan con sus propios criterios y los demás
+        # guards de riesgo siguen aplicándose a las continuaciones.
+        continuation_blocked = False
+        continuation_reason = ""
         extension_blocked, extension_reason = _continuation_extension_guard(
             candidate, details, market, config
         )
