@@ -2055,12 +2055,12 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
+        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (activación automática solo tras validación holdout).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
-       "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
+       "Memoria: cada vela cerrada y su secuencia siguiente. Evolución: activación versionada tras validación holdout.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
