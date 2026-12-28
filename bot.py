@@ -405,7 +405,7 @@ def send_recent_trade_history(chat_id):
             sslmode=os.getenv("PGSSLMODE", "require"),
             options="-c default_transaction_read_only=on",
         )
-        conn.set_session(readonly=True, autocommit=True)
+        conn.set_session(readonly=True)
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT id, created_at, pair, signal_direction, execution_direction,
@@ -501,7 +501,7 @@ def telegram_history_command_worker():
                 message = update.get("message") or {}
                 chat_id = message.get("chat", {}).get("id")
                 command = str(message.get("text") or "").strip().split()[0].lower() if message.get("text") else ""
-                if command in {"/ultimas150", "/ultimas150@{}".format(str(payload.get("result", [{}])[0].get("message", {}).get("chat", {}).get("username", "")).lower())}:
+                if command == "/ultimas150" or command.startswith("/ultimas150@"):
                     if str(chat_id) != str(TELEGRAM_CHAT_ID):
                         logging.warning("Comando /ultimas150 ignorado: chat no autorizado.")
                         continue
