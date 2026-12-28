@@ -15,7 +15,7 @@ import requests
 from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_signal, get_reversal_diagnostics
+from strategy import analyze_market
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, feature_directions, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -2146,8 +2146,9 @@ def run():
                         analyzed += 1
                         ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
-                        diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
-                        signal = get_reversal_signal(df, config=evo_cfg)
+                        # One canonical snapshot prevents signal/report/learning drift.
+                        diag = analyze_market(df, config=evo_cfg) or {}
+                        signal = diag.get("signal")
 
                         try:
                             resolve_shadow_signals(db_conn, pair, df)
