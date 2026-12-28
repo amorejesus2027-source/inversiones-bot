@@ -94,6 +94,9 @@ MAX_PARES = 30  # Analizar hasta 30 pares OTC TURBO abiertos y reconocidos por l
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
+SUPPORTED_OTC_CACHE = set()
+SUPPORTED_OTC_CACHE_AT = 0.0
+SUPPORTED_OTC_CACHE_SECONDS = 300.0
 
 # Telegram runs in a separate thread so sending reports never blocks M1 analysis.
 TG_QUEUE = queue.Queue(maxsize=500)
@@ -1941,17 +1944,21 @@ def get_open_turbo_assets(server_minute=None):
 
 
 def get_supported_const_pairs():
-    """Obtiene los símbolos que la constante ACTIVES de iqoptionapi reconoce.
+    """Actualiza y cachea el catálogo dinámico de activos que iqoptionapi puede consultar."""
+    global SUPPORTED_OTC_CACHE, SUPPORTED_OTC_CACHE_AT
+    now = time.monotonic()
+    if SUPPORTED_OTC_CACHE and now - SUPPORTED_OTC_CACHE_AT < SUPPORTED_OTC_CACHE_SECONDS:
+        return set(SUPPORTED_OTC_CACHE)
 
-    get_all_init_v2 puede listar activos nuevos que la biblioteca instalada aún
-    no conoce. get_candles() falla con "Asset ... not found on consts" para esos
-    símbolos; por eso se filtran antes de incluirlos en la rotación.
-    """
     try:
+        # La biblioteca fijada en requirements.txt incorpora activos del servidor
+        # mediante update_ACTIVES_OPCODE(); leer ACTIVES sin actualizar deja fuera
+        # numerosos OTC nuevos que sí aparecen abiertos en el catálogo TURBO.
+        if hasattr(iq, "update_ACTIVES_OPCODE"):
+            iq.update_ACTIVES_OPCODE()
         if hasattr(iq, "get_all_ACTIVES_OPCODE"):
             actives_map = iq.get_all_ACTIVES_OPCODE()
         else:
-            # Compatibilidad con forks que no exponen el método en IQ_Option.
             from iqoptionapi import constants
             actives_map = getattr(constants, "ACTIVES", {})
 
@@ -1964,9 +1971,15 @@ def get_supported_const_pairs():
                 normalized = name.strip().upper().removeprefix("FRONT.")
                 if normalized.endswith("-OTC"):
                     supported.add(normalized)
-        return supported
+        SUPPORTED_OTC_CACHE = supported
+        SUPPORTED_OTC_CACHE_AT = now
+        logging.info("CATALOGO_ACTIVES_ACTUALIZADO | pares_otc_reconocidos=%s", len(supported))
+        return set(supported)
     except Exception:
-        logging.exception("No se pudo leer el catálogo ACTIVES de iqoptionapi.")
+        logging.exception("No se pudo actualizar el catálogo ACTIVES de iqoptionapi.")
+        # Si falla la actualización, conserva el último catálogo válido.
+        if SUPPORTED_OTC_CACHE:
+            return set(SUPPORTED_OTC_CACHE)
         return None
 
 
