@@ -25,6 +25,14 @@ class HistoryRecoveryPathTests(unittest.TestCase):
         self.assertNotIn("buy(", source)
         self.assertNotIn("buy_multi", source)
 
+    def test_missing_history_is_kept_pending_without_undefined_result_reference(self):
+        node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "settle_pending_trades")
+        source = ast.get_source_segment(BOT_SOURCE, node)
+        self.assertIn("type(history_payload).__name__", source)
+        self.assertNotIn("type(raw_result).__name__", source)
+        self.assertNotIn("socket_option_closed", source)
+
     def test_database_update_remains_idempotent(self):
         node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
                     and n.name == "settle_pending_trades")
