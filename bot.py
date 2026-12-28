@@ -122,6 +122,8 @@ RESULT_CHECK_INTERVAL = 10.0
 LAST_RESULT_CHECK = 0.0
 # Cursor de rotación en memoria: evita consultar siempre las mismas órdenes antiguas.
 LAST_SETTLEMENT_ROW_ID = 0
+# Diagnóstico read-only del límite del historial, solo en modo observación.
+HISTORY_LIMIT_PROBE_INDEX = 0
 BETINFO_TIMEOUT_SECONDS = max(3.0, float(os.getenv("BETINFO_TIMEOUT_SECONDS", "7")))
 IQ_CONNECT_TIMEOUT_SECONDS = max(5.0, float(os.getenv("IQ_CONNECT_TIMEOUT_SECONDS", "20")))
 IQ_CONNECT_LOCK = threading.Lock()
@@ -977,7 +979,7 @@ def _history_payload_shape(response):
 
 def settle_pending_trades():
     """Consulta resultados con rotación justa, sin descartar órdenes no verificables."""
-    global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID
+    global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID, HISTORY_LIMIT_PROBE_INDEX
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
@@ -1046,10 +1048,38 @@ def settle_pending_trades():
         return
 
     try:
+        # En observación se alternan límites para verificar si el servidor respeta
+        # el parámetro o devuelve siempre un máximo fijo. No se envían órdenes.
+        probe_limits = (10, 50, 100, 200)
+        if not TRADING_ENABLED:
+            requested_history_limit = probe_limits[HISTORY_LIMIT_PROBE_INDEX % len(probe_limits)]
+            HISTORY_LIMIT_PROBE_INDEX += 1
+        else:
+            requested_history_limit = max(10, len(pending))
         history_payload = _get_recent_options_history_bounded(
-            limit=max(10, len(pending)), timeout=float(os.getenv("HISTORY_TIMEOUT_SECONDS", "8"))
+            limit=requested_history_limit,
+            timeout=float(os.getenv("HISTORY_TIMEOUT_SECONDS", "8"))
         )
         logging.info("HISTORY_PAYLOAD_SHAPE | %s", _history_payload_shape(history_payload))
+        history_data = history_payload[1] if isinstance(history_payload, (tuple, list)) and len(history_payload) > 1 else history_payload
+        history_msg = history_data.get("msg") if isinstance(history_data, dict) else None
+        history_result = history_msg.get("result") if isinstance(history_msg, dict) else None
+        closed_records = history_result.get("closed_options") if isinstance(history_result, dict) else None
+        returned_ids = set()
+        if isinstance(closed_records, list):
+            for record in closed_records:
+                if isinstance(record, dict):
+                    record_id = record.get("id")
+                    values = record_id if isinstance(record_id, (list, tuple)) else [record_id]
+                    returned_ids.update(str(value).strip() for value in values if value is not None and not isinstance(value, bool))
+        pending_ids = {str(item.get("order_id")).strip() for item in pending if item.get("order_id") is not None}
+        logging.info(
+            "HISTORY_LIMIT_PROBE | solicitado=%s | devueltos=%s | coincidencias_lote=%s | pendientes_lote=%s",
+            requested_history_limit,
+            len(closed_records) if isinstance(closed_records, list) else 0,
+            len(pending_ids.intersection(returned_ids)),
+            len(pending_ids),
+        )
         for trade in pending:
             order_id = trade.get("order_id")
             # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
