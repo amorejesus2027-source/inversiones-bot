@@ -23,6 +23,26 @@ class BetinfoParserTests(unittest.TestCase):
             "id": order_id, "win": state, "profit": profit, "deposit": deposit
         }}}})
 
+    def legacy_history(self, order_id, state, amount=500, win_amount=0):
+        return {
+            "name": "api_game_getoptions_result",
+            "msg": {
+                "isSuccessful": True,
+                "statusCode": 200,
+                "result": {
+                    "closed_options": [{
+                        "id": [order_id],
+                        "active": "USDCHF-OTC",
+                        "amount": amount,
+                        "win_amount": win_amount,
+                        "win": state,
+                        "option_type": "turbo",
+                    }],
+                    "open_options": [],
+                },
+            },
+        }
+
     def test_explicit_loss_is_never_converted_to_win_by_payout(self):
         self.assertEqual(_extract_betinfo_profit(self.payload(14576823497, "loose", 930), 14576823497), -500)
 
@@ -34,6 +54,18 @@ class BetinfoParserTests(unittest.TestCase):
 
     def test_wrong_order_id_is_not_accepted(self):
         self.assertIsNone(_extract_betinfo_profit(self.payload(14, "loose", 930), 15))
+
+    def test_observed_legacy_history_win_amount_is_gross_payout(self):
+        self.assertEqual(_extract_betinfo_profit(self.legacy_history(14578977643, "win", 500, 890), 14578977643), 390)
+
+    def test_observed_legacy_history_loss_is_negative_stake(self):
+        self.assertEqual(_extract_betinfo_profit(self.legacy_history(14578973514, "loose", 500, 0), 14578973514), -500)
+
+    def test_legacy_history_requires_exact_id(self):
+        self.assertIsNone(_extract_betinfo_profit(self.legacy_history(14578977643, "win", 500, 890), 14578977644))
+
+    def test_legacy_history_does_not_accept_unknown_state(self):
+        self.assertIsNone(_extract_betinfo_profit(self.legacy_history(14578977643, "pending", 500, 890), 14578977643))
 
 
 if __name__ == "__main__":
