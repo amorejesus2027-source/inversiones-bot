@@ -950,6 +950,31 @@ def _get_recent_options_history_bounded(limit=10, timeout=8.0):
     return result["value"]
 
 
+def _history_payload_shape(response):
+    """Return non-sensitive structural metadata for diagnosing broker history."""
+    payload = response[1] if isinstance(response, (tuple, list)) and len(response) > 1 else response
+    if not isinstance(payload, dict):
+        return {"payload_type": type(payload).__name__}
+    msg = payload.get("msg")
+    result = msg.get("result") if isinstance(msg, dict) else None
+    closed = result.get("closed_options") if isinstance(result, dict) else None
+    sample_keys = []
+    if isinstance(closed, list):
+        sample = next((item for item in closed if isinstance(item, dict)), None)
+        if sample is not None:
+            sample_keys = sorted(str(key) for key in sample.keys())
+    return {
+        "payload_keys": sorted(str(key) for key in payload.keys()),
+        "msg_type": type(msg).__name__,
+        "msg_keys": sorted(str(key) for key in msg.keys()) if isinstance(msg, dict) else [],
+        "result_type": type(result).__name__,
+        "result_keys": sorted(str(key) for key in result.keys()) if isinstance(result, dict) else [],
+        "closed_options_type": type(closed).__name__,
+        "closed_options_count": len(closed) if isinstance(closed, list) else None,
+        "sample_item_keys": sample_keys,
+    }
+
+
 def settle_pending_trades():
     """Consulta resultados con rotación justa, sin descartar órdenes no verificables."""
     global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID
@@ -1024,6 +1049,7 @@ def settle_pending_trades():
         history_payload = _get_recent_options_history_bounded(
             limit=max(10, len(pending)), timeout=float(os.getenv("HISTORY_TIMEOUT_SECONDS", "8"))
         )
+        logging.info("HISTORY_PAYLOAD_SHAPE | %s", _history_payload_shape(history_payload))
         for trade in pending:
             order_id = trade.get("order_id")
             # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
