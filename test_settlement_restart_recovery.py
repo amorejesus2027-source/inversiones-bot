@@ -143,6 +143,9 @@ def make_settlement(db, broker_response):
         "LAST_RESULT_CHECK": 0,
         "LAST_SETTLEMENT_ROW_ID": 0,
         "MAX_SETTLEMENTS_PER_PASS": 4,
+        # Settlement is read-only; enable the normal bounded-history path in
+        # this isolated fixture instead of the observability-only probe branch.
+        "TRADING_ENABLED": True,
         "EXPIRATION": 1,
         "DATABASE_URL": "postgresql://fake/test",
         "iq": FakeIQ(),
