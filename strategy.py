@@ -266,7 +266,7 @@ def _evaluate(candles, config):
         "rechazo_resistencia": bool(near_resistance and last["direction"] < 0 and last["upper_ratio"] >= 0.35),
         "barrido_recuperacion": sweep_ok,
         "ruptura": breakout_ok,
-        "trend_direction": "call" if trend_dir > 0 else ("put" if trend_dir < 0 else None),
+        "trend_direction": "call" if prior_trend > 0 else ("put" if prior_trend < 0 else None),
         "last_body_pct": round(last["body_ratio"] * 100, 1),
         "context20_efficiency": round(ctx20["efficiency"], 4),
         "context50_efficiency": round(ctx50["efficiency"], 4),
