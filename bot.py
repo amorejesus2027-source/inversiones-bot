@@ -2073,7 +2073,6 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
     """Envía análisis de contexto M1 multiescala y detalle de las últimas diez velas cerradas."""
     if df is None or df.empty:
         reason = "No se recibieron velas cerradas de IQ Option."
-        tg(f"📊 ANÁLISIS M1 | {pair}\n{reason}")
         logging.warning("INFORME_ANALISIS_COMPLETO | par=%s | resultado=SIN_DATOS | diagnostico=%s", pair, json.dumps(diagnostico or {"reasons": [reason]}, ensure_ascii=False, default=str))
         return
 
@@ -2166,14 +2165,15 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + signal_text
     )
 
-    tg(message)
+    # Los informes técnicos de cada par/minuto se conservan en Railway logs.
+    # No se envían a Telegram para evitar ráfagas de mensajes repetitivos.
     report = diagnostico or {}
     logging.info(
         "INFORME_ANALISIS_COMPLETO | par=%s | resultado=%s | vela=%s | diagnostico=%s",
         pair, (resultado[0].upper() if resultado else "SIN_ENTRADA"),
         candle_time(last), json.dumps(report, ensure_ascii=False, default=str, separators=(",", ":"))
     )
-    logging.info("%s: informe completo M1 enviado a Telegram/registro.", pair)
+    logging.info("%s: informe M1 conservado en Railway logs; Telegram reservado para eventos.", pair)
 
 
 
