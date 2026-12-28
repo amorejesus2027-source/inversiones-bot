@@ -88,9 +88,9 @@ class OldOrderRecoveryPathTests(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name == "settle_pending_trades"
         )
         source = ast.get_source_segment(BOT_SOURCE, settle)
-        self.assertIn("_get_betinfo_bounded(int(order_id))", source)
-        self.assertIn("LIQUIDACION_RECUPERACION_ANTIGUA", source)
-        self.assertNotIn("LIQUIDACION_ANTIGUA_SIN_CACHE", source)
+        self.assertIn("_extract_betinfo_profit(history_payload, order_id)", source)
+        self.assertIn("_get_recent_options_history_bounded(", source)
+        self.assertNotIn("_get_betinfo_bounded(int(order_id))", source)
 
     def test_database_update_remains_idempotent(self):
         settle = next(
