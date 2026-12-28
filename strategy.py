@@ -591,6 +591,7 @@ def _analyze(df, config=None):
         close_pos = float(market.get("close_position", 0.5) or 0.5)
         range_pos = float(market.get("range_position_20", 0.5) or 0.5)
         directional_run = int(market.get("directional_run", 0) or 0)
+        # Use candidate side consistently; no outer-loop direction variable exists here.
         run_aligned = (side == "call" and directional_run >= 3) or (
             side == "put" and directional_run <= -3
         )
