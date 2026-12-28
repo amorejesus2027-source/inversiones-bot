@@ -95,32 +95,44 @@ def _wilson_lower(wins, n, z=1.28):
 def _rate(rows, threshold):
     selected = [r for r in rows if r[2] is not None and float(r[2]) >= threshold]
     n = len(selected)
-    wins = sum(1 for r in selected if r[3] == "win")
+    wins = sum(1 for r in selected if str(r[3]).lower() == "win")
     return {"n": n, "wins": wins, "rate": wins / n if n else 0.0}
 
 
+def _candidate_threshold(train, current_threshold):
+    forces = sorted(float(r[2]) for r in train if r[2] is not None)
+    if not forces:
+        return None
+    proposals = sorted(set(
+        round(max(0.0, min(95.0, forces[int((len(forces)-1)*q)])), 1)
+        for q in (0.20, 0.30, 0.40, 0.50, 0.60)
+    ))
+    viable = []
+    for threshold in proposals:
+        bounded = round(max(0.0, min(95.0,
+            max(current_threshold-5.0, min(current_threshold+5.0, threshold)))), 1)
+        metric = _rate(train, bounded)
+        if metric["n"] >= max(20, int(len(train)*0.60)):
+            viable.append((metric["rate"], bounded, metric))
+    return max(viable, key=lambda x: (x[0], -x[1])) if viable else None
+
+
 def run_evolution(conn, min_samples=40):
-    """Valida un umbral de fuerza con holdout cronológico antes de activarlo."""
+    """Aprende um umbral por par/dirección con validación cronológica independiente."""
     if conn is None or getattr(conn, "closed", 1):
         return {"status": "NO_DB"}
     current = active_config(conn)
     candidate = dict(DEFAULTS)
     candidate.update(current)
+    overrides = dict(current.get("pair_direction_min_force_pct") or {})
     details = {"source": "broker_closed_trades_only", "min_samples": int(min_samples),
-               "changes": {}, "groups": [], "activation": "not_attempted"}
+               "changes": {}, "groups": [], "activation": "unchanged"}
     try:
         with conn.cursor() as cur:
-            cur.execute("""SELECT pair, LOWER(execution_direction), COUNT(*) n,
-                COUNT(*) FILTER(WHERE outcome='win') wins,
-                COUNT(*) FILTER(WHERE outcome='loss') losses,
-                COALESCE(SUM(result_profit),0) pnl
-                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
-                GROUP BY pair,LOWER(execution_direction) HAVING COUNT(*) >= %s""", (int(min_samples),))
-            groups = cur.fetchall()
             cur.execute("""SELECT pair, LOWER(execution_direction), force, outcome,
                 result_profit, created_at FROM trade_history
                 WHERE status='accepted' AND outcome IN ('win','loss') AND force IS NOT NULL
-                ORDER BY created_at ASC LIMIT 5000""")
+                ORDER BY created_at ASC LIMIT 10000""")
             trades = cur.fetchall()
             cur.execute("""SELECT pair, strategy, LOWER(execution_direction), COUNT(*) n,
                 COUNT(*) FILTER(WHERE outcome='win') wins,
@@ -130,11 +142,10 @@ def run_evolution(conn, min_samples=40):
                 GROUP BY pair, strategy, LOWER(execution_direction) ORDER BY COUNT(*) DESC""")
             strategy_rows = cur.fetchall()
 
-        for pair, side, n, wins, losses, pnl in groups:
-            n, wins, losses = int(n), int(wins), int(losses)
-            details["groups"].append({"pair": pair, "direction": side, "n": n,
-                "wins": wins, "losses": losses, "win_rate": round(100*wins/max(1,n), 2),
-                "pnl": float(pnl or 0), "wilson_lower": round(_wilson_lower(wins,n), 4)})
+        grouped = {}
+        for row in trades:
+            key = (str(row[0]), str(row[1]).lower())
+            grouped.setdefault(key, []).append(row)
         details["strategy_direction_stats"] = [
             {"pair": r[0], "strategy": r[1], "direction": r[2], "n": int(r[3]),
              "wins": int(r[4]), "losses": int(r[5]),
@@ -142,90 +153,98 @@ def run_evolution(conn, min_samples=40):
             for r in strategy_rows
         ]
 
-        if len(trades) < max(100, int(min_samples)*2):
-            details["status"] = "INSUFFICIENT_DATA"
-        else:
-            split = int(len(trades)*0.70)
-            train, holdout = trades[:split], trades[split:]
-            current_threshold = float(current.get("min_force_pct", 0.0) or 0.0)
-            baseline_train, baseline_test = _rate(train,current_threshold), _rate(holdout,current_threshold)
-            details["baseline"] = {"threshold": current_threshold, "train_n": baseline_train["n"],
-                "train_win_rate": round(100*baseline_train["rate"],2),
-                "holdout_n": baseline_test["n"],
-                "holdout_win_rate": round(100*baseline_test["rate"],2)}
-            forces = sorted(float(r[2]) for r in train if r[2] is not None)
-            proposals = sorted(set(max(0.0,min(95.0,round(forces[int((len(forces)-1)*q)],1)))
-                                   for q in (0.20,0.30,0.40,0.50,0.60))) if forces else []
-            viable = []
-            for threshold in proposals:
-                bounded = round(max(0.0,min(95.0,max(current_threshold-5.0,
-                                  min(current_threshold+5.0,threshold)))),1)
-                metric = _rate(train,bounded)
-                if metric["n"] >= max(30,int(len(train)*0.60)):
-                    viable.append((metric["rate"],bounded,metric))
-            if not viable:
-                details["status"] = "NO_VALID_CANDIDATE"
+        for (pair, side), rows in grouped.items():
+            n = len(rows)
+            wins = sum(1 for r in rows if str(r[3]).lower() == "win")
+            pnl = sum(float(r[4] or 0) for r in rows)
+            item = {"pair": pair, "direction": side, "n": n, "wins": wins,
+                    "losses": n-wins, "win_rate": round(100*wins/max(1,n),2),
+                    "pnl": round(pnl,4)}
+            if n < max(40, int(min_samples)):
+                item["status"] = "INSUFFICIENT_GROUP_DATA"
+                details["groups"].append(item)
+                continue
+            split = int(n*0.70)
+            train, holdout = rows[:split], rows[split:]
+            key = f"{pair}|{side}"
+            current_threshold = float(overrides.get(key, current.get("min_force_pct", 0.0)) or 0.0)
+            baseline = _rate(holdout, current_threshold)
+            proposal = _candidate_threshold(train, current_threshold)
+            item["baseline_holdout"] = {
+                "n": baseline["n"], "win_rate": round(100*baseline["rate"],2),
+                "threshold": current_threshold
+            }
+            if not proposal:
+                item["status"] = "NO_VALID_CANDIDATE"
+                details["groups"].append(item)
+                continue
+            _, new_threshold, train_metric = proposal
+            test_metric = _rate(holdout, new_threshold)
+            uplift = test_metric["rate"] - baseline["rate"]
+            item["candidate"] = {"threshold": new_threshold,
+                "train_n": train_metric["n"],
+                "train_win_rate": round(100*train_metric["rate"],2),
+                "holdout_n": test_metric["n"],
+                "holdout_win_rate": round(100*test_metric["rate"],2),
+                "uplift_pp": round(uplift*100,2)}
+            min_test_n = max(12, int(len(holdout)*0.60))
+            if (test_metric["n"] >= min_test_n and test_metric["rate"] >= 0.52
+                and uplift >= 0.02 and new_threshold != current_threshold):
+                overrides[key] = new_threshold
+                details["changes"][key] = {"from": current_threshold, "to": new_threshold,
+                                           "holdout_uplift_pp": round(uplift*100,2)}
+                item["status"] = "VALIDATED"
             else:
-                _, new_threshold, train_metric = max(viable,key=lambda x:(x[0],-x[1]))
-                test_metric = _rate(holdout,new_threshold)
-                uplift = test_metric["rate"]-baseline_test["rate"]
-                details["candidate"] = {"min_force_pct":new_threshold,
-                    "train_n":train_metric["n"],"train_win_rate":round(100*train_metric["rate"],2),
-                    "holdout_n":test_metric["n"],"holdout_win_rate":round(100*test_metric["rate"],2)}
-                min_test_n = max(20,int(len(holdout)*0.60))
-                if (test_metric["n"] >= min_test_n and test_metric["rate"] >= 0.52
-                    and uplift >= 0.02 and new_threshold != current_threshold):
-                    candidate["min_force_pct"] = new_threshold
-                    details["changes"]["min_force_pct"] = {"from":current_threshold,
-                        "to":new_threshold,"holdout_uplift_pp":round(uplift*100,2)}
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config")
-                        version = int(cur.fetchone()[0])
-                        cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
-                        cur.execute("""INSERT INTO evolution_config
-                            (version,config,source,metrics,active)
-                            VALUES(%s,%s::jsonb,'validated_auto',%s::jsonb,TRUE)""",
-                            (version,json.dumps(candidate),json.dumps(details,default=str)))
-                    details["version"] = version
-                    details["status"] = "AUTO_ACTIVATED"
-                    details["activation"] = "validated_holdout"
-                else:
-                    details["status"] = "HOLDOUT_REJECTED"
-                    details["activation"] = "unchanged"
-                    details["rejection_reason"] = (f"holdout_n={test_metric['n']}/{min_test_n}; "
-                        f"uplift_pp={uplift*100:.2f}; win_rate={test_metric['rate']*100:.2f}%")
+                item["status"] = "HOLDOUT_REJECTED"
+            details["groups"].append(item)
+
+        if details["changes"]:
+            candidate["pair_direction_min_force_pct"] = overrides
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config")
+                version = int(cur.fetchone()[0])
+                cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
+                cur.execute("""INSERT INTO evolution_config
+                    (version,config,source,metrics,active)
+                    VALUES(%s,%s::jsonb,'validated_auto_pair_direction',%s::jsonb,TRUE)""",
+                    (version, json.dumps(candidate), json.dumps(details, default=str)))
+            details["version"] = version
+            details["status"] = "AUTO_ACTIVATED"
+            details["activation"] = "validated_pair_direction_holdout"
+        else:
+            details["status"] = "NO_VALIDATED_CHANGES"
 
         with conn.cursor() as cur:
             cur.execute("INSERT INTO evolution_runs(status,details) VALUES(%s,%s::jsonb)",
-                        (details["status"],json.dumps(details,default=str)))
+                        (details["status"], json.dumps(details, default=str)))
         conn.commit()
         return details
     except Exception:
         conn.rollback()
         logging.exception("Falló la evaluación evolutiva")
-        return {"status":"ERROR"}
+        return {"status": "ERROR"}
 
 
 def rollback_evolution(conn, version):
     """Reactiva una versión existente; la versión actual queda inactiva."""
-    if conn is None or getattr(conn,"closed",1):
-        return {"status":"NO_DB"}
+    if conn is None or getattr(conn, "closed", 1):
+        return {"status": "NO_DB"}
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT config FROM evolution_config WHERE version=%s",(int(version),))
+            cur.execute("SELECT config FROM evolution_config WHERE version=%s", (int(version),))
             if not cur.fetchone():
                 conn.rollback()
-                return {"status":"VERSION_NOT_FOUND","version":int(version)}
+                return {"status": "VERSION_NOT_FOUND", "version": int(version)}
             cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
-            cur.execute("UPDATE evolution_config SET active=TRUE WHERE version=%s",(int(version),))
+            cur.execute("UPDATE evolution_config SET active=TRUE WHERE version=%s", (int(version),))
             cur.execute("INSERT INTO evolution_runs(status,details) VALUES('ROLLBACK',%s::jsonb)",
-                        (json.dumps({"reactivated_version":int(version)}),))
+                        (json.dumps({"reactivated_version": int(version)}),))
         conn.commit()
-        return {"status":"ROLLED_BACK","version":int(version)}
+        return {"status": "ROLLED_BACK", "version": int(version)}
     except Exception:
         conn.rollback()
         logging.exception("No se pudo revertir la configuración evolutiva")
-        return {"status":"ERROR"}
+        return {"status": "ERROR"}
 
 
 # Contrato público de importación utilizado por bot.py.
