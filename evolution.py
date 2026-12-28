@@ -135,9 +135,18 @@ def run_evolution(conn, min_samples=40):
     try:
         with conn.cursor() as cur:
             cur.execute("""SELECT pair, LOWER(execution_direction), force, outcome,
-                result_profit, created_at FROM trade_history
-                WHERE status='accepted' AND outcome IN ('win','loss') AND force IS NOT NULL
-                ORDER BY created_at ASC LIMIT 10000""")
+                result_profit, created_at
+                FROM (
+                    SELECT pair, LOWER(execution_direction) AS execution_direction,
+                           force, outcome, result_profit, created_at
+                    FROM trade_history
+                    WHERE status='accepted'
+                      AND outcome IN ('win','loss')
+                      AND force IS NOT NULL
+                    ORDER BY created_at DESC
+                    LIMIT 10000
+                ) AS recent_trades
+                ORDER BY created_at ASC""")
             trades = cur.fetchall()
             cur.execute("""SELECT pair, strategy, LOWER(execution_direction), COUNT(*) n,
                 COUNT(*) FILTER(WHERE outcome='win') wins,
