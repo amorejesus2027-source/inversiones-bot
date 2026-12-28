@@ -1303,6 +1303,54 @@ def settle_pending_trades():
                             context_report.get("pair"), context_report.get("samples"),
                             context_report.get("groups", [])[:12],
                         )
+                    # Comparación supervisada por estrategia y fuerza de la vela.
+                    # Solo incluye operaciones confirmadas y liquidadas por el broker.
+                    with settle_conn.cursor() as report_cur:
+                        report_cur.execute(
+                            """WITH samples AS (
+                                   SELECT s.direction,
+                                          COALESCE(NULLIF(s.features->>'strategy_logic', ''), 'SIN_LOGICA') AS strategy_logic,
+                                          CASE
+                                              WHEN (s.features->>'entry_body_ratio_pct')::DOUBLE PRECISION < 30 THEN '00-30%'
+                                              WHEN (s.features->>'entry_body_ratio_pct')::DOUBLE PRECISION < 50 THEN '30-50%'
+                                              WHEN (s.features->>'entry_body_ratio_pct')::DOUBLE PRECISION < 70 THEN '50-70%'
+                                              WHEN (s.features->>'entry_body_ratio_pct')::DOUBLE PRECISION <= 100 THEN '70-100%'
+                                              ELSE 'FUERA_RANGO'
+                                          END AS body_band,
+                                          t.outcome
+                                   FROM ai_trade_samples s
+                                   JOIN trade_history t ON t.iq_order_id=s.iq_order_id
+                                   WHERE s.pair=%s AND t.status='accepted'
+                                     AND t.outcome IN ('win','loss')
+                                     AND s.outcome IN ('win','loss')
+                                     AND s.features ? 'entry_body_ratio_pct'
+                               )
+                               SELECT direction, strategy_logic, body_band,
+                                      COUNT(*) AS samples,
+                                      COUNT(*) FILTER (WHERE outcome='win') AS wins,
+                                      COUNT(*) FILTER (WHERE outcome='loss') AS losses,
+                                      ROUND(100.0 * COUNT(*) FILTER (WHERE outcome='win') /
+                                            NULLIF(COUNT(*), 0), 2) AS win_rate_pct
+                               FROM samples
+                               GROUP BY direction, strategy_logic, body_band
+                               HAVING COUNT(*) >= 5
+                               ORDER BY samples DESC, direction, strategy_logic, body_band
+                               LIMIT 20""",
+                            (str(trade.get("pair", "")),),
+                        )
+                        strategy_body_groups = [
+                            {
+                                "direction": row[0], "strategy": row[1], "body_band": row[2],
+                                "samples": row[3], "wins": row[4], "losses": row[5],
+                                "win_rate_pct": float(row[6]),
+                            }
+                            for row in report_cur.fetchall()
+                        ]
+                    if strategy_body_groups:
+                        logging.info(
+                            "APRENDIZAJE ESTRATEGIA_FUERZA | par=%s | grupos=%s",
+                            trade.get("pair", ""), strategy_body_groups,
+                        )
                 logging.info(
                     "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
                     order_id, trade.get("pair"), outcome, profit
@@ -2450,7 +2498,18 @@ def run():
                             logging.info("IA SOMBRA | par=%s | score_win=%s%% | muestras=%s | no autoriza operaciones",
                                          pair, ai_prediction.get("win_score_pct"), ai_prediction.get("samples"))
                         global LAST_AI_FEATURES, LAST_AI_CANDLE
-                        LAST_AI_FEATURES = ai_features
+                        # Persistir la lógica y fuerza exactas de la entrada junto
+                        # con las features numéricas, para evaluar resultados por patrón.
+                        LAST_AI_FEATURES = dict(ai_features or {})
+                        LAST_AI_FEATURES["strategy_logic"] = str(
+                            (entry_context.get("logic") or strategy_name).split(" | ")[-1]
+                        )
+                        try:
+                            LAST_AI_FEATURES["entry_body_ratio_pct"] = float(
+                                entry_context.get("body_ratio_pct")
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            LAST_AI_FEATURES.pop("entry_body_ratio_pct", None)
                         signals += 1
                         LAST_AI_CANDLE = candle_from
                         entry_price = float(df.iloc[-1]["close"])
