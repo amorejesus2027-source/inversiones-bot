@@ -2321,6 +2321,12 @@ def run():
                 trades_this_minute = 0
                 analyzed = 0
                 signals = 0
+                rejection_counts = {
+                    "sin_candidata": 0, "guardia": 0, "umbral_score": 0,
+                    "conflicto": 0, "otro_filtro": 0, "activo_no_abierto": 0,
+                    "liquidacion_pendiente": 0, "par_no_autorizado": 0,
+                    "senal_duplicada": 0, "senal_vencida": 0,
+                }
                 logging.info(
                     "ETAPA 2/4 | iniciando lectura M1 | pares=%s | primer_par=%s",
                     len(ordered_pairs), ordered_pairs[0]
@@ -2373,6 +2379,16 @@ def run():
                             logging.exception("No se pudieron registrar features por dirección de %s.", pair)
 
                         if not signal:
+                            rejection_counts["sin_candidata"] += 1
+                            reason_text = " | ".join(str(x) for x in (diag.get("reasons") or []))
+                            if diag.get("continuation_guard"):
+                                rejection_counts["guardia"] += 1
+                            elif "mínimo" in reason_text.lower() or "inferior" in reason_text.lower():
+                                rejection_counts["umbral_score"] += 1
+                            elif "conflicto" in reason_text.lower():
+                                rejection_counts["conflicto"] += 1
+                            else:
+                                rejection_counts["otro_filtro"] += 1
                             if diag.get("continuation_guard"):
                                 logging.info(
                                     "CONTINUATION_GUARD | par=%s | dirección=%s | lógica=%s | motivo=%s",
@@ -2461,10 +2477,12 @@ def run():
                             continue
 
                         if int(time.time()) // 60 != current_minute:
+                            rejection_counts["senal_vencida"] += 1
                             logging.info("Señal vencida antes de validar compra: %s", key)
                             break
                         opened_now = get_open_turbo_assets(current_minute)
                         if opened_now is None or pair not in opened_now:
+                            rejection_counts["activo_no_abierto"] += 1
                             logging.info("%s: señal detectada, pero no se confirmó abierto TURBO.", pair)
                             continue
 
@@ -2475,6 +2493,7 @@ def run():
                         # Las 128 órdenes antiguas permanecen intactas y no bloquean para siempre.
                         pending_count = count_pending_trades()
                         if pending_count is None or pending_count > 0:
+                            rejection_counts["liquidacion_pendiente"] += 1
                             logging.warning(
                                 "ORDEN BLOQUEADA POR LIQUIDACIONES RECIENTES O ERROR DB | pendientes_recientes=%s | par=%s",
                                 pending_count, pair
@@ -2484,10 +2503,12 @@ def run():
                         # Lista cerrada de activos autorizados. Cada par conserva sus estadísticas
                         # independientes en PostgreSQL.
                         if pair not in set(PARES_PREFERIDOS):
+                            rejection_counts["par_no_autorizado"] += 1
                             logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                             continue
 
                         if not claim_signal_once(key):
+                            rejection_counts["senal_duplicada"] += 1
                             logging.info("Señal duplicada o bloqueada por Redis: %s", key)
                             continue
 
@@ -2510,8 +2531,8 @@ def run():
 
                 logging.info(
                     "CICLO M1 FINALIZADO | analizados=%s | señales=%s | "
-                    "intentos_orden=%s | universo=%s",
-                    analyzed, signals, trades_this_minute, len(pairs)
+                    "intentos_orden=%s | universo=%s | rechazos=%s",
+                    analyzed, signals, trades_this_minute, len(pairs), rejection_counts
                 )
             else:
                 # Mensaje de espera de baja frecuencia para diferenciar espera normal de bloqueo.
