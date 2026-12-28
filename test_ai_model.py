@@ -3,7 +3,7 @@ import unittest
 
 import pandas as pd
 
-from ai_model import FEATURES, _sigmoid, extract_features
+from ai_model import FEATURES, _sigmoid, _validation_metrics, extract_features
 
 
 class AIModelFeatureTests(unittest.TestCase):
@@ -52,6 +52,20 @@ class AIModelFeatureTests(unittest.TestCase):
         self.assertTrue(all(0.0 < value < 1.0 for value in values))
         self.assertEqual(values, sorted(values))
         self.assertAlmostEqual(values[2], 0.5)
+
+
+    def test_validation_requires_improvement_over_train_only_baseline(self):
+        better = _validation_metrics([0.9, 0.8, 0.2, 0.1], [1, 1, 0, 0], 0.5)
+        self.assertTrue(better["valid"])
+        self.assertLess(better["brier"], better["baseline_brier"])
+
+    def test_validation_rejects_model_that_does_not_beat_baseline(self):
+        worse = _validation_metrics([0.1, 0.2, 0.8, 0.9], [1, 1, 0, 0], 0.5)
+        self.assertFalse(worse["valid"])
+
+    def test_validation_rejects_empty_or_mismatched_data(self):
+        result = _validation_metrics([0.8], [], 0.5)
+        self.assertFalse(result["valid"])
 
 
 if __name__ == "__main__":
