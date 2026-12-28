@@ -1,6 +1,6 @@
 import unittest
 
-from evolution import _rate, _candidate_threshold
+from evolution import _rate, _profit, _candidate_threshold
 
 
 class EvolutionValidationTests(unittest.TestCase):
@@ -14,6 +14,14 @@ class EvolutionValidationTests(unittest.TestCase):
         self.assertEqual(result["n"], 2)
         self.assertEqual(result["wins"], 1)
         self.assertAlmostEqual(result["rate"], 0.5)
+
+    def test_profit_uses_only_rows_at_or_above_threshold(self):
+        rows = [
+            ("GBPUSD-OTC", "call", 20.0, "win", 5.0, None),
+            ("GBPUSD-OTC", "call", 45.0, "loss", -3.0, None),
+            ("GBPUSD-OTC", "call", 70.0, "win", 7.0, None),
+        ]
+        self.assertEqual(_profit(rows, 40.0), 4.0)
 
     def test_candidate_threshold_is_bounded_to_five_points(self):
         rows = [
