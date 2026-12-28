@@ -1407,6 +1407,7 @@ def connect():
             candidate.change_balance("PRACTICE")
             if not candidate.check_connect():
                 raise ConnectionError("La conexión se perdió al seleccionar PRACTICE.")
+            _confirm_practice_account(candidate)
 
             iq = candidate
             logging.info("Conectado a IQ Option en cuenta PRACTICE | intento=%s.", attempt)
