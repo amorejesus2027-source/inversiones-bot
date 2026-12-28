@@ -962,10 +962,25 @@ def _history_payload_shape(response):
     result = msg.get("result") if isinstance(msg, dict) else None
     closed = result.get("closed_options") if isinstance(result, dict) else None
     sample_keys = []
+    sample_state = {}
+    win_states = {}
     if isinstance(closed, list):
         sample = next((item for item in closed if isinstance(item, dict)), None)
         if sample is not None:
             sample_keys = sorted(str(key) for key in sample.keys())
+            # Log only non-identifying settlement metadata, never account/user details.
+            for key in ("win", "amount", "win_amount", "expired", "exp_value", "option_type"):
+                value = sample.get(key)
+                if isinstance(value, (str, int, float, bool)) or value is None:
+                    sample_state[key] = value
+                else:
+                    sample_state[key] = type(value).__name__
+        for item in closed:
+            if not isinstance(item, dict):
+                continue
+            state = item.get("win")
+            label = str(state).strip().lower()[:32] if state is not None else "<missing>"
+            win_states[label] = win_states.get(label, 0) + 1
     return {
         "payload_keys": sorted(str(key) for key in payload.keys()),
         "msg_type": type(msg).__name__,
@@ -975,6 +990,8 @@ def _history_payload_shape(response):
         "closed_options_type": type(closed).__name__,
         "closed_options_count": len(closed) if isinstance(closed, list) else None,
         "sample_item_keys": sample_keys,
+        "sample_settlement_metadata": sample_state,
+        "win_state_counts": win_states,
     }
 
 
