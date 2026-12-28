@@ -2384,6 +2384,18 @@ def run():
 
                         direction, force, strategy_name = signal
                         force = float(force)
+                        entry_context = diag.get("entry_context") or {}
+                        logging.info(
+                            "ENTRY_CONTEXT_SNAPSHOT | %s",
+                            json.dumps({
+                                "pair": pair,
+                                "candle_from": candle_from,
+                                "direction": direction,
+                                "strategy": strategy_name,
+                                "score": round(force, 2),
+                                "context": entry_context,
+                            }, ensure_ascii=False, separators=(",", ":"), default=str)
+                        )
                         ai_prediction = predict_shadow(db_conn, ai_features) if ai_features else {"status":"no_prediction"}
                         if ai_prediction.get("status") == "shadow_only":
                             logging.info("IA SOMBRA | par=%s | score_win=%s%% | muestras=%s | no autoriza operaciones",
