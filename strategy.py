@@ -354,6 +354,17 @@ def _full_market_diagnostics(candles):
         50.0 if avg_loss == 0 else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss))
     ema9, ema21, ema50 = (_ema(closes[-max(period * 3, period):], period)
                           for period in (9, 21, 50))
+    # EMA100 is evaluated only on closed candles. A signal exists only on the
+    # candle that crosses the EMA, not while price remains on one side.
+    ema100 = _ema(closes[-300:], 100)
+    ema100_previous = _ema(closes[:-1][-300:], 100) if len(closes) >= 101 else None
+    previous_close = closes[-2] if len(closes) >= 2 else closes[-1]
+    ema100_cross = None
+    if ema100_previous is not None:
+        if previous_close <= ema100_previous and last["close"] > ema100:
+            ema100_cross = "call"
+        elif previous_close >= ema100_previous and last["close"] < ema100:
+            ema100_cross = "put"
     macd_fast = _ema(closes[-78:], 12)
     macd_slow = _ema(closes[-78:], 26)
     macd = macd_fast - macd_slow
@@ -407,6 +418,9 @@ def _full_market_diagnostics(candles):
             "last_10_counts": {"bullish": sum(x["direction"] > 0 for x in recent10), "bearish": sum(x["direction"] < 0 for x in recent10), "doji": sum(x["direction"] == 0 for x in recent10)},
             "last_20_counts": {"bullish": sum(x["direction"] > 0 for x in recent20), "bearish": sum(x["direction"] < 0 for x in recent20), "doji": sum(x["direction"] == 0 for x in recent20)},
             "ema_9": round(ema9, 8), "ema_21": round(ema21, 8), "ema_50": round(ema50, 8),
+            "ema_100": round(ema100, 8),
+            "ema_100_previous": round(ema100_previous, 8) if ema100_previous is not None else None,
+            "ema_100_cross_direction": ema100_cross,
             "ema_alignment": "ALCISTA" if ema9 > ema21 > ema50 else ("BAJISTA" if ema9 < ema21 < ema50 else "MIXTA"),
             "rsi_14": round(rsi, 2), "macd_12_26": round(macd, 8), "atr_14": round(atr14, 8),
             "m5_synthetic": aggregate_context(5), "m15_synthetic": aggregate_context(15),
@@ -792,14 +806,29 @@ def _analyze(df, config=None):
         location_blocked, location_reason = _continuation_entry_location_guard(
             candidate, details, market, config
         )
-        blocked_by_guard = (
-            extension_blocked or alignment_blocked or room_blocked or location_blocked
+        # Hard entry gate: only the candle that crosses EMA100 may open a trade.
+        # CALL requires a close crossing from below to above; PUT from above to below.
+        ema100_cross = market.get("ema_100_cross_direction")
+        ema100_blocked = ema100_cross != direction
+        ema100_reason = (
+            f"Entrada {direction.upper()} bloqueada: no hubo cruce confirmado "
+            "de EMA100 en esta vela M1 cerrada."
+            if ema100_blocked else ""
         )
-        guard_reason = extension_reason or alignment_reason or room_reason or location_reason
+        blocked_by_guard = (
+            extension_blocked or alignment_blocked or room_blocked
+            or location_blocked or ema100_blocked
+        )
+        guard_reason = (
+            extension_reason or alignment_reason or room_reason
+            or location_reason or ema100_reason
+        )
         candidate["room_guard_blocked"] = bool(room_blocked)
         candidate["room_guard_reason"] = room_reason
         candidate["entry_location_guard_blocked"] = bool(location_blocked)
         candidate["entry_location_guard_reason"] = location_reason
+        candidate["ema100_guard_blocked"] = bool(ema100_blocked)
+        candidate["ema100_guard_reason"] = ema100_reason
         candidate["alignment_guard_blocked"] = bool(alignment_blocked)
         candidate["alignment_guard_reason"] = alignment_reason
         total_penalty = (
