@@ -2225,11 +2225,12 @@ def run():
                             "ORDEN M1 | %s | %s | índice=%.1f/100 | %s",
                             pair, direction.upper(), force, strategy_name
                         )
-                        trades_this_minute += 1
+                        if TRADING_ENABLED:
+                            trades_this_minute += 1
                         accepted = ejecutar(pair, direction.lower(), direction, force, strategy_name)
                         SEÑAL = None
-                        if not accepted:
-                            logging.warning("IQ Option rechazó la orden de %s.", pair)
+                        if not accepted and TRADING_ENABLED:
+                            logging.warning("IQ Option rechazó o no confirmó la orden de %s.", pair)
 
                     except Exception:
                         logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
