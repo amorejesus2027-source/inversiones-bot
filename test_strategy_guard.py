@@ -1,7 +1,25 @@
 import unittest
 import pandas as pd
 
-from strategy import (_continuation_extension_guard, _continuation_alignment_guard, _continuation_room_guard, get_reversal_diagnostics, get_reversal_signal)
+from strategy import (_continuation_extension_guard, _continuation_alignment_guard, _continuation_room_guard, _is_rejection_at_zone, get_reversal_diagnostics, get_reversal_signal)
+
+
+class RejectionZoneConsistencyTests(unittest.TestCase):
+    def test_support_rejection_uses_low_touch_even_when_close_is_outside_tolerance(self):
+        candle = {"low": 0.928645, "close": 0.928835}
+        self.assertTrue(_is_rejection_at_zone(candle, 0.928740, 0.0000665, "support"))
+
+    def test_support_rejection_requires_close_recovery(self):
+        candle = {"low": 0.928645, "close": 0.928700}
+        self.assertFalse(_is_rejection_at_zone(candle, 0.928740, 0.0000665, "support"))
+
+    def test_resistance_rejection_uses_high_touch_and_close_below_level(self):
+        candle = {"high": 1.20510, "close": 1.20480}
+        self.assertTrue(_is_rejection_at_zone(candle, 1.20500, 0.00005, "resistance"))
+
+    def test_unknown_zone_side_is_rejected(self):
+        with self.assertRaises(ValueError):
+            _is_rejection_at_zone({"low": 1.0, "close": 1.1}, 1.0, 0.1, "middle")
 
 
 class ContinuationExtensionGuardTests(unittest.TestCase):
