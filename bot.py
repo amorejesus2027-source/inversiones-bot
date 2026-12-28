@@ -2147,8 +2147,8 @@ def run():
                         analyzed += 1
                         ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
-                        diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
-                        signal = get_reversal_signal(df, config=evo_cfg)
+                        diag = get_reversal_diagnostics(df, config=evo_cfg, pair=pair) or {}
+                        signal = get_reversal_signal(df, config=evo_cfg, pair=pair)
 
                         try:
                             resolve_shadow_signals(db_conn, pair, df)
