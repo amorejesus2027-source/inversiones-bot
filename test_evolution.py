@@ -40,6 +40,23 @@ class EvolutionValidationTests(unittest.TestCase):
         ]
         self.assertIsNone(_candidate_threshold(rows, 40.0))
 
+    def test_candidate_respects_active_strategy_score_floor(self):
+        rows = [
+            ("GBPUSD-OTC", "call", float(i), "win" if i % 3 else "loss", 1.0, None)
+            for i in range(1, 101)
+        ]
+        candidate = _candidate_threshold(rows, 53.5, min_threshold=53.5)
+        self.assertIsNotNone(candidate)
+        self.assertGreaterEqual(candidate[1], 53.5)
+        self.assertLessEqual(candidate[1], 58.5)
+
+    def test_candidate_returns_none_when_floor_exceeds_upper_bound(self):
+        rows = [
+            ("GBPUSD-OTC", "put", float(i), "win", 1.0, None)
+            for i in range(1, 101)
+        ]
+        self.assertIsNone(_candidate_threshold(rows, 95.0, min_threshold=95.1))
+
 
 if __name__ == "__main__":
     unittest.main()
