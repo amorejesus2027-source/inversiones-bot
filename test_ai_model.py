@@ -1,38 +1,58 @@
+import math
 import unittest
-import pandas as pd
-from ai_model import FEATURES, extract_features
 
-class AIModeFeatureTests(unittest.TestCase):
-    def candles(self, n=60):
-        rows=[]
-        price=1.2500
-        for i in range(n):
-            o=price
-            c=o+(0.0002 if i%3 != 0 else -0.0001)
-            rows.append({"from": 1800000000+i*60, "open":o, "high":max(o,c)+0.0001,
-                         "low":min(o,c)-0.0001, "close":c, "volume":10})
-            price=c
+import pandas as pd
+
+from ai_model import FEATURES, _sigmoid, extract_features
+
+
+class AIModelFeatureTests(unittest.TestCase):
+    def make_candles(self, count=60):
+        rows = []
+        price = 1.2500
+        for i in range(count):
+            open_price = price
+            close_price = price + (0.0002 if i % 3 else -0.0001)
+            rows.append({
+                "from": 1_800_000_000 + i * 60,
+                "open": open_price,
+                "high": max(open_price, close_price) + 0.0001,
+                "low": min(open_price, close_price) - 0.0001,
+                "close": close_price,
+                "volume": 10,
+            })
+            price = close_price
         return pd.DataFrame(rows)
 
     def test_feature_vector_is_complete_and_finite(self):
-        f=extract_features(self.candles())
-        self.assertEqual(set(f),set(FEATURES))
-        self.assertTrue(all(abs(v)<1e9 for v in f.values()))
+        features = extract_features(self.make_candles())
+        self.assertEqual(set(features), set(FEATURES))
+        self.assertEqual(len(features), len(FEATURES))
+        self.assertTrue(all(math.isfinite(value) for value in features.values()))
 
     def test_insufficient_candles_returns_empty(self):
-        self.assertEqual(extract_features(self.candles(50)),{})
+        self.assertEqual(extract_features(self.make_candles(50)), {})
 
-    def test_uses_50_bar_context(self):
-        df=self.candles(60)
-        base=extract_features(df)
-        changed=df.copy()
-        changed.loc[changed.index[-40], "close"] += 0.0005
-        changed.loc[changed.index[-40], "high"] += 0.0005
-        self.assertNotEqual(base, extract_features(changed))
+    def test_features_change_when_a_candle_in_the_context_changes(self):
+        candles = self.make_candles()
+        baseline = extract_features(candles)
+        changed = candles.copy()
+        index = changed.index[-40]
+        changed.loc[index, "close"] += 0.0005
+        changed.loc[index, "high"] += 0.0005
+        self.assertNotEqual(baseline, extract_features(changed))
 
     def test_invalid_ohlc_is_rejected(self):
-        df=self.candles()
-        df.loc[df.index[-1],"high"]=0.1
-        self.assertEqual(extract_features(df),{})
+        candles = self.make_candles()
+        candles.loc[candles.index[-1], "high"] = 0.1
+        self.assertEqual(extract_features(candles), {})
 
-if __name__ == "__main__": unittest.main()
+    def test_sigmoid_is_bounded_and_monotonic(self):
+        values = [_sigmoid(value) for value in (-100, -2, 0, 2, 100)]
+        self.assertTrue(all(0.0 < value < 1.0 for value in values))
+        self.assertEqual(values, sorted(values))
+        self.assertAlmostEqual(values[2], 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
