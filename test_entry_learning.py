@@ -1,6 +1,6 @@
 import unittest
 
-from evolution import _entry_learning_adjustment
+from evolution import _entry_learning_adjustment, apply_entry_learning
 
 
 class RealOutcomeEntryLearningTests(unittest.TestCase):
@@ -27,6 +27,31 @@ class RealOutcomeEntryLearningTests(unittest.TestCase):
         self.assertEqual(result["wins"], 1)
         self.assertEqual(result["losses"], 1)
         self.assertEqual(result["adjustment"], 0.0)
+
+
+    def test_active_score_threshold_is_preserved_after_learning(self):
+        class Cursor:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def execute(self, *args): pass
+            def fetchall(self):
+                return [("call", "PRESION_5_VELAS", 60.0, "win")] * 12 + [
+                    ("call", "PRESION_5_VELAS", 60.0, "loss")
+                ] * 4
+        class Connection:
+            closed = 0
+            def cursor(self): return Cursor()
+            def rollback(self): pass
+        diagnostics = {
+            "candidates": [{"direction": "call", "logic": "PRESION_5_VELAS", "score": 60.0}],
+            "reasons": [],
+        }
+        result = apply_entry_learning(
+            Connection(), "GBPUSD-OTC", diagnostics,
+            config={"adaptive_min_score": 70.0, "adaptive_min_margin": 5.0}
+        )
+        self.assertIsNone(result.get("signal"))
+        self.assertIn("score>=70.0", result["reasons"][-1])
 
 
 if __name__ == "__main__":
