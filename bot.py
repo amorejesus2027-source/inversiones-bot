@@ -925,7 +925,7 @@ def _get_recent_options_history_bounded(limit=10, timeout=8.0):
     """Read-only, bounded legacy closed-options history query."""
     if iq is None or not callable(getattr(iq, "get_optioninfo", None)):
         return None
-    if not HISTORY_REQUEST_LOCK.acquire(timeout=0.25):
+    if not HISTORY_REQUEST_LOCK.acquire(timeout=min(0.05, max(0.01, float(timeout)))):
         logging.warning("HISTORY_BUSY | existe una consulta de historial sin terminar.")
         return None
     completed = threading.Event()
