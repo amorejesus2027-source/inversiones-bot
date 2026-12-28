@@ -324,30 +324,16 @@ def telegram_worker():
 
 
 def tg(message):
-    """Encola mensajes de análisis, señales, operaciones y avisos en Telegram."""
-    text_message = str(message).strip()
-    if not text_message:
-        return False
-    if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.error("Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID.")
-        return False
-    chunks = []
-    remaining = text_message
-    while len(remaining) > 3900:
-        cut = remaining.rfind("\n", 0, 3900)
-        if cut < 1000:
-            cut = 3900
-        chunks.append(remaining[:cut])
-        remaining = remaining[cut:].lstrip("\n")
-    chunks.append(remaining)
-    for chunk in chunks:
-        try:
-            TG_QUEUE.put_nowait(chunk)
-        except queue.Full:
-            logging.error("Cola Telegram llena; se descartó un mensaje.")
-            return False
-    logging.info("Telegram: %s bloque(s) agregado(s) a la cola.", len(chunks))
-    return True
+    """Telegram está desactivado; el trading y los registros continúan en Railway."""
+    return False
+
+
+def start_telegram():
+    """No inicia workers ni realiza llamadas a Telegram."""
+    if not getattr(start_telegram, "logged", False):
+        logging.info("TELEGRAM_DISABLED | ejecución M1 independiente de Telegram.")
+        start_telegram.logged = True
+    return False
 
 
 def start_telegram():
