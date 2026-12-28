@@ -428,10 +428,7 @@ def _continuation_room_guard(candidate, details, market, config):
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
-    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
-    if breakout:
-        return False, ""
-
+    # Una ruptura no anula el riesgo de entrar directamente contra una zona.
     typical = float(details.get("typical_recent_range") or 0.0)
     room_key = "resistance_distance" if side == "call" else "support_distance"
     room = details.get(room_key)
@@ -445,8 +442,11 @@ def _continuation_room_guard(candidate, details, market, config):
     if room < 0:
         return False, ""
 
-    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.30))
-    max_ranges = max(0.05, min(1.50, max_ranges))
+    # Umbral obligatorio: debe quedar al menos un rango típico completo
+    # hasta la resistencia (CALL) o soporte (PUT). La fuerza de la vela
+    # y una ruptura reciente no permiten saltarse esta protección.
+    max_ranges = float(config.get("continuation_room_guard_max_ranges", 1.00))
+    max_ranges = max(1.00, min(2.00, max_ranges))
     room_ranges = room / typical
     if room_ranges < max_ranges:
         reason = (
@@ -624,6 +624,14 @@ def _analyze(df, config=None):
                 (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
             )
 
+        # Solo se permiten entradas de continuación. Rechazos, barridos y
+        # rupturas aisladas quedan registradas como candidatas bloqueadas.
+        continuation_blocked = not _is_continuation_logic(candidate)
+        continuation_reason = (
+            f"Lógica {candidate.get('logic')} excluida: solo se permiten "
+            "IMPULSO, PRESION_5_VELAS y RETROCESO_Y_REANUDACION."
+            if continuation_blocked else ""
+        )
         extension_blocked, extension_reason = _continuation_extension_guard(
             candidate, details, market, config
         )
@@ -633,8 +641,14 @@ def _analyze(df, config=None):
         room_blocked, room_reason = _continuation_room_guard(
             candidate, details, market, config
         )
-        blocked_by_guard = extension_blocked or alignment_blocked or room_blocked
-        guard_reason = extension_reason or alignment_reason or room_reason
+        blocked_by_guard = (
+            continuation_blocked or extension_blocked or alignment_blocked or room_blocked
+        )
+        guard_reason = (
+            continuation_reason or extension_reason or alignment_reason or room_reason
+        )
+        candidate["continuation_only_blocked"] = bool(continuation_blocked)
+        candidate["continuation_only_reason"] = continuation_reason
         candidate["room_guard_blocked"] = bool(room_blocked)
         candidate["room_guard_reason"] = room_reason
         candidate["alignment_guard_blocked"] = bool(alignment_blocked)
