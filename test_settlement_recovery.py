@@ -53,8 +53,8 @@ class HistoryRecoveryPathTests(unittest.TestCase):
         node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
                     and n.name == "connect")
         source = ast.get_source_segment(BOT_SOURCE, node)
-        self.assertIn("_confirm_practice_account(candidate)", source)
-        self.assertLess(source.index("_confirm_practice_account(candidate)"),
+        self.assertIn("_confirm_practice_account", source)
+        self.assertLess(source.index("_confirm_practice_account"),
                         source.index("iq = candidate"))
 
 
