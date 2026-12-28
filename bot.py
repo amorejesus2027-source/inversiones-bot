@@ -1344,11 +1344,10 @@ def settle_pending_trades():
                             }
                             for row in report_cur.fetchall()
                         ]
-                    if strategy_body_groups:
-                        logging.info(
-                            "APRENDIZAJE ESTRATEGIA_FUERZA | par=%s | grupos=%s",
-                            trade.get("pair", ""), strategy_body_groups,
-                        )
+                    logging.info(
+                        "APRENDIZAJE ESTRATEGIA_FUERZA | par=%s | grupos=%s | minimo_muestras=5",
+                        trade.get("pair", ""), strategy_body_groups,
+                    )
                 logging.info(
                     "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
                     order_id, trade.get("pair"), outcome, profit
