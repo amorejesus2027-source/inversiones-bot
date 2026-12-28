@@ -123,6 +123,58 @@ def main():
             print("Respuesta vacía del historial de IQ Option.")
             return 1
 
+        # Compare the aggregate closed-options history with the individual
+        # betinfo lookup used by the settlement worker. Only query one exact
+        # closed order ID, and isolate the library call behind a hard timeout.
+        msg = response.get("msg") if isinstance(response, dict) else None
+        result = msg.get("result") if isinstance(msg, dict) else None
+        closed_options = result.get("closed_options") if isinstance(result, dict) else None
+        sample_order_id = None
+        if isinstance(closed_options, list):
+            for option in closed_options:
+                if not isinstance(option, dict):
+                    continue
+                raw_id = option.get("id")
+                candidate_ids = raw_id if isinstance(raw_id, (list, tuple)) else [raw_id]
+                sample_order_id = next(
+                    (value for value in candidate_ids
+                     if value is not None and not isinstance(value, bool)),
+                    None,
+                )
+                if sample_order_id is not None:
+                    break
+
+        individual_result = {
+            "requested": sample_order_id is not None,
+            "order_id": sample_order_id,
+        }
+        if sample_order_id is not None:
+            betinfo_result = {}
+            betinfo_done = threading.Event()
+
+            def request_betinfo():
+                try:
+                    betinfo_result["response"] = iq.get_betinfo(int(sample_order_id))
+                except Exception as exc:
+                    betinfo_result["error"] = str(exc)[:200]
+                finally:
+                    betinfo_done.set()
+
+            threading.Thread(
+                target=request_betinfo,
+                name="iq-practice-individual-betinfo",
+                daemon=True,
+            ).start()
+            if not betinfo_done.wait(15.0):
+                individual_result["timeout"] = True
+                individual_result["error"] = "individual betinfo exceeded 15 seconds"
+            elif "error" in betinfo_result:
+                individual_result["error"] = betinfo_result["error"]
+            else:
+                individual_result["response"] = redact(betinfo_result.get("response"))
+        else:
+            individual_result["error"] = "no closed option ID was available in history"
+
         output = {
             "diagnostic": "iqoption_recent_options_read_only",
             "captured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -130,6 +182,7 @@ def main():
             "requested_limit": 10,
             "instrument_type": "binary,turbo (legacy history endpoint)",
             "response": redact(response),
+            "individual_betinfo": individual_result,
         }
         print("BEGIN_REDACTED_IQOPTION_HISTORY_JSON")
         print(json.dumps(output, ensure_ascii=False, indent=2, default=str))
