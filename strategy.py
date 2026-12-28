@@ -767,6 +767,39 @@ def _analyze(df, config=None):
     result["last_opposite_wick_pct"] = round((last["upper_ratio"] if best["direction"] == "call" else last["lower_ratio"]) * 100, 1)
     result["net_progress"] = (last["close"] - candles[-5]["open"]) / max(sum(x["range"] for x in candles[-5:]), 1e-12)
 
+    # Snapshot descriptivo de la entrada para estudiar después las operaciones ganadoras.
+    # No interviene en la puntuación ni modifica los filtros de elegibilidad.
+    recent20 = candles[-20:]
+    typical_range = sorted(x["range"] for x in candles[-21:-1])[len(candles[-21:-1]) // 2]
+    range_low = min(x["low"] for x in recent20)
+    range_high = max(x["high"] for x in recent20)
+    range_span = max(range_high - range_low, 1e-12)
+    directional_run = 0
+    expected_candle_direction = 1 if best["direction"] == "call" else -1
+    for candle in reversed(candles):
+        if candle["direction"] != expected_candle_direction:
+            break
+        directional_run += 1
+    result["entry_context"] = {
+        "direction": best["direction"],
+        "logic": best["logic"],
+        "body_ratio_pct": round(last["body_ratio"] * 100, 2),
+        "upper_wick_pct": round(last["upper_ratio"] * 100, 2),
+        "lower_wick_pct": round(last["lower_ratio"] * 100, 2),
+        "range_vs_typical": round(last["range"] / max(typical_range, 1e-12), 3),
+        "close_position_20": round((last["close"] - range_low) / range_span, 3),
+        "directional_run": directional_run,
+        "trend_20": result.get("context_20_direction"),
+        "trend_50": result.get("context_50_direction"),
+        "efficiency_20": result.get("context_20_efficiency"),
+        "efficiency_50": result.get("context_50_efficiency"),
+        "ema_alignment": result.get("ema_alignment"),
+        "m5_direction": result.get("m5_direction"),
+        "m15_direction": result.get("m15_direction"),
+        "available_room_ranges": result.get("available_room_ranges"),
+        "rsi_14": result.get("rsi_14"),
+    }
+
     if best["score"] < min_score:
         result["reasons"].append(f"Mejor lógica {best['logic']} obtuvo {best['score']:.1f}; mínimo {min_score:.1f}.")
         return result
