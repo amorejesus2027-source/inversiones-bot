@@ -20,7 +20,7 @@ FEATURES = (
     "distance_support_atr", "distance_resistance_atr",
     "hour_sin", "hour_cos",
 )
-MIN_TRAINING_SAMPLES = 50
+MIN_TRAINING_SAMPLES = 100
 MODEL_VERSION = "logistic_sgd_multiscale_v3_50bars"
 
 
@@ -174,6 +174,11 @@ def train_from_settled(conn, min_samples=MIN_TRAINING_SAMPLES):
         train=data[:split]; test=data[split:]
         if len(train)<30 or len(test)<10:
             return {"status":"insufficient_temporal_validation","samples":len(data),"train":len(train),"test":len(test)}
+        # Require both outcomes in each chronological partition; otherwise
+        # holdout metrics can be misleading for a one-class sample.
+        if len({int(y) for _, y in train}) < 2 or len({int(y) for _, y in test}) < 2:
+            return {"status":"insufficient_outcome_diversity","samples":len(data),
+                    "train":len(train),"test":len(test)}
         # Estandarización calculada solo sobre train.
         means=[sum(x[j] for x,_ in train)/len(train) for j in range(len(FEATURES))]
         stds=[math.sqrt(sum((x[j]-means[j])**2 for x,_ in train)/len(train)) or 1.0 for j in range(len(FEATURES))]
