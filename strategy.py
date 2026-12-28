@@ -568,8 +568,30 @@ def _analyze(df, config=None):
         elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
             adjustment -= 1.0
         adjustment = max(-8.0, min(8.0, adjustment))
+        # Experimental M1 entry-location quality adjustment.
+        # Penalize late continuation entries at the edge of the recent range
+        # when the candle is already extended and the directional run is mature.
+        # This is a soft score adjustment, never a hard pair/direction ban.
+        range_pos_key = "range_position_20"
+        close_pos = float(market.get("close_position", 0.5) or 0.5)
+        range_pos = float(market.get(range_pos_key, 0.5) or 0.5)
+        directional_run = int(market.get("directional_run", 0) or 0)
+        run_aligned = (direction == "call" and directional_run >= 3) or (
+            direction == "put" and directional_run <= -3
+        )
+        at_edge = (direction == "call" and range_pos >= 0.90 and close_pos >= 0.85) or (
+            direction == "put" and range_pos <= 0.10 and close_pos <= 0.15
+        )
+        # A confirmed breakout is exempt: range-edge continuation may be valid.
+        breakout = bool(market.get("breakout_up" if direction == "call" else "breakout_down"))
+        late_entry_penalty = 0.0
+        if _is_continuation_logic(candidate) and run_aligned and at_edge and not breakout:
+            late_entry_penalty = min(5.0, 2.0 + max(0, abs(directional_run) - 3) * 1.0)
+        candidate["entry_location_penalty"] = round(late_entry_penalty, 2)
+        adjustment -= late_entry_penalty
         candidate["pre_technical_score"] = candidate["score"]
         candidate["technical_adjustment"] = round(adjustment, 2)
+        candidate["entry_location_penalty"] = round(late_entry_penalty, 2)
         candidate["score"] = round(max(0.0, min(100.0, candidate["score"] + adjustment)), 1)
 
     # Ajuste suave por recorrido disponible hasta la zona contraria.
