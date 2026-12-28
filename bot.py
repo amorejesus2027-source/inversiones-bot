@@ -2403,6 +2403,29 @@ def run():
                         # One canonical snapshot prevents signal/report/learning drift.
                         diag = analyze_market(df, config=evo_cfg) or {}
                         diag = apply_entry_learning(db_conn, pair, diag, config=evo_cfg) if db_conn is not None else diag
+                        market_report = diag.get("market_report") or {}
+                        logging.info(
+                            "MARKET_STRUCTURE_M1 | par=%s | close=%s | soporte=%s | resistencia=%s | "
+                            "posicion_20=%s | tendencia_20=%s | tendencia_50=%s | m5=%s | m15=%s | "
+                            "recorrido=%s | candidatas=%s",
+                            pair, df.iloc[-1].get("close"),
+                            diag.get("support_level"), diag.get("resistance_level"),
+                            market_report.get("range_position_20"),
+                            diag.get("context_20_direction"), diag.get("context_50_direction"),
+                            (market_report.get("m5_synthetic") or {}).get("direction"),
+                            (market_report.get("m15_synthetic") or {}).get("direction"),
+                            diag.get("available_room_ranges"),
+                            [
+                                {
+                                    "logic": item.get("logic"),
+                                    "direction": item.get("direction"),
+                                    "score": item.get("score"),
+                                    "blocked": item.get("blocked_by_guard", False),
+                                    "reason": item.get("guard_reason", ""),
+                                }
+                                for item in (diag.get("candidates") or [])[:6]
+                            ],
+                        )
                         signal = diag.get("signal")
 
                         try:
