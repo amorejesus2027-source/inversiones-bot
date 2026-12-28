@@ -194,3 +194,40 @@ class ContinuationAlignmentGuardTests(unittest.TestCase):
             {"breakout_up": False}, {},
         )
         self.assertFalse(blocked)
+
+
+class MarketFeatureContractTests(unittest.TestCase):
+    def test_market_report_exposes_entry_location_features(self):
+        import pandas as pd
+        from strategy import get_reversal_diagnostics
+        rows = []
+        price = 1.1000
+        for i in range(60):
+            opening = price
+            closing = opening + (0.0002 if i % 3 else -0.0001)
+            rows.append({"open": opening, "high": max(opening, closing) + 0.0001, "low": min(opening, closing) - 0.0001, "close": closing})
+            price = closing
+        report = get_reversal_diagnostics(pd.DataFrame(rows))["market_report"]
+        self.assertIn("close_position", report)
+        self.assertIn("range_position_20", report)
+        self.assertIn("directional_run", report)
+        self.assertGreaterEqual(report["close_position"], 0.0)
+        self.assertLessEqual(report["close_position"], 1.0)
+        self.assertGreaterEqual(report["range_position_20"], 0.0)
+        self.assertLessEqual(report["range_position_20"], 1.0)
+
+    def test_analyze_market_returns_signal_and_diagnostics_together(self):
+        import pandas as pd
+        from strategy import analyze_market, get_reversal_diagnostics, get_reversal_signal
+        rows = []
+        price = 1.1000
+        for i in range(70):
+            opening = price
+            closing = opening + (0.0002 if i % 4 else -0.00005)
+            rows.append({"open": opening, "high": max(opening, closing) + 0.00008, "low": min(opening, closing) - 0.00008, "close": closing})
+            price = closing
+        frame = pd.DataFrame(rows)
+        combined = analyze_market(frame)
+        self.assertIn("market_report", combined)
+        self.assertEqual(combined.get("signal"), get_reversal_signal(frame))
+        self.assertIn("market_report", get_reversal_diagnostics(frame))

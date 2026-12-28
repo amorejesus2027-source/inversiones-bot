@@ -351,6 +351,19 @@ def _full_market_diagnostics(candles):
     prior20 = candles[-21:-1]
     recent_high = max(x["high"] for x in prior20) if prior20 else last["high"]
     recent_low = min(x["low"] for x in prior20) if prior20 else last["low"]
+    # Normalized location features shared with AI and entry-quality scoring.
+    last_range = max(float(last["range"]), 1e-12)
+    close_position = max(0.0, min(1.0, (last["close"] - last["low"]) / last_range))
+    range20_high = max(x["high"] for x in recent20)
+    range20_low = min(x["low"] for x in recent20)
+    range20_span = max(range20_high - range20_low, 1e-12)
+    range_position_20 = max(0.0, min(1.0, (last["close"] - range20_low) / range20_span))
+    directional_run = 0
+    for candle in reversed(candles[-10:]):
+        direction = int(candle["direction"])
+        if direction == 0 or (directional_run and (directional_run > 0) != (direction > 0)):
+            break
+        directional_run += direction
     return {
         "market_report": {
             "data_source": "OHLC IQ OPTION M1; velas cerradas; M5/M15 sintéticas agregadas desde M1",
@@ -362,6 +375,9 @@ def _full_market_diagnostics(candles):
             "rsi_14": round(rsi, 2), "macd_12_26": round(macd, 8), "atr_14": round(atr14, 8),
             "m5_synthetic": aggregate_context(5), "m15_synthetic": aggregate_context(15),
             "recent_20_high": recent_high, "recent_20_low": recent_low,
+            "close_position": round(close_position, 4),
+            "range_position_20": round(range_position_20, 4),
+            "directional_run": directional_run,
             "breakout_up": bool(last["close"] > recent_high), "breakout_down": bool(last["close"] < recent_low),
             "last_candle": {"open": last["open"], "high": last["high"], "low": last["low"], "close": last["close"],
                             "range": last["range"], "body": last["body"], "body_ratio_pct": round(last["body_ratio"] * 100, 2),
@@ -568,6 +584,26 @@ def _analyze(df, config=None):
         elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
             adjustment -= 1.0
         adjustment = max(-8.0, min(8.0, adjustment))
+        # Experimental M1 entry-location quality adjustment.
+        # Penalize late continuation entries at the edge of the recent range
+        # when the candle is already extended and the directional run is mature.
+        # This is a soft score adjustment, never a hard pair/direction ban.
+        close_pos = float(market.get("close_position", 0.5) or 0.5)
+        range_pos = float(market.get("range_position_20", 0.5) or 0.5)
+        directional_run = int(market.get("directional_run", 0) or 0)
+        # Use candidate side consistently; no outer-loop direction variable exists here.
+        run_aligned = (side == "call" and directional_run >= 3) or (
+            side == "put" and directional_run <= -3
+        )
+        at_edge = (side == "call" and range_pos >= 0.90 and close_pos >= 0.85) or (
+            side == "put" and range_pos <= 0.10 and close_pos <= 0.15
+        )
+        breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+        late_entry_penalty = 0.0
+        if _is_continuation_logic(candidate) and run_aligned and at_edge and not breakout:
+            late_entry_penalty = min(5.0, 2.0 + max(0, abs(directional_run) - 3))
+        candidate["entry_location_penalty"] = round(late_entry_penalty, 2)
+        adjustment -= late_entry_penalty
         candidate["pre_technical_score"] = candidate["score"]
         candidate["technical_adjustment"] = round(adjustment, 2)
         candidate["score"] = round(max(0.0, min(100.0, candidate["score"] + adjustment)), 1)
@@ -748,11 +784,16 @@ def _analyze(df, config=None):
     return result
 
 
+def analyze_market(df, config=None):
+    """Run one canonical analysis and return diagnostics plus the selected signal."""
+    return _analyze(df, config)
+
+
 def get_reversal_diagnostics(df, min_force_pct=None, config=None):
-    result = _analyze(df, config)
+    result = analyze_market(df, config)
     result.pop("signal", None)
     return result
 
 
 def get_reversal_signal(df, min_force_pct=None, config=None):
-    return _analyze(df, config).get("signal")
+    return analyze_market(df, config).get("signal")
