@@ -59,6 +59,25 @@ def active_config(conn):
     return dict(DEFAULTS)
 
 
+
+def feature_directions(signal, diag):
+    """Return every side represented by the signal or its shadow candidates."""
+    directions = set()
+    if signal and len(signal) > 0:
+        side = str(signal[0]).lower()
+        if side in {"call", "put"}:
+            directions.add(side)
+    for candidate in (diag or {}).get("candidates") or []:
+        side = str(candidate.get("direction", "")).lower()
+        if side in {"call", "put"}:
+            directions.add(side)
+    side = str((diag or {}).get("candidate_direction", "")).lower()
+    if side in {"call", "put"}:
+        directions.add(side)
+    return sorted(directions)
+
+
+
 def record_features(conn, pair, epoch, direction, diag):
     if conn is None or not epoch: return
     allowed=("force_pct","score","net_progress","aligned_progress","bullish_count","bearish_count","last_force_pct","last_opposite_wick_pct","exhaustion","support_found","support_touches","support_recent_touch","support_reaction","range_expansion","body_deceleration",
@@ -76,7 +95,7 @@ def record_features(conn, pair, epoch, direction, diag):
              "continuation_guard_reason", "candidate_direction", "candidate_logic",
              "blocked_by_guard", "guard_reason", "countertrend_penalty",
              "rebound_risk_penalty", "candidate_count_same_direction", "guarded_candidates",
-             "room_guard_blocked", "room_guard_reason")
+             "room_guard_blocked", "room_guard_reason", "candidates")
     feat={k:diag.get(k) for k in allowed if k in diag}
     try:
         with conn.cursor() as cur:
