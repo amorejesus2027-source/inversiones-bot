@@ -862,11 +862,11 @@ def count_pending_trades():
 
 
 def _extract_betinfo_profit(response, order_id):
-    """Extrae P&L neto de formatos conocidos de betinfo, solo si son terminales.
+    """Return net P&L for one terminal order from IQ Option history/betinfo.
 
-    Los forks de iqoptionapi han entregado tanto (success, payload) como el
-    payload directamente. Se acepta únicamente el registro cuyo ID coincide;
-    una respuesta vacía, parcial o con estado desconocido queda pendiente.
+    Supports the observed legacy history envelope:
+    response.msg.result.closed_options[] where each option's id is a one-item
+    list, plus older betinfo dictionaries keyed by order id.
     """
     payload = response
     if isinstance(response, (tuple, list)):
@@ -876,23 +876,42 @@ def _extract_betinfo_profit(response, order_id):
     if not isinstance(payload, dict):
         return None
     try:
-        result = payload.get("result") or payload
-        data = result.get("data") or result
-        if not isinstance(data, dict):
-            return None
-        item = data.get(str(order_id)) or data.get(int(order_id))
-        if item is None and str(data.get("id", "")) == str(order_id):
-            item = data
+        msg = payload.get("msg")
+        result = msg.get("result") if isinstance(msg, dict) else None
+        closed = result.get("closed_options") if isinstance(result, dict) else None
+        item = None
+        if isinstance(closed, list):
+            for candidate in closed:
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_id = candidate.get("id")
+                ids = candidate_id if isinstance(candidate_id, (list, tuple)) else [candidate_id]
+                if any(
+                    value is not None and not isinstance(value, bool)
+                    and str(value).strip() == str(order_id).strip()
+                    for value in ids
+                ):
+                    item = candidate
+                    break
+
+        if item is None:
+            legacy_result = payload.get("result") or payload
+            data = legacy_result.get("data") or legacy_result
+            if not isinstance(data, dict):
+                return None
+            item = data.get(str(order_id)) or data.get(int(order_id))
+            if item is None and str(data.get("id", "")) == str(order_id):
+                item = data
         if not isinstance(item, dict):
             return None
 
-        # La clave del diccionario no basta: exigir también el ID interno
-        # del registro devuelto por el broker. Ante un campo ausente,
-        # malformado o distinto, no se atribuye ningún resultado a la orden.
         returned_id = item.get("id")
-        if returned_id is None or isinstance(returned_id, bool):
-            return None
-        if str(returned_id).strip() != str(order_id).strip():
+        ids = returned_id if isinstance(returned_id, (list, tuple)) else [returned_id]
+        if not any(
+            value is not None and not isinstance(value, bool)
+            and str(value).strip() == str(order_id).strip()
+            for value in ids
+        ):
             logging.error(
                 "BETINFO_ID_MISMATCH | solicitado=%s | recibido=%s | se conserva pendiente",
                 order_id, returned_id
@@ -903,44 +922,42 @@ def _extract_betinfo_profit(response, order_id):
         if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
             return None
 
-        # El estado terminal del broker es la fuente principal. En algunos
-        # forks, `profit` contiene el retorno/payout (incluye el depósito),
-        # por lo que hacer profit-deposit sin respetar `win` puede convertir
-        # una respuesta `loose` en una falsa ganancia.
-        deposit_raw = item.get("deposit", item.get("amount", 0))
         try:
-            deposit = abs(float(deposit_raw or 0))
+            amount = abs(float(item.get("amount", item.get("deposit", 0)) or 0))
         except (TypeError, ValueError, OverflowError):
-            deposit = 0.0
-        if not math.isfinite(deposit):
+            return None
+        if not math.isfinite(amount):
             return None
 
         if win_state in {"equal", "draw"}:
             return 0.0
         if win_state in {"loose", "lose", "loss"}:
-            # Si el broker declara pérdida, nunca se usa el payout para
-            # inferir una ganancia. La pérdida binaria es el depósito.
-            if deposit > 0:
-                return -deposit
+            return -amount if amount > 0 else None
+
+        # Observed IQ Option closed_options: amount=500, win_amount=890
+        # means gross returned amount 890 and net profit 390.
+        payout_raw = item.get("win_amount")
+        if payout_raw is not None:
             try:
-                raw_profit = float(item.get("profit", 0) or 0)
+                payout = float(payout_raw)
             except (TypeError, ValueError, OverflowError):
                 return None
-            return -abs(raw_profit) if math.isfinite(raw_profit) and raw_profit != 0 else None
+            if not math.isfinite(payout) or amount <= 0:
+                return None
+            net = payout - amount
+            return net if net > 0 else None
 
+        # Older betinfo variants may expose gross profit instead.
         try:
-            profit = float(item["profit"])
+            gross_profit = float(item["profit"])
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(profit):
+        if not math.isfinite(gross_profit):
             return None
-        # Para WIN, forks habituales entregan retorno total en `profit`;
-        # si no hay depósito, se conserva el valor comunicado.
-        net = profit - deposit if deposit > 0 else profit
-        return net if math.isfinite(net) and net > 0 else None
+        net = gross_profit - amount if amount > 0 else gross_profit
+        return net if net > 0 else None
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return None
-
 
 def _get_betinfo_bounded(order_id, timeout=None):
     """Consulta betinfo con espera acotada sin bloquear el hilo M1.
