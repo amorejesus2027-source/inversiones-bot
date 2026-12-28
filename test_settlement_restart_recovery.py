@@ -142,7 +142,7 @@ def make_settlement(db, broker_response):
         "DATABASE_URL": "postgresql://fake/test",
         "iq": FakeIQ(),
         "psycopg2": FakePsycopg(db),
-        "_get_betinfo_bounded": lambda order_id: broker_response,
+        "_get_recent_options_history_bounded": lambda **kwargs: broker_response,
         "_extract_betinfo_profit": None,
         "_extract_iqoption_profit": lambda result: None,
         "settle_ai_sample": lambda *args: False,
