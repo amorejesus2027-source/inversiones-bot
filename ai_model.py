@@ -20,7 +20,7 @@ FEATURES = (
     "distance_support_atr", "distance_resistance_atr",
     "hour_sin", "hour_cos",
 )
-MIN_TRAINING_SAMPLES = 50
+MIN_TRAINING_SAMPLES = 100
 MODEL_VERSION = "logistic_sgd_multiscale_v3_50bars"
 
 
@@ -126,6 +126,33 @@ def _sigmoid(z):
     z=max(-30.0,min(30.0,z)); return 1.0/(1.0+math.exp(-z))
 
 
+
+def _validation_metrics(probabilities, labels, baseline_probability):
+    """Compare holdout predictions with a constant baseline learned only on train."""
+    if not labels or len(probabilities) != len(labels):
+        return {"valid": False, "reason": "empty_or_mismatched_validation"}
+    baseline_probability = max(0.0, min(1.0, float(baseline_probability)))
+    correct = sum(int((float(p) >= 0.5) == bool(y))
+                  for p, y in zip(probabilities, labels))
+    baseline_class = baseline_probability >= 0.5
+    baseline_correct = sum(int(baseline_class == bool(y)) for y in labels)
+    brier = sum((float(p) - float(y)) ** 2
+                for p, y in zip(probabilities, labels)) / len(labels)
+    baseline_brier = sum((baseline_probability - float(y)) ** 2
+                         for y in labels) / len(labels)
+    accuracy = correct / len(labels)
+    baseline_accuracy = baseline_correct / len(labels)
+    return {
+        "valid": accuracy >= baseline_accuracy and brier < baseline_brier,
+        "validation_samples": len(labels),
+        "accuracy_pct": round(100 * accuracy, 2),
+        "baseline_accuracy_pct": round(100 * baseline_accuracy, 2),
+        "brier": round(brier, 5),
+        "baseline_brier": round(baseline_brier, 5),
+        "brier_improvement": round(baseline_brier - brier, 5),
+    }
+
+
 def train_from_settled(conn, min_samples=MIN_TRAINING_SAMPLES):
     """Entrena con el corte temporal más antiguo para entrenamiento y el más reciente para validación."""
     if conn is None or getattr(conn,"closed",1): return {"status":"unavailable","samples":0}
@@ -147,6 +174,11 @@ def train_from_settled(conn, min_samples=MIN_TRAINING_SAMPLES):
         train=data[:split]; test=data[split:]
         if len(train)<30 or len(test)<10:
             return {"status":"insufficient_temporal_validation","samples":len(data),"train":len(train),"test":len(test)}
+        # Require both outcomes in each chronological partition; otherwise
+        # holdout metrics can be misleading for a one-class sample.
+        if len({int(y) for _, y in train}) < 2 or len({int(y) for _, y in test}) < 2:
+            return {"status":"insufficient_outcome_diversity","samples":len(data),
+                    "train":len(train),"test":len(test)}
         # Estandarización calculada solo sobre train.
         means=[sum(x[j] for x,_ in train)/len(train) for j in range(len(FEATURES))]
         stds=[math.sqrt(sum((x[j]-means[j])**2 for x,_ in train)/len(train)) or 1.0 for j in range(len(FEATURES))]
@@ -161,12 +193,17 @@ def train_from_settled(conn, min_samples=MIN_TRAINING_SAMPLES):
             n=len(train)
             for j in range(len(weights)): weights[j]-=lr*(gw[j]/n+reg*weights[j])
             bias-=lr*gb/n
-        correct=0; brier=0.0
+        probabilities=[]; labels=[]
         for x,y in test:
             z=[(x[j]-means[j])/stds[j] for j in range(len(FEATURES))]
-            p=_sigmoid(sum(a*b for a,b in zip(weights,z))+bias)
-            correct += int((p>=0.5)==bool(y)); brier+=(p-y)**2
-        metrics={"validation_samples":len(test),"accuracy_pct":round(100*correct/len(test),2),"brier":round(brier/len(test),5),"train_samples":len(train)}
+            probabilities.append(_sigmoid(sum(a*b for a,b in zip(weights,z))+bias))
+            labels.append(y)
+        # The baseline is estimated from training labels only: no holdout leakage.
+        baseline_probability = sum(y for _, y in train) / len(train)
+        metrics = _validation_metrics(probabilities, labels, baseline_probability)
+        metrics["train_samples"] = len(train)
+        if not metrics["valid"]:
+            return {"status":"candidate_rejected_baseline","samples":len(data),**metrics}
         model={"features":list(FEATURES),"means":means,"stds":stds,"weights":weights,"bias":bias}
         with conn.cursor() as cur:
             cur.execute("INSERT INTO ai_model_runs(model_version,samples,metrics,weights,active) VALUES(%s,%s,%s::jsonb,%s::jsonb,FALSE)",
