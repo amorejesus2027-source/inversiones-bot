@@ -1713,12 +1713,36 @@ def get_df(par, server_time):
     df = df.rename(columns={"max": "high", "min": "low"})
     if "from" in df.columns:
         starts = pd.to_numeric(df["from"], errors="coerce")
-        df = df.loc[starts + TIMEFRAME <= int(server_time)].copy()
+        df = df.loc[starts.notna() & (starts + TIMEFRAME <= int(server_time))].copy()
+        df["from"] = pd.to_numeric(df["from"], errors="coerce")
+        # IQ Option puede devolver timestamps repetidos al refrescar el historial.
+        # Una sola fila por vela evita duplicar peso en tendencia, niveles y patrones.
+        df = df.sort_values("from").drop_duplicates(subset=["from"], keep="last")
     elif "to" in df.columns:
         ends = pd.to_numeric(df["to"], errors="coerce")
-        df = df.loc[ends <= int(server_time)].copy()
+        df = df.loc[ends.notna() & (ends <= int(server_time))].copy()
+        df["to"] = pd.to_numeric(df["to"], errors="coerce")
+        df = df.sort_values("to").drop_duplicates(subset=["to"], keep="last")
 
-    return df.sort_values("from").reset_index(drop=True) if "from" in df.columns else df
+    # Excluir velas OHLC corruptas antes de que entren al análisis o al aprendizaje.
+    price_columns = ["open", "high", "low", "close"]
+    if not all(column in df.columns for column in price_columns):
+        logging.warning("%s: respuesta de velas sin todas las columnas OHLC; análisis omitido.", par)
+        return pd.DataFrame()
+    for column in price_columns:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+    valid_prices = df[price_columns].notna().all(axis=1)
+    valid_prices &= df[price_columns].apply(lambda column: column.map(math.isfinite)).all(axis=1)
+    valid_prices &= (df["low"] > 0) & (df["high"] >= df["low"])
+    valid_prices &= (df["high"] >= df[["open", "close"]].max(axis=1))
+    valid_prices &= (df["low"] <= df[["open", "close"]].min(axis=1))
+    rejected = int((~valid_prices).sum())
+    if rejected:
+        logging.warning("%s: se excluyeron %s velas con OHLC inválido.", par, rejected)
+    df = df.loc[valid_prices].copy()
+
+    sort_column = "from" if "from" in df.columns else ("to" if "to" in df.columns else None)
+    return df.sort_values(sort_column).reset_index(drop=True) if sort_column else df.reset_index(drop=True)
 
 
 
@@ -1931,6 +1955,7 @@ def get_all_available_pairs():
     }
     # Intersección estricta: aunque haya otros OTC abiertos, se ignoran.
     normalized = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized]
+    missing_from_turbo = [pair for pair in PARES_PREFERIDOS if pair not in opened_normalized]
 
     supported = get_supported_const_pairs()
     if supported is None:
@@ -1940,6 +1965,14 @@ def get_all_available_pairs():
 
     compatible = [pair for pair in normalized if pair in supported]
     unsupported = [pair for pair in normalized if pair not in supported]
+    diagnostic_state = (tuple(missing_from_turbo), tuple(unsupported))
+    if getattr(get_all_available_pairs, "_last_diagnostic_state", None) != diagnostic_state:
+        logging.warning(
+            "DIAGNOSTICO_PARES_PREFERIDOS | ausentes_en_TURBO=%s | "
+            "abiertos_pero_no_reconocidos_por_API=%s | abiertos_y_reconocidos=%s",
+            missing_from_turbo, unsupported, compatible
+        )
+        get_all_available_pairs._last_diagnostic_state = diagnostic_state
     if unsupported:
         logging.warning(
             "OTC TURBO descartados: %s activos abiertos no existen en ACTIVES de iqoptionapi: %s",
