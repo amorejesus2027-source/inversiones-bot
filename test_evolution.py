@@ -42,7 +42,7 @@ class EvolutionValidationTests(unittest.TestCase):
 
     def test_candidate_respects_active_strategy_score_floor(self):
         rows = [
-            ("GBPUSD-OTC", "call", float(i), "win" if i % 3 else "loss", 1.0, None)
+            ("GBPUSD-OTC", "call", 45.0 + (i - 1) * 0.55, "win" if i % 3 else "loss", 1.0, None)
             for i in range(1, 101)
         ]
         candidate = _candidate_threshold(rows, 53.5, min_threshold=53.5)
