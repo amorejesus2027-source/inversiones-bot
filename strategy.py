@@ -479,7 +479,7 @@ def _continuation_room_guard(candidate, details, market, config):
     return False, ""
 
 
-def _analyze(df, config=None):
+def _analyze(df, config=None, pair=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
     min_margin = float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN))
@@ -734,6 +734,10 @@ def _analyze(df, config=None):
     if best["score"] < min_score:
         result["reasons"].append(f"Mejor lógica {best['logic']} obtuvo {best['score']:.1f}; mínimo {min_score:.1f}.")
         return result
+    pair_overrides = config.get("pair_direction_min_force_pct", {}) or {}
+    direction_key = f"{pair}|{best['direction']}" if pair else None
+    if direction_key and direction_key in pair_overrides:
+        min_force_pct = float(pair_overrides[direction_key])
     if min_force_pct > 0 and best["score"] < min_force_pct:
         result["reasons"].append(
             f"Fuerza {best['score']:.1f} inferior al mínimo evolutivo aprobado {min_force_pct:.1f}."
@@ -748,11 +752,11 @@ def _analyze(df, config=None):
     return result
 
 
-def get_reversal_diagnostics(df, min_force_pct=None, config=None):
-    result = _analyze(df, config)
+def get_reversal_diagnostics(df, min_force_pct=None, config=None, pair=None):
+    result = _analyze(df, config, pair=pair)
     result.pop("signal", None)
     return result
 
 
-def get_reversal_signal(df, min_force_pct=None, config=None):
-    return _analyze(df, config).get("signal")
+def get_reversal_signal(df, min_force_pct=None, config=None, pair=None):
+    return _analyze(df, config, pair=pair).get("signal")

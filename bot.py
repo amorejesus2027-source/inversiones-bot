@@ -2055,12 +2055,12 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
+        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (activación automática solo tras validación holdout).",
         MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
-       "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
+       "Memoria: cada vela cerrada y su secuencia siguiente. Evolución: activación versionada tras validación holdout.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
 
@@ -2071,15 +2071,16 @@ def run():
                 LAST_EVOLUTION_CHECK = time.time()
                 report = run_evolution(db_conn, min_samples=EVOLUTION_MIN_SAMPLES)
                 logging.info("EVOLUCIÓN | %s", report)
-                # La versión instalada de evolution.py crea propuestas inactivas.
-                # Informamos al usuario, pero no activamos parámetros sin revisión.
-                if report.get("status") == "PROPOSAL_ONLY":
+                # Solo se notifica una activación que superó el holdout cronológico.
+                if report.get("status") == "AUTO_ACTIVATED":
                     tg(
-                        "🧬 PROPUESTA DE EVOLUCIÓN GUARDADA\n"
-                        "No modifica la estrategia activa hasta aprobar la versión en PostgreSQL.\n"
+                        "🧬 EVOLUCIÓN VALIDADA Y ACTIVADA\n"
+                        "La nueva versión superó la validación holdout.\n"
                         f"Versión: {report.get('version', 'N/D')}\n"
                         f"Cambios: {report.get('changes', {})}"
                     )
+                elif report.get("status") in {"HOLDOUT_REJECTED", "INSUFFICIENT_DATA", "NO_VALID_CANDIDATE"}:
+                    logging.info("EVOLUCIÓN SIN CAMBIOS | %s", report.get("status"))
             # No se consulta get_server_timestamp aquí: algunos forks de iqoptionapi
             # pueden dejar esa llamada esperando y congelar el bucle principal.
             # Railway mantiene el reloj del contenedor sincronizado por UTC.
@@ -2146,8 +2147,8 @@ def run():
                         analyzed += 1
                         ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
-                        diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
-                        signal = get_reversal_signal(df, config=evo_cfg)
+                        diag = get_reversal_diagnostics(df, config=evo_cfg, pair=pair) or {}
+                        signal = get_reversal_signal(df, config=evo_cfg, pair=pair)
 
                         try:
                             resolve_shadow_signals(db_conn, pair, df)

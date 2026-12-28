@@ -92,101 +92,191 @@ def _wilson_lower(wins, n, z=1.28):
     return (p+z*z/(2*n)-z*math.sqrt((p*(1-p)+z*z/(4*n))/n))/den
 
 
-def run_evolution(conn, min_samples=40):
-    """Ajusta umbrales solo cuando el histórico real aporta evidencia suficiente.
+def _rate(rows, threshold):
+    selected = [r for r in rows if r[2] is not None and float(r[2]) >= threshold]
+    n = len(selected)
+    wins = sum(1 for r in selected if str(r[3]).lower() == "win")
+    return {"n": n, "wins": wins, "rate": wins / n if n else 0.0}
 
-    Usa datos aceptados/liquidados y evalúa por separado entrenamiento y holdout.
-    Mantiene límites rígidos en riesgo/ejecución. No usa learning_shadow como P&L.
-    """
-    if conn is None or getattr(conn,"closed",1): return {"status":"NO_DB"}
-    current=active_config(conn); candidate=dict(DEFAULTS); candidate.update(current)
-    details={"source":"broker_closed_trades_only","min_samples":min_samples,"changes":{},"groups":[]}
+
+def _profit(rows, threshold):
+    selected = [r for r in rows if r[2] is not None and float(r[2]) >= threshold]
+    return sum(float(r[4] or 0.0) for r in selected)
+
+
+def _candidate_threshold(train, current_threshold, min_threshold=0.0):
+    forces = sorted(float(r[2]) for r in train if r[2] is not None)
+    if not forces:
+        return None
+    lower = max(float(min_threshold), float(current_threshold) - 5.0)
+    upper = min(95.0, float(current_threshold) + 5.0)
+    if lower > upper:
+        return None
+    proposals = sorted(set(
+        round(max(0.0, min(95.0, forces[int((len(forces)-1)*q)])), 1)
+        for q in (0.20, 0.30, 0.40, 0.50, 0.60)
+    ))
+    viable = []
+    for threshold in proposals:
+        bounded = round(max(lower, min(upper, threshold)), 1)
+        metric = _rate(train, bounded)
+        if metric["n"] >= max(20, int(len(train)*0.60)):
+            viable.append((metric["rate"], bounded, metric))
+    return max(viable, key=lambda x: (x[0], -x[1])) if viable else None
+
+
+def run_evolution(conn, min_samples=40):
+    """Aprende um umbral por par/dirección con validación cronológica independiente."""
+    if conn is None or getattr(conn, "closed", 1):
+        return {"status": "NO_DB"}
+    current = active_config(conn)
+    candidate = dict(DEFAULTS)
+    candidate.update(current)
+    overrides = dict(current.get("pair_direction_min_force_pct") or {})
+    details = {"source": "broker_closed_trades_only", "min_samples": int(min_samples),
+               "changes": {}, "groups": [], "activation": "unchanged"}
     try:
         with conn.cursor() as cur:
-            cur.execute("""SELECT pair, LOWER(execution_direction), COUNT(*) n,
-                COUNT(*) FILTER(WHERE outcome='win') wins,
-                COUNT(*) FILTER(WHERE outcome='loss') losses,
-                COALESCE(SUM(result_profit),0) pnl
-                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
-                GROUP BY pair,LOWER(execution_direction) HAVING COUNT(*) >= %s""",(int(min_samples),))
-            groups=cur.fetchall()
-            # Estrategia/dirección se evalúan por ventanas cronológicas de operaciones.
-            cur.execute("""SELECT pair, LOWER(execution_direction), force, outcome, result_profit, created_at
-                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
-                ORDER BY created_at DESC LIMIT 2000""")
-            trades=cur.fetchall()
-            # Panel automático de evaluación por estrategia y dirección. Es
-            # descriptivo: no activa ni bloquea estrategias con muestras pequeñas.
+            cur.execute("""SELECT pair, LOWER(execution_direction), force, outcome,
+                result_profit, created_at
+                FROM (
+                    SELECT pair, LOWER(execution_direction) AS execution_direction,
+                           force, outcome, result_profit, created_at
+                    FROM trade_history
+                    WHERE status='accepted'
+                      AND outcome IN ('win','loss')
+                      AND force IS NOT NULL
+                    ORDER BY created_at DESC
+                    LIMIT 10000
+                ) AS recent_trades
+                ORDER BY created_at ASC""")
+            trades = cur.fetchall()
             cur.execute("""SELECT pair, strategy, LOWER(execution_direction), COUNT(*) n,
                 COUNT(*) FILTER(WHERE outcome='win') wins,
                 COUNT(*) FILTER(WHERE outcome='loss') losses,
                 COALESCE(SUM(result_profit),0) pnl
-                FROM trade_history
-                WHERE status='accepted' AND outcome IN ('win','loss')
-                GROUP BY pair, strategy, LOWER(execution_direction)
-                ORDER BY COUNT(*) DESC""")
-            strategy_rows=cur.fetchall()
-        for pair,side,n,wins,losses,pnl in groups:
-            n=int(n); wins=int(wins); losses=int(losses); rate=wins/n
-            details["groups"].append({"pair":pair,"direction":side,"n":n,"wins":wins,"losses":losses,"win_rate":round(rate*100,2),"pnl":float(pnl or 0),"wilson_lower":round(_wilson_lower(wins,n),4)})
+                FROM trade_history WHERE status='accepted' AND outcome IN ('win','loss')
+                GROUP BY pair, strategy, LOWER(execution_direction) ORDER BY COUNT(*) DESC""")
+            strategy_rows = cur.fetchall()
+
+        grouped = {}
+        for row in trades:
+            key = (str(row[0]), str(row[1]).lower())
+            grouped.setdefault(key, []).append(row)
         details["strategy_direction_stats"] = [
-            {"pair":r[0], "strategy":r[1], "direction":r[2], "n":int(r[3]),
-             "wins":int(r[4]), "losses":int(r[5]),
-             "win_rate":round(100.0*int(r[4])/max(1,int(r[3])),2), "pnl":float(r[6] or 0)}
+            {"pair": r[0], "strategy": r[1], "direction": r[2], "n": int(r[3]),
+             "wins": int(r[4]), "losses": int(r[5]),
+             "win_rate": round(100*int(r[4])/max(1,int(r[3])),2), "pnl": float(r[6] or 0)}
             for r in strategy_rows
         ]
-        # Se cambia la exigencia de fuerza según resultados de operaciones reales
-        # con fuerza registrada; se exige muestra y rentabilidad positiva.
-        force_rows=[r for r in trades if r[2] is not None]
-        if len(force_rows)>=min_samples:
-            # Comparación temporal 70/30: no aprobar un candidato si el holdout empeora.
-            ordered=list(reversed(force_rows)); split=max(1,int(len(ordered)*0.7)); train=ordered[:split]; test=ordered[split:]
-            def stats(rows):
-                if not rows:return (0,0.0)
-                ww=sum(1 for x in rows if x[3]=='win'); return len(rows),ww/len(rows)
-            tn,tr=stats(train); hn,hr=stats(test)
-            details["train"]={"n":tn,"win_rate":round(tr*100,2)}; details["holdout"]={"n":hn,"win_rate":round(hr*100,2)}
-            if tn>=20 and hn>=10 and hr>=0.52 and (not test or hr>=tr-0.05):
-                # Fuerza adaptativa basada en percentil de fuerza de ganadoras;
-                # no se interpreta como probabilidad de éxito.
-                winning=[float(x[2]) for x in train if x[3]=='win' and x[2] is not None]
-                if len(winning)>=15:
-                    winning.sort(); threshold=winning[max(0,int(len(winning)*0.20))]
-                    candidate["min_force_pct"]=max(0.0,min(95.0,round(threshold,1)))
-                    details["changes"]["min_force_pct"]={"from":current.get("min_force_pct",0),"to":candidate["min_force_pct"]}
-        # La selección de pares se mantiene abierta; los pares con evidencia negativa
-        # se filtran por una lista versionada, nunca se infiere de muestras escasas.
-        bad=[g[0] for g in groups if int(g[2])>=min_samples and _wilson_lower(int(g[3]),int(g[2]))<0.45 and float(g[5] or 0)<0]
-        candidate["excluded_pairs"]=sorted(set(bad))
-        details["changes"]["excluded_pairs"]={"from":current.get("excluded_pairs",[]),"to":candidate["excluded_pairs"]}
-        # La configuración solo se versiona si hay evidencia; ejecución y riesgo quedan fijos.
-        changed=candidate!=current
-        if changed:
-            # Los candidatos quedan INACTIVOS. La estrategia activa solo cambia
-            # mediante aprobación explícita y una activación manual/versionada.
-            encoded = json.dumps(candidate)
+
+        for (pair, side), rows in grouped.items():
+            n = len(rows)
+            wins = sum(1 for r in rows if str(r[3]).lower() == "win")
+            pnl = sum(float(r[4] or 0) for r in rows)
+            item = {"pair": pair, "direction": side, "n": n, "wins": wins,
+                    "losses": n-wins, "win_rate": round(100*wins/max(1,n),2),
+                    "pnl": round(pnl,4)}
+            if n < max(100, int(min_samples)):
+                item["status"] = "INSUFFICIENT_GROUP_DATA"
+                details["groups"].append(item)
+                continue
+            split = int(n*0.70)
+            train, holdout = rows[:split], rows[split:]
+            key = f"{pair}|{side}"
+            # La puntuación mínima de la estrategia ya es un filtro activo.
+            # El umbral evolutivo no debe nacer en 0, porque los primeros ajustes
+            # quedarían entre 0 y 5 y no cambiarían ninguna decisión real.
+            strategy_floor = float(current.get("adaptive_min_score", 53.5) or 53.5)
+            current_threshold = max(
+                strategy_floor,
+                float(overrides.get(key, current.get("min_force_pct", 0.0)) or 0.0),
+            )
+            baseline = _rate(holdout, current_threshold)
+            baseline_pnl = _profit(holdout, current_threshold)
+            proposal = _candidate_threshold(train, current_threshold, strategy_floor)
+            item["baseline_holdout"] = {
+                "n": baseline["n"], "win_rate": round(100*baseline["rate"],2),
+                "threshold": current_threshold, "pnl": round(baseline_pnl, 4)
+            }
+            if not proposal:
+                item["status"] = "NO_VALID_CANDIDATE"
+                details["groups"].append(item)
+                continue
+            _, new_threshold, train_metric = proposal
+            test_metric = _rate(holdout, new_threshold)
+            uplift = test_metric["rate"] - baseline["rate"]
+            candidate_pnl = _profit(holdout, new_threshold)
+            item["candidate"] = {"threshold": new_threshold,
+                "train_n": train_metric["n"],
+                "train_win_rate": round(100*train_metric["rate"],2),
+                "holdout_n": test_metric["n"],
+                "holdout_win_rate": round(100*test_metric["rate"],2),
+                "uplift_pp": round(uplift*100,2), "holdout_pnl": round(candidate_pnl,4)}
+            min_test_n = max(30, int(len(holdout)*0.60))
+            if (test_metric["n"] >= min_test_n and test_metric["rate"] >= 0.52
+                and uplift >= 0.02 and candidate_pnl > 0 and candidate_pnl > baseline_pnl
+                and new_threshold != current_threshold):
+                overrides[key] = new_threshold
+                details["changes"][key] = {"from": current_threshold, "to": new_threshold,
+                                           "holdout_uplift_pp": round(uplift*100,2)}
+                item["status"] = "VALIDATED"
+            else:
+                item["status"] = "HOLDOUT_REJECTED"
+            details["groups"].append(item)
+
+        if details["changes"]:
+            candidate["pair_direction_min_force_pct"] = overrides
             with conn.cursor() as cur:
-                cur.execute("SELECT version FROM evolution_config WHERE active=FALSE AND config=%s::jsonb ORDER BY version DESC LIMIT 1", (encoded,))
-                existing = cur.fetchone()
-                if existing:
-                    version = existing[0]
-                    details["status"] = "PROPOSAL_EXISTS"
-                else:
-                    cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config"); version=cur.fetchone()[0]
-                    cur.execute("INSERT INTO evolution_config(version,config,source,metrics,active) VALUES(%s,%s::jsonb,'real_trade_proposal',%s::jsonb,FALSE)",(version,encoded,json.dumps(details,default=str)))
-                    details["status"] = "PROPOSAL_ONLY"
-            details["version"]=version
-        else: details["status"]="NO_CHANGE"
-        with conn.cursor() as cur: cur.execute("INSERT INTO evolution_runs(status,details) VALUES(%s,%s::jsonb)",(details["status"],json.dumps(details,default=str)))
-        conn.commit(); return details
+                cur.execute("SELECT COALESCE(MAX(version),0)+1 FROM evolution_config")
+                version = int(cur.fetchone()[0])
+                cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
+                cur.execute("""INSERT INTO evolution_config
+                    (version,config,source,metrics,active)
+                    VALUES(%s,%s::jsonb,'validated_auto_pair_direction',%s::jsonb,TRUE)""",
+                    (version, json.dumps(candidate), json.dumps(details, default=str)))
+            details["version"] = version
+            details["status"] = "AUTO_ACTIVATED"
+            details["activation"] = "validated_pair_direction_holdout"
+        else:
+            details["status"] = "NO_VALIDATED_CHANGES"
+
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO evolution_runs(status,details) VALUES(%s,%s::jsonb)",
+                        (details["status"], json.dumps(details, default=str)))
+        conn.commit()
+        return details
     except Exception:
-        conn.rollback(); logging.exception("Fallo la evaluación evolutiva")
-        return {"status":"ERROR"}
+        conn.rollback()
+        logging.exception("Falló la evaluación evolutiva")
+        return {"status": "ERROR"}
+
+
+def rollback_evolution(conn, version):
+    """Reactiva una versión existente; la versión actual queda inactiva."""
+    if conn is None or getattr(conn, "closed", 1):
+        return {"status": "NO_DB"}
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT config FROM evolution_config WHERE version=%s", (int(version),))
+            if not cur.fetchone():
+                conn.rollback()
+                return {"status": "VERSION_NOT_FOUND", "version": int(version)}
+            cur.execute("UPDATE evolution_config SET active=FALSE WHERE active=TRUE")
+            cur.execute("UPDATE evolution_config SET active=TRUE WHERE version=%s", (int(version),))
+            cur.execute("INSERT INTO evolution_runs(status,details) VALUES('ROLLBACK',%s::jsonb)",
+                        (json.dumps({"reactivated_version": int(version)}),))
+        conn.commit()
+        return {"status": "ROLLED_BACK", "version": int(version)}
+    except Exception:
+        conn.rollback()
+        logging.exception("No se pudo revertir la configuración evolutiva")
+        return {"status": "ERROR"}
 
 
 # Contrato público de importación utilizado por bot.py.
 # Mantener estos nombres estables evita despliegues mezclados entre versiones.
-__all__ = ["init_evolution", "active_config", "record_features", "run_evolution"]
+__all__ = ["init_evolution", "active_config", "record_features", "run_evolution", "rollback_evolution"]
 
 # Alias de compatibilidad para herramientas o despliegues que usen el nombre largo.
 initialize_evolution = init_evolution
