@@ -488,11 +488,11 @@ def _continuation_alignment_guard(candidate, details, market, config):
 
 
 def _continuation_entry_location_guard(candidate, details, market, config):
-    """Evita continuaciones tardías en el borde del rango o sin recorrido útil."""
+    """Exige recorrido útil a toda entrada; evita continuaciones tardías en extremos."""
     enabled = config.get("continuation_entry_location_guard_enabled", True)
     if isinstance(enabled, str):
         enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
-    if not enabled or not _is_continuation_logic(candidate):
+    if not enabled:
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
@@ -513,17 +513,20 @@ def _continuation_entry_location_guard(candidate, details, market, config):
                 f"{room_ranges:.3f} rangos hasta la zona contraria; mínimo {min_room:.2f}."
             )
 
-    range_position = float(market.get("range_position_20", 0.5) or 0.5)
-    run = int(market.get("directional_run", 0) or 0)
-    at_edge = (side == "call" and range_position >= 0.90) or (
-        side == "put" and range_position <= 0.10
-    )
-    if at_edge and abs(run) >= 2 and not breakout:
-        return True, (
-            f"Entrada {side.upper()} tardía bloqueada: precio en el extremo del "
-            f"rango de 20 velas (posición {range_position:.3f}, secuencia {run}); "
-            "se espera retroceso o ruptura confirmada."
+    # El filtro de entrada tardía se aplica solo a continuaciones: los rechazos
+    # genuinos en soporte/resistencia necesitan poder operar desde el extremo.
+    if _is_continuation_logic(candidate):
+        range_position = float(market.get("range_position_20", 0.5) or 0.5)
+        run = int(market.get("directional_run", 0) or 0)
+        at_edge = (side == "call" and range_position >= 0.90) or (
+            side == "put" and range_position <= 0.10
         )
+        if at_edge and abs(run) >= 2 and not breakout:
+            return True, (
+                f"Entrada {side.upper()} tardía bloqueada: precio en el extremo del "
+                f"rango de 20 velas (posición {range_position:.3f}, secuencia {run}); "
+                "se espera retroceso o ruptura confirmada."
+            )
     return False, ""
 
 
