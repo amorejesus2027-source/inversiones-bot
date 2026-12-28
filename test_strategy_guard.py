@@ -1,7 +1,26 @@
+import ast
+import pathlib
 import unittest
 import pandas as pd
 
 from strategy import (_continuation_extension_guard, _continuation_alignment_guard, _continuation_room_guard, _is_rejection_at_zone, get_reversal_diagnostics, get_reversal_signal)
+
+
+class OTCUniverseConfigurationTests(unittest.TestCase):
+    def test_requested_pairs_are_in_fixed_universe_and_limit_covers_them(self):
+        source = pathlib.Path(__file__).with_name("bot.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in {"PARES_PREFERIDOS", "MAX_PARES"}:
+                        values[target.id] = ast.literal_eval(node.value)
+        pairs = values["PARES_PREFERIDOS"]
+        self.assertIn("GBPUSD-OTC", pairs)
+        self.assertIn("USDCHF-OTC", pairs)
+        self.assertEqual(len(pairs), len(set(pairs)))
+        self.assertGreaterEqual(values["MAX_PARES"], len(pairs))
 
 
 class RejectionZoneConsistencyTests(unittest.TestCase):
