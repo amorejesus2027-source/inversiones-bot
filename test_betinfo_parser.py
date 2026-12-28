@@ -69,4 +69,44 @@ class BetinfoParserTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    unittest.main()class BetinfoParserTests(unittest.TestCase):
+    def history(self, order_id, state, amount=500, payout=0):
+        return {"name":"api_game_getoptions_result","msg":{
+            "isSuccessful":True,"statusCode":200,"result":{"closed_options":[{
+                "id":[order_id],"active":"USDCHF-OTC","amount":amount,
+                "win_amount":payout,"win":state,"option_type":"turbo"
+            }],"open_options":[]}}}
+
+    def test_observed_history_win_is_gross_payout_minus_stake(self):
+        self.assertEqual(_extract_betinfo_profit(self.history(14578977643,"win",500,890),14578977643),390)
+
+    def test_observed_history_loss_is_negative_stake(self):
+        self.assertEqual(_extract_betinfo_profit(self.history(14578973514,"loose",500,0),14578973514),-500)
+
+    def test_draw_is_zero(self):
+        self.assertEqual(_extract_betinfo_profit(self.history(13,"equal",500,500),13),0)
+
+    def test_requires_exact_order_id(self):
+        self.assertIsNone(_extract_betinfo_profit(self.history(14,"loose"),15))
+
+    def test_rejects_unknown_or_open_state(self):
+        self.assertIsNone(_extract_betinfo_profit(self.history(14,"pending",500,890),14))
+
+    def test_rejects_duplicate_order_id_records(self):
+        response=self.history(14,"win",500,890)
+        response["msg"]["result"]["closed_options"].append(response["msg"]["result"]["closed_options"][0])
+        self.assertIsNone(_extract_betinfo_profit(response,14))
+
+    def test_rejects_failed_envelope(self):
+        response=self.history(14,"win",500,890)
+        response["msg"]["isSuccessful"]=False
+        self.assertIsNone(_extract_betinfo_profit(response,14))
+
+    def test_rejects_non_finite_or_missing_payout(self):
+        self.assertIsNone(_extract_betinfo_profit(self.history(14,"win",500,float("nan")),14))
+        response=self.history(14,"win",500,0)
+        self.assertIsNone(_extract_betinfo_profit(response,14))
+
+
+if __name__ == "__main__":
     unittest.main()
