@@ -90,7 +90,7 @@ PARES_PREFERIDOS = [
     "USDSGD-OTC",       # 7. USD/SGD (OTC)
     "GBPUSD-OTC",       # 8. GBP/USD (OTC) - añadido para análisis M1
 ]
-MAX_PARES = 8  # Analiza hasta ocho pares preferidos si están abiertos y reconocidos por la API.
+MAX_PARES = 0  # 0 = analizar todos los pares OTC TURBO abiertos y reconocidos por la API.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1998,8 +1998,9 @@ def get_all_available_pairs():
         for x in opened
         if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     }
-    # Intersección estricta: aunque haya otros OTC abiertos, se ignoran.
-    normalized = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized]
+    # Analiza todos los pares OTC abiertos; no limita el universo a la lista
+    # autorizada para operar. La ejecución real sigue protegida por PARES_PREFERIDOS.
+    normalized = sorted(opened_normalized)
     missing_from_turbo = [pair for pair in PARES_PREFERIDOS if pair not in opened_normalized]
 
     supported = get_supported_const_pairs()
@@ -2010,11 +2011,11 @@ def get_all_available_pairs():
 
     compatible = [pair for pair in normalized if pair in supported]
     unsupported = [pair for pair in normalized if pair not in supported]
-    diagnostic_state = (tuple(missing_from_turbo), tuple(unsupported))
+    diagnostic_state = (tuple(missing_from_turbo), tuple(unsupported), tuple(compatible))
     if getattr(get_all_available_pairs, "_last_diagnostic_state", None) != diagnostic_state:
-        logging.warning(
-            "DIAGNOSTICO_PARES_PREFERIDOS | ausentes_en_TURBO=%s | "
-            "abiertos_pero_no_reconocidos_por_API=%s | abiertos_y_reconocidos=%s",
+        logging.info(
+            "DIAGNOSTICO_UNIVERSO_OTC | preferidos_ausentes_en_TURBO=%s | "
+            "abiertos_pero_no_reconocidos_por_API=%s | todos_abiertos_y_reconocidos=%s",
             missing_from_turbo, unsupported, compatible
         )
         get_all_available_pairs._last_diagnostic_state = diagnostic_state
@@ -2029,9 +2030,10 @@ def get_all_available_pairs():
     pares_seleccionados = compatible[:MAX_PARES] if MAX_PARES > 0 else compatible
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO OTC UTILIZABLE | TURBO_abiertos=%s | reconocidos_por_api=%s | "
-        "lista_fija=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
-        total_turbo, total_compatibles, PARES_PREFERIDOS, MAX_PARES, len(pares_seleccionados), pares_seleccionados
+        "UNIVERSO OTC M1 | TURBO_abiertos=%s | reconocidos_por_api=%s | "
+        "limite_analisis=%s | seleccionados=%s | pares=%s | lista_operacion_autorizada=%s",
+        total_turbo, total_compatibles, MAX_PARES, len(pares_seleccionados),
+        pares_seleccionados, PARES_PREFERIDOS
     )
     if not pares_seleccionados:
         logging.error("No hay pares OTC que estén abiertos en TURBO y reconocidos por iqoptionapi.")
@@ -2302,9 +2304,9 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
-        MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
+        "Bot listo | OTC TURBO | análisis de TODOS los pares M1 abiertos y reconocidos | "
+        "límite de análisis=%s, máximo %s orden(es) por minuto | motor adaptativo OHLC M1 + EMA100 obligatoria + M5/M15 sintéticos + zonas/retroceso/ruptura | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
+        "todos" if MAX_PARES == 0 else MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
