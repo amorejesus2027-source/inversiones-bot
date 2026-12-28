@@ -1328,9 +1328,7 @@ def settle_pending_trades():
                                SELECT direction, strategy_logic, body_band,
                                       COUNT(*) AS samples,
                                       COUNT(*) FILTER (WHERE outcome='win') AS wins,
-                                      COUNT(*) FILTER (WHERE outcome='loss') AS losses,
-                                      ROUND(100.0 * COUNT(*) FILTER (WHERE outcome='win') /
-                                            NULLIF(COUNT(*), 0), 2) AS win_rate_pct
+                                      COUNT(*) FILTER (WHERE outcome='loss') AS losses
                                FROM samples
                                GROUP BY direction, strategy_logic, body_band
                                HAVING COUNT(*) >= 5
@@ -1342,7 +1340,7 @@ def settle_pending_trades():
                             {
                                 "direction": row[0], "strategy": row[1], "body_band": row[2],
                                 "samples": row[3], "wins": row[4], "losses": row[5],
-                                "win_rate_pct": float(row[6]),
+                                "win_rate_pct": round(100.0 * row[4] / row[3], 2) if row[3] else 0.0,
                             }
                             for row in report_cur.fetchall()
                         ]
