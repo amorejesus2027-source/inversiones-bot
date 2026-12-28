@@ -203,9 +203,123 @@ def run_evolution(conn, min_samples=40):
         return {"status":"ERROR"}
 
 
+def _entry_learning_adjustment(outcomes, min_samples=8, max_adjustment=4.0):
+    """Return a small, shrinkage-adjusted score change from settled broker outcomes."""
+    labels = [str(x).lower() for x in outcomes if str(x).lower() in {"win", "loss"}]
+    n = len(labels)
+    if n < int(min_samples):
+        return {"adjustment": 0.0, "samples": n, "wins": labels.count("win"),
+                "losses": labels.count("loss"), "win_rate": None,
+                "status": "INSUFFICIENT_SAMPLE"}
+    wins = labels.count("win")
+    rate = wins / n
+    # Shrink small groups toward 50%; losses reduce score, wins improve it.
+    shrinkage = n / (n + 12.0)
+    adjustment = max(-float(max_adjustment), min(float(max_adjustment),
+        (rate - 0.5) * 16.0 * shrinkage))
+    return {"adjustment": round(adjustment, 2), "samples": n, "wins": wins,
+            "losses": n - wins, "win_rate": round(rate * 100.0, 2),
+            "status": "APPLIED"}
+
+
+def apply_entry_learning(conn, pair, diagnostics, min_samples=8):
+    """Apply bounded, per-pair/side/logic learning from settled broker trades only.
+
+    The most specific evidence is pair + direction + strategy + force band.
+    If that group is too small, fall back to pair + direction + strategy, then
+    pair + direction. No shadow labels enter this query.
+    """
+    if not isinstance(diagnostics, dict):
+        return diagnostics
+    candidates = diagnostics.get("candidates") or []
+    if not candidates or conn is None or getattr(conn, "closed", 1):
+        return diagnostics
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT LOWER(execution_direction), COALESCE(strategy,''), force, outcome
+                   FROM trade_history
+                   WHERE pair=%s AND status='accepted'
+                     AND outcome IN ('win','loss')
+                   ORDER BY closed_at DESC NULLS LAST, id DESC
+                   LIMIT 1500""",
+                (str(pair),),
+            )
+            rows = cur.fetchall()
+        def force_band(value):
+            try:
+                value = max(0.0, min(99.999, float(value or 0.0)))
+                return int(value // 20)
+            except (TypeError, ValueError, OverflowError):
+                return None
+        eligible = []
+        for candidate in candidates:
+            if candidate.get("blocked_by_guard"):
+                continue
+            side = str(candidate.get("direction", "")).lower()
+            logic = str(candidate.get("logic", "")).strip().lower()
+            score = float(candidate.get("score", 0.0) or 0.0)
+            band = force_band(score)
+            exact = [r[3] for r in rows if str(r[0]).lower() == side
+                     and logic in str(r[1]).lower() and force_band(r[2]) == band]
+            same_logic = [r[3] for r in rows if str(r[0]).lower() == side
+                          and logic in str(r[1]).lower()]
+            same_side = [r[3] for r in rows if str(r[0]).lower() == side]
+            evidence = _entry_learning_adjustment(exact, min_samples)
+            if evidence["status"] != "APPLIED":
+                evidence = _entry_learning_adjustment(same_logic, max(12, min_samples))
+                evidence["scope"] = "pair_direction_strategy"
+            else:
+                evidence["scope"] = "pair_direction_strategy_force_band"
+            if evidence["status"] != "APPLIED":
+                evidence = _entry_learning_adjustment(same_side, max(20, min_samples))
+                evidence["scope"] = "pair_direction"
+            candidate["entry_learning"] = evidence
+            candidate["entry_learning_adjustment"] = evidence["adjustment"]
+            candidate["score_before_entry_learning"] = candidate["score"]
+            candidate["score"] = round(max(0.0, min(100.0,
+                float(candidate["score"]) + evidence["adjustment"])), 1)
+            eligible.append(candidate)
+        candidates.sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
+        diagnostics["candidates"] = candidates
+        if not eligible:
+            return diagnostics
+        eligible.sort(key=lambda item: float(item.get("score", 0.0)), reverse=True)
+        best = eligible[0]
+        opposite = next((x for x in eligible[1:] if x["direction"] != best["direction"]), None)
+        margin = float(best["score"]) - float(opposite["score"]) if opposite else 100.0
+        diagnostics["entry_learning_applied"] = True
+        diagnostics["entry_learning_selected"] = best.get("entry_learning", {})
+        diagnostics["score"] = float(best["score"])
+        diagnostics["force_pct"] = float(best["score"])
+        diagnostics["confidence"] = float(best["score"])
+        diagnostics["selected_logic"] = best["logic"]
+        diagnostics["strategy"] = best["logic"]
+        diagnostics["candidate_direction"] = best["direction"]
+        if best["score"] >= 53.5 and margin >= 5.0:
+            diagnostics["signal"] = (best["direction"], best["score"],
+                                     f"ADAPTATIVA | {best['logic']} | APRENDIZAJE_REAL")
+            diagnostics.setdefault("reasons", []).append(
+                f"Ajuste aprendizaje real: {best.get('entry_learning_adjustment', 0.0):+.2f} puntos."
+            )
+        else:
+            diagnostics["signal"] = None
+            diagnostics.setdefault("reasons", []).append(
+                "El ajuste con historial real no alcanza el umbral de entrada o margen."
+            )
+        return diagnostics
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo aplicar aprendizaje de entradas reales para %s.", pair)
+        return diagnostics
+
+
 # Contrato público de importación utilizado por bot.py.
 # Mantener estos nombres estables evita despliegues mezclados entre versiones.
-__all__ = ["init_evolution", "active_config", "record_features", "run_evolution"]
+__all__ = ["init_evolution", "active_config", "record_features", "run_evolution", "apply_entry_learning", "_entry_learning_adjustment"]
 
 # Alias de compatibilidad para herramientas o despliegues que usen el nombre largo.
 initialize_evolution = init_evolution
