@@ -2196,6 +2196,53 @@ SHADOW_EXECUTION_MIN_SAMPLES = 20
 SHADOW_EXECUTION_MIN_WIN_RATE = 65.0
 
 
+def record_shadow_candidates(pair, candle_from, entry_price, diagnostics):
+    """Simula candidatas detectadas aunque no hayan superado el filtro de entrada.
+    Estas muestras nunca son órdenes; se liquidan con la siguiente vela M1.
+    """
+    if db_conn is None or getattr(db_conn, "closed", 1) or candle_from is None:
+        return 0
+    candidates = diagnostics.get("candidates") or []
+    inserted = 0
+    try:
+        with db_conn.cursor() as cur:
+            for candidate in candidates:
+                direction = str(candidate.get("direction", "")).lower()
+                if direction not in ("call", "put"):
+                    continue
+                score = float(candidate.get("score", 0.0) or 0.0)
+                body_pct = float(diagnostics.get("last_force_pct", 0.0) or 0.0)
+                cur.execute(
+                    """
+                    INSERT INTO learning_shadow
+                        (pair, candle_from, direction, force, entry_price,
+                         status, candle_body_pct)
+                    SELECT %s, %s, %s, %s, %s, 'pending', %s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM learning_shadow
+                        WHERE pair = %s AND candle_from = %s AND direction = %s
+                    )
+                    """,
+                    (str(pair), int(candle_from), direction, score,
+                     float(entry_price), body_pct, str(pair), int(candle_from), direction),
+                )
+                inserted += max(cur.rowcount, 0)
+        db_conn.commit()
+        if inserted:
+            logging.info(
+                "SHADOW_CANDIDATES_RECORDED | par=%s | muestras_nuevas=%s | candidatas=%s",
+                pair, inserted, len(candidates)
+            )
+        return inserted
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudieron registrar candidatas sombra de %s.", pair)
+        return 0
+
+
 def shadow_execution_decision(pair, direction):
     """Autoriza una señal real solo con resultados sombra limpios y suficientes."""
     blocked = {
@@ -2495,6 +2542,14 @@ def run():
                             logging.exception("No se pudieron registrar features por dirección de %s.", pair)
 
                         if not signal:
+                            # Evaluar en sombra todas las candidatas estructurales, incluso
+                            # las que el filtro de entrada dejó en observación. Nunca se envían.
+                            try:
+                                record_shadow_candidates(
+                                    pair, candle_from, float(df.iloc[-1]["close"]), diag
+                                )
+                            except Exception:
+                                logging.exception("Error registrando candidatas sombra de %s.", pair)
                             rejection_counts["sin_candidata"] += 1
                             reason_text = " | ".join(str(x) for x in (diag.get("reasons") or []))
                             if diag.get("continuation_guard"):
