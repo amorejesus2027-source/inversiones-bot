@@ -366,7 +366,153 @@ def start_telegram():
         daemon=True,
     )
     worker.start()
+    command_worker = threading.Thread(
+        target=telegram_history_command_worker,
+        name="telegram-history-command",
+        daemon=True,
+    )
+    command_worker.start()
     start_telegram.started = True
+
+
+
+
+def _format_history_value(value):
+    """Convierte valores PostgreSQL a texto breve y seguro para Telegram."""
+    if value is None:
+        return "-"
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if value.tzinfo else value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    return str(value).replace("\\n", " ").replace("\\r", " ").replace("|", "/")
+
+
+def send_recent_trade_history(chat_id):
+    """Envía las 150 operaciones más recientes; conexión y consulta de solo lectura."""
+    if str(chat_id) != str(TELEGRAM_CHAT_ID):
+        logging.warning("Consulta de historial rechazada para chat no autorizado.")
+        return False
+    if not DATABASE_URL or psycopg2 is None:
+        tg("📋 HISTORIAL NO DISPONIBLE: PostgreSQL no está configurado.")
+        return False
+
+    conn = None
+    try:
+        conn = psycopg2.connect(
+            DATABASE_URL,
+            connect_timeout=5,
+            sslmode=os.getenv("PGSSLMODE", "require"),
+            options="-c default_transaction_read_only=on",
+        )
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT id, created_at, pair, signal_direction, execution_direction,
+                       amount, strategy, status, outcome, result_profit, closed_at,
+                       iq_order_id
+                FROM trade_history
+                ORDER BY created_at DESC NULLS LAST, id DESC
+                LIMIT 150
+            """)
+            rows = cur.fetchall()
+
+        if not rows:
+            tg("📋 HISTORIAL DE OPERACIONES\nNo hay registros en trade_history.")
+            return True
+
+        lines = [
+            "📋 ÚLTIMAS OPERACIONES | PostgreSQL | SOLO LECTURA",
+            "ID | FECHA UTC | PAR | SEÑAL/EJEC. | IMPORTE | ESTRATEGIA | ESTADO | RESULTADO | P/L | ID IQ",
+        ]
+        for row in rows:
+            (row_id, created_at, pair, signal_direction, execution_direction,
+             amount, strategy_name, status, outcome, profit, closed_at, iq_order_id) = row
+            direction = "{}/{}".format(
+                _format_history_value(signal_direction),
+                _format_history_value(execution_direction),
+            )
+            lines.append(" | ".join([
+                _format_history_value(row_id),
+                _format_history_value(created_at),
+                _format_history_value(pair),
+                direction,
+                _format_history_value(amount),
+                _format_history_value(strategy_name),
+                _format_history_value(status),
+                _format_history_value(outcome),
+                _format_history_value(profit),
+                _format_history_value(iq_order_id),
+            ]))
+
+        header = lines[:2]
+        data = lines[2:]
+        chunks = []
+        current = "\\n".join(header)
+        for line in data:
+            if len(current) + len(line) + 1 > 3700:
+                chunks.append(current)
+                current = "📋 CONTINUACIÓN DEL HISTORIAL\n" + line
+            else:
+                current += "\\n" + line
+        if current:
+            chunks.append(current)
+        for index, chunk in enumerate(chunks, start=1):
+            tg("Parte {}/{}\n{}".format(index, len(chunks), chunk))
+        logging.info("HISTORY_EXPORT | chat autorizado | filas=%s | partes=%s | read_only=true", len(rows), len(chunks))
+        return True
+    except Exception:
+        logging.exception("No se pudo exportar el historial reciente de operaciones.")
+        tg("⚠️ No pude leer el historial de PostgreSQL. No se modificó ningún registro.")
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def telegram_history_command_worker():
+    """Escucha /ultimas150 solo desde el chat autorizado; no ejecuta órdenes."""
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    session = requests.Session()
+    offset = None
+    url = "https://api.telegram.org/bot{}/getUpdates".format(TELEGRAM_TOKEN)
+    logging.info("Telegram history command listener iniciado (chat autorizado solamente).")
+    while not TG_STOP.is_set():
+        try:
+            params = {"timeout": 25, "allowed_updates": json.dumps(["message"])}
+            if offset is not None:
+                params["offset"] = offset
+            response = session.get(url, params=params, timeout=35)
+            payload = response.json()
+            if response.status_code == 409:
+                logging.error("Telegram getUpdates no disponible: existe un webhook u otro consumidor. No se modificó el webhook.")
+                time.sleep(30)
+                continue
+            if response.status_code >= 400 or not payload.get("ok"):
+                logging.warning("Telegram command listener: respuesta no válida HTTP=%s.", response.status_code)
+                time.sleep(5)
+                continue
+            for update in payload.get("result", []):
+                offset = max(offset or 0, int(update.get("update_id", 0)) + 1)
+                message = update.get("message") or {}
+                chat_id = message.get("chat", {}).get("id")
+                command = str(message.get("text") or "").strip().split()[0].lower() if message.get("text") else ""
+                if command in {"/ultimas150", "/ultimas150@{}".format(str(payload.get("result", [{}])[0].get("message", {}).get("chat", {}).get("username", "")).lower())}:
+                    if str(chat_id) != str(TELEGRAM_CHAT_ID):
+                        logging.warning("Comando /ultimas150 ignorado: chat no autorizado.")
+                        continue
+                    send_recent_trade_history(chat_id)
+        except requests.RequestException:
+            logging.exception("Error de red en el lector de comandos Telegram.")
+            time.sleep(5)
+        except Exception:
+            logging.exception("Error en el lector de comandos Telegram.")
+            time.sleep(5)
+
 
 
 def db_connect():
