@@ -56,7 +56,12 @@ def _candle(row):
 
 
 def _zone_levels(candles, lookback):
-    """Niveles aproximados con extremos cerrados anteriores, sin usar la vela actual."""
+    """Busca zonas swing confirmadas y devuelve el soporte/resistencia más cercanos.
+
+    Solo usa velas cerradas anteriores a la vela evaluada. Un pivote necesita
+    dos velas a cada lado, por lo que no se confunde un extremo aislado con
+    una zona estructural. Si no hay pivotes suficientes, usa extremos del rango.
+    """
     prior = candles[-(lookback + 1):-1]
     if len(prior) < 8:
         return None, None, 0.0
@@ -64,11 +69,41 @@ def _zone_levels(candles, lookback):
     if not ranges:
         return None, None, 0.0
     typical = median(ranges)
-    # Agrupa extremos cercanos a los mínimos/máximos recientes.
-    lows = sorted(x["low"] for x in prior)
-    highs = sorted(x["high"] for x in prior)
-    support = median(lows[:max(2, min(4, len(lows) // 5))])
-    resistance = median(highs[-max(2, min(4, len(highs) // 5)):])
+    current_price = candles[-1]["close"]
+    swing_lows = []
+    swing_highs = []
+    for i in range(2, len(prior) - 2):
+        item = prior[i]
+        neighbors = prior[i - 2:i] + prior[i + 1:i + 3]
+        if all(item["low"] <= x["low"] for x in neighbors):
+            swing_lows.append(item["low"])
+        if all(item["high"] >= x["high"] for x in neighbors):
+            swing_highs.append(item["high"])
+
+    # Un nivel se considera zona si hay más de un toque cercano; se conserva
+    # también el pivote individual más próximo para no perder niveles recientes.
+    merge_distance = max(typical * 0.18, 1e-12)
+
+    def cluster_levels(values):
+        clusters = []
+        for value in sorted(values):
+            if not clusters or value - clusters[-1][-1] > merge_distance:
+                clusters.append([value])
+            else:
+                clusters[-1].append(value)
+        return [(median(group), len(group)) for group in clusters]
+
+    low_levels = cluster_levels(swing_lows)
+    high_levels = cluster_levels(swing_highs)
+    if not low_levels:
+        low_levels = [(min(x["low"] for x in prior), 1)]
+    if not high_levels:
+        high_levels = [(max(x["high"] for x in prior), 1)]
+
+    supports = [level for level, _ in low_levels if level <= current_price]
+    resistances = [level for level, _ in high_levels if level >= current_price]
+    support = max(supports) if supports else min(level for level, _ in low_levels)
+    resistance = min(resistances) if resistances else max(level for level, _ in high_levels)
     return support, resistance, typical
 
 
@@ -451,6 +486,46 @@ def _continuation_alignment_guard(candidate, details, market, config):
     return False, ""
 
 
+def _continuation_entry_location_guard(candidate, details, market, config):
+    """Evita continuaciones tardías en el borde del rango o sin recorrido útil."""
+    enabled = config.get("continuation_entry_location_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or not _is_continuation_logic(candidate):
+        return False, ""
+
+    side = str(candidate.get("direction", "")).lower()
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+    room_key = "resistance_distance" if side == "call" else "support_distance"
+    typical = float(details.get("typical_recent_range") or 0.0)
+    room = details.get(room_key)
+    min_room = float(config.get("continuation_entry_min_room_ranges", 0.65))
+    min_room = max(0.25, min(2.0, min_room))
+    if typical > 0 and room is not None:
+        try:
+            room_ranges = float(room) / typical
+        except (TypeError, ValueError):
+            room_ranges = None
+        if room_ranges is not None and 0.0 <= room_ranges < min_room and not breakout:
+            return True, (
+                f"Entrada {side.upper()} bloqueada por ubicación: solo "
+                f"{room_ranges:.3f} rangos hasta la zona contraria; mínimo {min_room:.2f}."
+            )
+
+    range_position = float(market.get("range_position_20", 0.5) or 0.5)
+    run = int(market.get("directional_run", 0) or 0)
+    at_edge = (side == "call" and range_position >= 0.90) or (
+        side == "put" and range_position <= 0.10
+    )
+    if at_edge and abs(run) >= 2 and not breakout:
+        return True, (
+            f"Entrada {side.upper()} tardía bloqueada: precio en el extremo del "
+            f"rango de 20 velas (posición {range_position:.3f}, secuencia {run}); "
+            "se espera retroceso o ruptura confirmada."
+        )
+    return False, ""
+
+
 def _continuation_room_guard(candidate, details, market, config):
     """Bloquea continuaciones sin recorrido suficiente hasta la zona contraria.
 
@@ -694,10 +769,17 @@ def _analyze(df, config=None):
         room_blocked, room_reason = _continuation_room_guard(
             candidate, details, market, config
         )
-        blocked_by_guard = extension_blocked or alignment_blocked or room_blocked
-        guard_reason = extension_reason or alignment_reason or room_reason
+        location_blocked, location_reason = _continuation_entry_location_guard(
+            candidate, details, market, config
+        )
+        blocked_by_guard = (
+            extension_blocked or alignment_blocked or room_blocked or location_blocked
+        )
+        guard_reason = extension_reason or alignment_reason or room_reason or location_reason
         candidate["room_guard_blocked"] = bool(room_blocked)
         candidate["room_guard_reason"] = room_reason
+        candidate["entry_location_guard_blocked"] = bool(location_blocked)
+        candidate["entry_location_guard_reason"] = location_reason
         candidate["alignment_guard_blocked"] = bool(alignment_blocked)
         candidate["alignment_guard_reason"] = alignment_reason
         total_penalty = (
@@ -802,6 +884,13 @@ def _analyze(df, config=None):
         "m5_direction": result.get("m5_direction"),
         "m15_direction": result.get("m15_direction"),
         "available_room_ranges": result.get("available_room_ranges"),
+        "support_level": result.get("support_level"),
+        "resistance_level": result.get("resistance_level"),
+        "support_distance": result.get("support_distance"),
+        "resistance_distance": result.get("resistance_distance"),
+        "range_position_20": market.get("range_position_20"),
+        "entry_location_guard_blocked": best.get("entry_location_guard_blocked", False),
+        "entry_location_guard_reason": best.get("entry_location_guard_reason", ""),
         "rsi_14": result.get("rsi_14"),
     }
 
