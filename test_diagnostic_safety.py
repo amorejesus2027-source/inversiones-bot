@@ -26,6 +26,12 @@ class DiagnosticSafetyTests(unittest.TestCase):
         self.assertIn('request_history', SOURCE)
         self.assertNotIn('iq.api.get_options_v2(', SOURCE)
 
+    def test_individual_betinfo_request_is_bounded_and_read_only(self):
+        self.assertIn("iq.get_betinfo(int(sample_order_id))", SOURCE)
+        self.assertIn("betinfo_done.wait(15.0)", SOURCE)
+        self.assertIn('"individual_betinfo": individual_result', SOURCE)
+        self.assertIn("closed_options", SOURCE)
+
     def test_connection_and_practice_selection_are_bounded(self):
         self.assertIn("socket.setdefaulttimeout(10.0)", SOURCE)
         self.assertIn("connect_done.wait(20.0)", SOURCE)
