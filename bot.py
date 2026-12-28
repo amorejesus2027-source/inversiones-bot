@@ -2074,9 +2074,9 @@ def run():
                 # Solo se notifica una activación que superó el holdout cronológico.
                 if report.get("status") == "AUTO_ACTIVATED":
                     tg(
-                        "🧬 EVOLUCIÓN VALIDADA Y ACTIVADA\\n"
-                        "La nueva versión superó la validación holdout.\\n"
-                        f"Versión: {report.get('version', 'N/D')}\\n"
+                        "🧬 EVOLUCIÓN VALIDADA Y ACTIVADA\n"
+                        "La nueva versión superó la validación holdout.\n"
+                        f"Versión: {report.get('version', 'N/D')}\n"
                         f"Cambios: {report.get('changes', {})}"
                     )
                 elif report.get("status") in {"HOLDOUT_REJECTED", "INSUFFICIENT_DATA", "NO_VALID_CANDIDATE"}:
