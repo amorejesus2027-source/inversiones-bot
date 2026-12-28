@@ -548,9 +548,14 @@ def _analyze(df, config=None):
     if last["direction"] == 0:
         result["reasons"].append("La última vela cerró en doji; se espera otra vela cerrada.")
         return result
+    # No aplicar el mínimo de cuerpo de forma global: los patrones de rechazo
+    # y barrido se validan por mecha, recuperación del nivel y puntuación.
+    # Las continuaciones conservan sus umbrales propios en sus reglas y guardias.
     if last["body_ratio"] < min_body:
-        result["reasons"].append(f"Cuerpo de la última vela {last['body_ratio']:.2f}; mínimo {min_body:.2f}.")
-        return result
+        result["body_strength_note"] = (
+            f"Cuerpo reducido ({last['body_ratio']:.2f} < {min_body:.2f}); "
+            "se evaluarán únicamente patrones que cumplan sus condiciones específicas."
+        )
 
     candidates, details = _evaluate(candles, config)
     result.update(details)
