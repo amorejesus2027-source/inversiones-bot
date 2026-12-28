@@ -244,6 +244,12 @@ def _evaluate(candles, config):
     resistance_rejection_zone = _is_rejection_at_zone(last, resistance, support_tolerance, "resistance")
     rejected_support = support_rejection_zone and last_sign > 0 and last["lower_ratio"] >= 0.25
     rejected_resistance = resistance_rejection_zone and last_sign < 0 and last["upper_ratio"] >= 0.25
+    pullback_ok = bool(
+        prior_dir and resumed and correction_small
+        and len([x for x in candles[-20:-1] if x["direction"] == prior_dir]) >= 10
+        and ctx20["efficiency"] >= 0.10
+        and (ctx50["direction"] == prior_dir or ctx50["efficiency"] < 0.10)
+    )
     # Exponer por qué cada patrón no generó candidata. Es diagnóstico solamente:
     # no relaja umbrales ni cambia las condiciones de entrada.
     sweep_ok = bool(
