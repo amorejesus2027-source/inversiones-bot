@@ -2071,15 +2071,16 @@ def run():
                 LAST_EVOLUTION_CHECK = time.time()
                 report = run_evolution(db_conn, min_samples=EVOLUTION_MIN_SAMPLES)
                 logging.info("EVOLUCIÓN | %s", report)
-                # La versión instalada de evolution.py crea propuestas inactivas.
-                # Informamos al usuario, pero no activamos parámetros sin revisión.
-                if report.get("status") == "PROPOSAL_ONLY":
+                # Solo se notifica una activación que superó el holdout cronológico.
+                if report.get("status") == "AUTO_ACTIVATED":
                     tg(
-                        "🧬 PROPUESTA DE EVOLUCIÓN GUARDADA\n"
-                        "No modifica la estrategia activa hasta aprobar la versión en PostgreSQL.\n"
-                        f"Versión: {report.get('version', 'N/D')}\n"
+                        "🧬 EVOLUCIÓN VALIDADA Y ACTIVADA\\n"
+                        "La nueva versión superó la validación holdout.\\n"
+                        f"Versión: {report.get('version', 'N/D')}\\n"
                         f"Cambios: {report.get('changes', {})}"
                     )
+                elif report.get("status") in {"HOLDOUT_REJECTED", "INSUFFICIENT_DATA", "NO_VALID_CANDIDATE"}:
+                    logging.info("EVOLUCIÓN SIN CAMBIOS | %s", report.get("status"))
             # No se consulta get_server_timestamp aquí: algunos forks de iqoptionapi
             # pueden dejar esa llamada esperando y congelar el bucle principal.
             # Railway mantiene el reloj del contenedor sincronizado por UTC.
