@@ -1050,24 +1050,9 @@ def settle_pending_trades():
                 # Missing, open, ambiguous, or non-terminal records remain pending.
                 profit = _extract_betinfo_profit(history_payload, order_id)
                 if profit is None:
-                    socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
-                    cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
-                    if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
-                        msg = cached["msg"]
-                        state = str(msg.get("win", "")).strip().lower()
-                        if state in {"win", "loose", "lose", "loss", "equal", "draw"}:
-                            try:
-                                stake = float(msg.get("sum", 0))
-                                payout = float(msg.get("win_amount", 0))
-                                if math.isfinite(stake) and math.isfinite(payout) and stake > 0:
-                                    profit = (0.0 if state in {"equal", "draw"} else
-                                              (-stake if state in {"loose", "lose", "loss"} else payout - stake))
-                            except (TypeError, ValueError, OverflowError):
-                                profit = None
-                if profit is None:
                     logging.warning(
                         "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | tipo=%s | se conserva pendiente",
-                        order_id, type(raw_result).__name__
+                        order_id, type(history_payload).__name__
                     )
                     continue
                 outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
