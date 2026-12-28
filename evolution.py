@@ -99,6 +99,11 @@ def _rate(rows, threshold):
     return {"n": n, "wins": wins, "rate": wins / n if n else 0.0}
 
 
+def _profit(rows, threshold):
+    selected = [r for r in rows if r[2] is not None and float(r[2]) >= threshold]
+    return sum(float(r[4] or 0.0) for r in selected)
+
+
 def _candidate_threshold(train, current_threshold):
     forces = sorted(float(r[2]) for r in train if r[2] is not None)
     if not forces:
@@ -160,7 +165,7 @@ def run_evolution(conn, min_samples=40):
             item = {"pair": pair, "direction": side, "n": n, "wins": wins,
                     "losses": n-wins, "win_rate": round(100*wins/max(1,n),2),
                     "pnl": round(pnl,4)}
-            if n < max(40, int(min_samples)):
+            if n < max(100, int(min_samples)):
                 item["status"] = "INSUFFICIENT_GROUP_DATA"
                 details["groups"].append(item)
                 continue
@@ -169,10 +174,11 @@ def run_evolution(conn, min_samples=40):
             key = f"{pair}|{side}"
             current_threshold = float(overrides.get(key, current.get("min_force_pct", 0.0)) or 0.0)
             baseline = _rate(holdout, current_threshold)
+            baseline_pnl = _profit(holdout, current_threshold)
             proposal = _candidate_threshold(train, current_threshold)
             item["baseline_holdout"] = {
                 "n": baseline["n"], "win_rate": round(100*baseline["rate"],2),
-                "threshold": current_threshold
+                "threshold": current_threshold, "pnl": round(baseline_pnl, 4)
             }
             if not proposal:
                 item["status"] = "NO_VALID_CANDIDATE"
@@ -181,15 +187,17 @@ def run_evolution(conn, min_samples=40):
             _, new_threshold, train_metric = proposal
             test_metric = _rate(holdout, new_threshold)
             uplift = test_metric["rate"] - baseline["rate"]
+            candidate_pnl = _profit(holdout, new_threshold)
             item["candidate"] = {"threshold": new_threshold,
                 "train_n": train_metric["n"],
                 "train_win_rate": round(100*train_metric["rate"],2),
                 "holdout_n": test_metric["n"],
                 "holdout_win_rate": round(100*test_metric["rate"],2),
-                "uplift_pp": round(uplift*100,2)}
-            min_test_n = max(12, int(len(holdout)*0.60))
+                "uplift_pp": round(uplift*100,2), "holdout_pnl": round(candidate_pnl,4)}
+            min_test_n = max(30, int(len(holdout)*0.60))
             if (test_metric["n"] >= min_test_n and test_metric["rate"] >= 0.52
-                and uplift >= 0.02 and new_threshold != current_threshold):
+                and uplift >= 0.02 and candidate_pnl > 0 and candidate_pnl > baseline_pnl
+                and new_threshold != current_threshold):
                 overrides[key] = new_threshold
                 details["changes"][key] = {"from": current_threshold, "to": new_threshold,
                                            "holdout_uplift_pp": round(uplift*100,2)}
