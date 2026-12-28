@@ -224,142 +224,20 @@ def claim_signal_once(signal_key):
 
 
 def telegram_worker():
-    """Envía mensajes en cola y registra la respuesta real de Telegram."""
-    if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.error(
-            "TELEGRAM DESACTIVADO: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID. "
-            "Revisa Railway > Variables."
-        )
-        return
-
-    logging.info(
-        "Telegram worker iniciado. TOKEN=%s, CHAT_ID=%s.",
-        "configurado" if TELEGRAM_TOKEN else "ausente",
-        "configurado" if TELEGRAM_CHAT_ID else "ausente",
-    )
-    session = requests.Session()
-
-    while not TG_STOP.is_set():
-        try:
-            message = TG_QUEUE.get(timeout=1)
-        except queue.Empty:
-            continue
-
-        sent = False
-        try:
-            for attempt in range(1, 4):
-                try:
-                    response = session.post(
-                        TELEGRAM_API,
-                        json={
-                            "chat_id": TELEGRAM_CHAT_ID,
-                            "text": message,
-                            "disable_web_page_preview": True,
-                        },
-                        timeout=20,
-                    )
-
-                    try:
-                        payload = response.json()
-                    except ValueError:
-                        payload = {}
-
-                    if response.status_code == 429:
-                        wait_seconds = float(
-                            payload.get("parameters", {}).get("retry_after", 3)
-                        )
-                        logging.warning(
-                            "Telegram limitó el envío (429). Reintento en %.1f s.",
-                            wait_seconds,
-                        )
-                        time.sleep(min(max(wait_seconds, 1), 30))
-                        continue
-
-                    if response.status_code >= 400 or not payload.get("ok"):
-                        description = payload.get(
-                            "description", response.text[:500]
-                        )
-                        logging.error(
-                            "Telegram rechazó el mensaje. HTTP=%s; detalle=%s",
-                            response.status_code,
-                            description,
-                        )
-                        # Errores de configuración/chat no se arreglan reintentando.
-                        if response.status_code in (400, 401, 403):
-                            break
-                        if attempt < 3:
-                            time.sleep(2 * attempt)
-                        continue
-
-                    sent = True
-                    logging.info(
-                        "Telegram: mensaje enviado correctamente. message_id=%s",
-                        payload.get("result", {}).get("message_id"),
-                    )
-                    break
-
-                except requests.RequestException as exc:
-                    logging.exception(
-                        "Error de red enviando a Telegram (intento %s/3): %s",
-                        attempt,
-                        exc,
-                    )
-                    if attempt < 3:
-                        time.sleep(2 * attempt)
-
-            if not sent:
-                logging.error(
-                    "Telegram: mensaje NO entregado después de los reintentos."
-                )
-        finally:
-            TG_QUEUE.task_done()
-            time.sleep(TG_MIN_INTERVAL)
+    """Compatibilidad: Telegram está deshabilitado permanentemente en este Worker."""
+    logging.info("Telegram desactivado: no se inicia ningún hilo ni se envían mensajes.")
+    return
 
 
 def tg(message):
-    """Encola mensajes de análisis, señales, operaciones y avisos en Telegram."""
-    text_message = str(message).strip()
-    if not text_message:
-        return False
-    if not TELEGRAM_API or not TELEGRAM_CHAT_ID:
-        logging.error("Mensaje Telegram omitido: falta TELEGRAM_TOKEN o TELEGRAM_CHAT_ID.")
-        return False
-    chunks = []
-    remaining = text_message
-    while len(remaining) > 3900:
-        cut = remaining.rfind("\n", 0, 3900)
-        if cut < 1000:
-            cut = 3900
-        chunks.append(remaining[:cut])
-        remaining = remaining[cut:].lstrip("\n")
-    chunks.append(remaining)
-    for chunk in chunks:
-        try:
-            TG_QUEUE.put_nowait(chunk)
-        except queue.Full:
-            logging.error("Cola Telegram llena; se descartó un mensaje.")
-            return False
-    logging.info("Telegram: %s bloque(s) agregado(s) a la cola.", len(chunks))
-    return True
+    """Descarta silenciosamente cualquier mensaje; no realiza llamadas a Telegram."""
+    return False
 
 
 def start_telegram():
-    if getattr(start_telegram, "started", False):
-        return
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        logging.error(
-            "FALTAN VARIABLES DE TELEGRAM. Configura TELEGRAM_TOKEN y "
-            "TELEGRAM_CHAT_ID en Railway > Variables."
-        )
-        return
-
-    worker = threading.Thread(
-        target=telegram_worker,
-        name="telegram-worker",
-        daemon=True,
-    )
-    worker.start()
-    start_telegram.started = True
+    """No inicia servicios de Telegram."""
+    logging.info("Telegram desactivado por configuración del Worker.")
+    return
 
 
 def db_connect():
