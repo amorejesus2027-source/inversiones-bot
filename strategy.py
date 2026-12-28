@@ -346,6 +346,7 @@ def _full_market_diagnostics(candles):
                        abs(candle["high"] - prev_close),
                        abs(candle["low"] - prev_close)))
     changes = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    last = candles[-1]
     gains = [max(0.0, x) for x in changes[-14:]]
     losses = [max(0.0, -x) for x in changes[-14:]]
     avg_gain = sum(gains) / max(1, len(gains))
@@ -369,7 +370,6 @@ def _full_market_diagnostics(candles):
     macd_slow = _ema(closes[-78:], 26)
     macd = macd_fast - macd_slow
     atr14 = sum(trs[-14:]) / max(1, len(trs[-14:]))
-    last = candles[-1]
 
     def aggregate_context(size):
         # Agrega bloques completos M1 en velas sintéticas; no consulta feeds externos.
