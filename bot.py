@@ -385,7 +385,7 @@ def _format_history_value(value):
         return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if value.tzinfo else value.strftime("%Y-%m-%d %H:%M:%S")
     if isinstance(value, Decimal):
         return format(value, "f")
-    return str(value).replace("\\n", " ").replace("\\r", " ").replace("|", "/")
+    return str(value).replace("\n", " ").replace("\r", " ").replace("|", "/")
 
 
 def send_recent_trade_history(chat_id):
@@ -448,13 +448,13 @@ def send_recent_trade_history(chat_id):
         header = lines[:2]
         data = lines[2:]
         chunks = []
-        current = "\\n".join(header)
+        current = "\n".join(header)
         for line in data:
             if len(current) + len(line) + 1 > 3700:
                 chunks.append(current)
                 current = "📋 CONTINUACIÓN DEL HISTORIAL\n" + line
             else:
-                current += "\\n" + line
+                current += "\n" + line
         if current:
             chunks.append(current)
         for index, chunk in enumerate(chunks, start=1):
