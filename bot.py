@@ -17,7 +17,7 @@ from iqoptionapi.stable_api import IQ_Option
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_signal, get_reversal_diagnostics
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
-from evolution import init_evolution, active_config, record_features, run_evolution
+from evolution import init_evolution, active_config, record_features, feature_directions, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
 from ai_model import (init_ai_model, extract_features, predict_shadow, save_trade_features, settle_ai_sample, train_from_settled)
 
@@ -2158,16 +2158,14 @@ def run():
                         # Registrar también las candidatas que el nuevo guard deja
                         # en observación. Así se podrá medir qué habría ocurrido
                         # sin convertirlas en órdenes ni contaminar el P&L real.
-                        candidate_direction = (
-                            signal[0] if signal else
-                            diag.get("candidate_direction") or
-                            ((diag.get("candidates") or [{}])[0].get("direction")) or
-                            "none"
-                        )
+                        candidate_directions = feature_directions(signal, diag)
                         try:
-                            record_features(db_conn, pair, candle_from, candidate_direction, diag)
+                            for candidate_direction in candidate_directions:
+                                record_features(
+                                    db_conn, pair, candle_from, candidate_direction, diag
+                                )
                         except Exception:
-                            logging.exception("No se pudieron registrar features de %s.", pair)
+                            logging.exception("No se pudieron registrar features por dirección de %s.", pair)
 
                         if not signal:
                             if diag.get("continuation_guard"):
