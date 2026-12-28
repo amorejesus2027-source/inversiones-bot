@@ -1928,11 +1928,9 @@ def get_supported_const_pairs():
         return set(SUPPORTED_OTC_CACHE)
 
     try:
-        # La biblioteca fijada en requirements.txt incorpora activos del servidor
-        # mediante update_ACTIVES_OPCODE(); leer ACTIVES sin actualizar deja fuera
-        # numerosos OTC nuevos que sí aparecen abiertos en el catálogo TURBO.
-        if hasattr(iq, "update_ACTIVES_OPCODE"):
-            iq.update_ACTIVES_OPCODE()
+        # No ejecutar update_ACTIVES_OPCODE() en el hilo M1: en algunas versiones
+        # de iqoptionapi esta llamada de red es bloqueante y congela la selección
+        # después de leer init_v2. Se usa el mapa local ya cargado por la conexión.
         if hasattr(iq, "get_all_ACTIVES_OPCODE"):
             actives_map = iq.get_all_ACTIVES_OPCODE()
         else:
