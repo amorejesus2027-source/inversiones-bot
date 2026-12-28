@@ -75,6 +75,20 @@ def _zone_levels(candles, lookback):
 def _candidate(name, direction, score, reason):
     return {"logic": name, "direction": direction, "score": round(max(0.0, min(100.0, score)), 1), "reason": reason}
 
+def _is_rejection_at_zone(last, level, tolerance, side):
+    """Misma regla para detectar y diagnosticar un rechazo de zona.
+
+    La proximidad se mide con el extremo que toca la zona (low/high), no
+    exclusivamente con el cierre. El cierre debe recuperar el nivel.
+    """
+    if level is None or tolerance < 0:
+        return False
+    if side == "support":
+        return last["low"] <= level + tolerance and last["close"] > level
+    if side == "resistance":
+        return last["high"] >= level - tolerance and last["close"] < level
+    raise ValueError("side debe ser 'support' o 'resistance'")
+
 
 def _context_stats(candles, window):
     """Resumen de estructura multi-vela; solo usa velas cerradas disponibles."""
@@ -174,8 +188,8 @@ def _evaluate(candles, config):
     # 4) RECHAZO_ZONA: mecha dominante en nivel reciente y cierre alejándose de la zona.
     support, resistance, typical = _zone_levels(candles, int(config.get("zone_lookback", DEFAULT_ZONE_LOOKBACK)))
     tolerance = typical * float(config.get("zone_tolerance_factor", 0.35)) if typical else 0.0
-    near_support = support is not None and last["low"] <= support + tolerance and last["close"] > support
-    near_resistance = resistance is not None and last["high"] >= resistance - tolerance and last["close"] < resistance
+    near_support = _is_rejection_at_zone(last, support, tolerance, "support")
+    near_resistance = _is_rejection_at_zone(last, resistance, tolerance, "resistance")
     if near_support and last["direction"] > 0 and last["lower_ratio"] >= 0.35:
         score = 54 + last["lower_ratio"] * 25 + last["body_ratio"] * 12
         candidates.append(_candidate("RECHAZO_EN_SOPORTE", "call", score,
@@ -235,8 +249,12 @@ def _evaluate(candles, config):
     near_resistance_context = resistance_distance is not None and -support_tolerance <= resistance_distance <= support_tolerance
     broke_recent_low = last["close"] < min(x["low"] for x in candles[-6:-1])
     broke_recent_high = last["close"] > max(x["high"] for x in candles[-6:-1])
-    rejected_support = near_support_context and last_sign > 0 and last["lower_ratio"] >= 0.25
-    rejected_resistance = near_resistance_context and last_sign < 0 and last["upper_ratio"] >= 0.25
+    # Diagnóstico de rechazo usa exactamente la proximidad por extremo
+    # empleada por el generador de candidatas, evitando falsos desacuerdos.
+    support_rejection_zone = _is_rejection_at_zone(last, support, support_tolerance, "support")
+    resistance_rejection_zone = _is_rejection_at_zone(last, resistance, support_tolerance, "resistance")
+    rejected_support = support_rejection_zone and last_sign > 0 and last["lower_ratio"] >= 0.25
+    rejected_resistance = resistance_rejection_zone and last_sign < 0 and last["upper_ratio"] >= 0.25
     pullback_ratio = pullback_body / max(median([x["body"] for x in candles[-6:-1]]), 1e-12)
     details.update({
         "context_ready": True,
@@ -251,6 +269,8 @@ def _evaluate(candles, config):
         "support_level": support, "resistance_level": resistance,
         "support_distance": support_distance, "resistance_distance": resistance_distance,
         "near_support": bool(near_support_context), "near_resistance": bool(near_resistance_context),
+        "support_rejection_zone": bool(support_rejection_zone),
+        "resistance_rejection_zone": bool(resistance_rejection_zone),
         "broke_recent_low": bool(broke_recent_low), "broke_recent_high": bool(broke_recent_high),
         "rejected_support": bool(rejected_support), "rejected_resistance": bool(rejected_resistance),
         "last_three_directions": [x["direction"] for x in candles[-3:]],
