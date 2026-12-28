@@ -1356,6 +1356,21 @@ def _connect_candidate_bounded(candidate, timeout=None):
     return result["value"]
 
 
+def _confirm_practice_account(candidate):
+    """Fail closed unless IQ Option explicitly confirms PRACTICE mode."""
+    get_mode = getattr(candidate, "get_balance_mode", None)
+    if not callable(get_mode):
+        raise ConnectionError(
+            "No se puede verificar el modo de cuenta; ejecución bloqueada."
+        )
+    mode = get_mode()
+    if str(mode).strip().upper() != "PRACTICE":
+        raise ConnectionError(
+            "IQ Option no confirmó la cuenta PRACTICE; ejecución bloqueada."
+        )
+    return True
+
+
 def connect():
     """Conecta a IQ Option con reintentos indefinidos y backoff acotado.
 
