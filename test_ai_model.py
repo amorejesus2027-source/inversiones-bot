@@ -1,6 +1,6 @@
 import unittest
 import pandas as pd
-from ai_model import FEATURES, extract_features
+from ai_model import FEATURES, _validation_metrics, extract_features
 
 class AIModeFeatureTests(unittest.TestCase):
     def candles(self, n=60):
@@ -34,5 +34,19 @@ class AIModeFeatureTests(unittest.TestCase):
         df=self.candles()
         df.loc[df.index[-1],"high"]=0.1
         self.assertEqual(extract_features(df),{})
+
+
+    def test_holdout_model_must_beat_train_only_baseline(self):
+        good = _validation_metrics([0.9, 0.8, 0.2, 0.1], [1, 1, 0, 0], 0.5)
+        self.assertTrue(good["valid"])
+        self.assertLess(good["brier"], good["baseline_brier"])
+
+    def test_holdout_model_is_rejected_when_baseline_is_better(self):
+        bad = _validation_metrics([0.1, 0.2, 0.8, 0.9], [1, 1, 0, 0], 0.5)
+        self.assertFalse(bad["valid"])
+
+    def test_empty_or_mismatched_holdout_is_rejected(self):
+        result = _validation_metrics([0.8], [], 0.5)
+        self.assertFalse(result["valid"])
 
 if __name__ == "__main__": unittest.main()
