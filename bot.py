@@ -147,6 +147,7 @@ LAST_WAIT_LOG = 0.0
 SETTLEMENT_THREAD_LOCK = threading.Lock()
 SETTLEMENT_THREAD_RUNNING = False
 BETINFO_REQUEST_LOCK = threading.Lock()
+HISTORY_REQUEST_LOCK = threading.Lock()
 BETINFO_INFLIGHT = threading.Event()
 DAILY_STATS_THREAD_LOCK = threading.Lock()
 DAILY_STATS_THREAD_RUNNING = False
@@ -959,58 +960,31 @@ def _extract_betinfo_profit(response, order_id):
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return None
 
-def _get_betinfo_bounded(order_id, timeout=None):
-    """Consulta betinfo con espera acotada sin bloquear el hilo M1.
-
-    La llamada de bajo nivel puede bloquearse dentro de algunos forks. Se ejecuta
-    en un hilo daemon y se serializa: si una petición queda colgada, no se lanzan
-    peticiones concurrentes sobre el objeto game_betinfo compartido.
-    """
-    timeout = float(timeout or BETINFO_TIMEOUT_SECONDS)
-    api = getattr(iq, "api", None)
-    game_betinfo = getattr(api, "game_betinfo", None)
-    request = getattr(api, "get_betinfo", None)
-    if api is None or game_betinfo is None or not callable(request):
-        logging.error("La versión instalada de iqoptionapi no expone api.game_betinfo/get_betinfo.")
+def _get_recent_options_history_bounded(limit=10, timeout=8.0):
+    """Read-only, bounded legacy closed-options history query."""
+    if iq is None or not callable(getattr(iq, "get_optioninfo", None)):
         return None
-
-    if not BETINFO_REQUEST_LOCK.acquire(timeout=min(0.25, timeout)):
-        logging.warning("BETINFO_BUSY | id=%s | existe una consulta anterior sin terminar.", order_id)
+    if not HISTORY_REQUEST_LOCK.acquire(timeout=0.25):
+        logging.warning("HISTORY_BUSY | existe una consulta de historial sin terminar.")
         return None
-
     completed = threading.Event()
     result = {"value": None, "error": None}
 
-    def request_worker():
+    def worker():
         try:
-            game_betinfo.isSuccessful = None
-            if hasattr(game_betinfo, "dict"):
-                game_betinfo.dict = None
-            request(int(order_id))
-            state = getattr(game_betinfo, "isSuccessful", None)
-            payload = getattr(game_betinfo, "dict", None)
-            if state is not None:
-                result["value"] = (state, payload)
+            result["value"] = iq.get_optioninfo(int(limit))
         except Exception as exc:
             result["error"] = exc
         finally:
             completed.set()
-            BETINFO_REQUEST_LOCK.release()
+            HISTORY_REQUEST_LOCK.release()
 
-    threading.Thread(
-        target=request_worker,
-        name=f"betinfo-{order_id}",
-        daemon=True,
-    ).start()
-
-    if not completed.wait(timeout):
-        logging.warning(
-            "BETINFO_TIMEOUT | id=%s | espera=%.1fs | petición aislada; se conserva pendiente.",
-            order_id, timeout
-        )
+    threading.Thread(target=worker, name="iq-closed-options-history", daemon=True).start()
+    if not completed.wait(float(timeout)):
+        logging.warning("HISTORY_TIMEOUT | espera=%.1fs | se conservan pendientes.", float(timeout))
         return None
     if result["error"] is not None:
-        logging.error("BETINFO_ERROR | id=%s | %s", order_id, result["error"])
+        logging.error("HISTORY_ERROR | %s", result["error"])
         return None
     return result["value"]
 
@@ -1086,6 +1060,9 @@ def settle_pending_trades():
         return
 
     try:
+        history_payload = _get_recent_options_history_bounded(
+            limit=max(10, len(pending)), timeout=float(os.getenv("HISTORY_TIMEOUT_SECONDS", "8"))
+        )
         for trade in pending:
             order_id = trade.get("order_id")
             # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
@@ -1108,50 +1085,24 @@ def settle_pending_trades():
                     if age < (EXPIRATION * 60 + 5):
                         logging.info("LIQUIDACION_AUN_NO_VENCE | id=%s | edad_segundos=%.1f", order_id, age)
                         continue
-                # check_win_v4() y el wrapper estable get_betinfo() pueden esperar
-                # indefinidamente. Solo se lee el evento si ya llegó; en otro caso
-                # se usa la petición de bajo nivel con espera finita.
-                raw_result = None
-                socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
-                cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
-                if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
-                    msg = cached["msg"]
-                    state = str(msg.get("win", "")).lower()
-                    if state in {"win", "loose", "lose", "loss", "equal", "draw"}:
-                        raw_result = (
-                            state,
-                            0.0 if state in {"equal", "draw"}
-                            else (-float(msg.get("sum", 0)) if state in {"loose", "lose", "loss"}
-                                  else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
-                        )
-                if raw_result is None:
-                    # Recuperar también órdenes antiguas mediante la consulta de
-                    # bajo nivel con timeout y lock compartido. Nunca se consulta
-                    # en paralelo: si una petición queda colgada, el lock impide
-                    # contaminar la respuesta de otra orden y el lote rota.
-                    if created is not None:
-                        if created.tzinfo is None:
-                            created = created.replace(tzinfo=timezone.utc)
-                        age = max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
-                    else:
-                        age = 0.0
-                    if age >= 3600:
-                        logging.info(
-                            "LIQUIDACION_RECUPERACION_ANTIGUA | id=%s | edad_horas=%.1f | "
-                            "consulta_betinfo_acotada=true",
-                            order_id, age / 3600.0
-                        )
-                    raw_result = _get_betinfo_bounded(int(order_id))
-                    if raw_result is None:
-                        logging.warning(
-                            "LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | edad_segundos=%.1f | "
-                            "se conserva pendiente",
-                            order_id, age
-                        )
-                        continue
-                    profit = _extract_betinfo_profit(raw_result, order_id)
-                else:
-                    profit = _extract_iqoption_profit(raw_result)
+                # Match the exact order ID in the observed legacy closed-options history.
+                # Missing, open, ambiguous, or non-terminal records remain pending.
+                profit = _extract_betinfo_profit(history_payload, order_id)
+                if profit is None:
+                    socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
+                    cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
+                    if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
+                        msg = cached["msg"]
+                        state = str(msg.get("win", "")).strip().lower()
+                        if state in {"win", "loose", "lose", "loss", "equal", "draw"}:
+                            try:
+                                stake = float(msg.get("sum", 0))
+                                payout = float(msg.get("win_amount", 0))
+                                if math.isfinite(stake) and math.isfinite(payout) and stake > 0:
+                                    profit = (0.0 if state in {"equal", "draw"} else
+                                              (-stake if state in {"loose", "lose", "loss"} else payout - stake))
+                            except (TypeError, ValueError, OverflowError):
+                                profit = None
                 if profit is None:
                     logging.warning(
                         "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | tipo=%s | se conserva pendiente",
