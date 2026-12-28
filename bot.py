@@ -339,29 +339,6 @@ def start_telegram():
     return False
 
 
-def start_telegram():
-    if getattr(start_telegram, "started", False):
-        return
-    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        logging.error(
-            "FALTAN VARIABLES DE TELEGRAM. Configura TELEGRAM_TOKEN y "
-            "TELEGRAM_CHAT_ID en Railway > Variables."
-        )
-        return
-
-    worker = threading.Thread(
-        target=telegram_worker,
-        name="telegram-worker",
-        daemon=True,
-    )
-    worker.start()
-    command_worker = threading.Thread(
-        target=telegram_history_command_worker,
-        name="telegram-history-command",
-        daemon=True,
-    )
-    command_worker.start()
-    start_telegram.started = True
 
 
 
