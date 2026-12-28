@@ -41,5 +41,22 @@ class HistoryRecoveryPathTests(unittest.TestCase):
         self.assertIn("AND iq_order_id=%s", source)
 
 
+    def test_connection_fails_closed_without_confirmed_practice_mode(self):
+        node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "_confirm_practice_account")
+        source = ast.get_source_segment(BOT_SOURCE, node)
+        self.assertIn('getattr(candidate, "get_balance_mode", None)', source)
+        self.assertIn('!= "PRACTICE"', source)
+        self.assertIn("raise ConnectionError", source)
+
+    def test_connect_confirms_practice_before_enabling_global_iq(self):
+        node = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                    and n.name == "connect")
+        source = ast.get_source_segment(BOT_SOURCE, node)
+        self.assertIn("_confirm_practice_account(candidate)", source)
+        self.assertLess(source.index("_confirm_practice_account(candidate)"),
+                        source.index("iq = candidate"))
+
+
 if __name__ == "__main__":
     unittest.main()
