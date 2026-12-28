@@ -1931,6 +1931,7 @@ def get_all_available_pairs():
     }
     # Intersección estricta: aunque haya otros OTC abiertos, se ignoran.
     normalized = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized]
+    missing_from_turbo = [pair for pair in PARES_PREFERIDOS if pair not in opened_normalized]
 
     supported = get_supported_const_pairs()
     if supported is None:
@@ -1940,6 +1941,14 @@ def get_all_available_pairs():
 
     compatible = [pair for pair in normalized if pair in supported]
     unsupported = [pair for pair in normalized if pair not in supported]
+    diagnostic_state = (tuple(missing_from_turbo), tuple(unsupported))
+    if getattr(get_all_available_pairs, "_last_diagnostic_state", None) != diagnostic_state:
+        logging.warning(
+            "DIAGNOSTICO_PARES_PREFERIDOS | ausentes_en_TURBO=%s | "
+            "abiertos_pero_no_reconocidos_por_API=%s | abiertos_y_reconocidos=%s",
+            missing_from_turbo, unsupported, compatible
+        )
+        get_all_available_pairs._last_diagnostic_state = diagnostic_state
     if unsupported:
         logging.warning(
             "OTC TURBO descartados: %s activos abiertos no existen en ACTIVES de iqoptionapi: %s",
