@@ -291,6 +291,47 @@ def _evaluate(candles, config):
     resistance_rejection_zone = _is_rejection_at_zone(last, resistance, support_tolerance, "resistance")
     rejected_support = support_rejection_zone and last_sign > 0 and last["lower_ratio"] >= 0.25
     rejected_resistance = resistance_rejection_zone and last_sign < 0 and last["upper_ratio"] >= 0.25
+    # Exponer por qué cada patrón no generó candidata. Es diagnóstico solamente:
+    # no relaja umbrales ni cambia las condiciones de entrada.
+    impulse_ok = (
+        last["direction"] == trend_dir and last["body_ratio"] >= 0.50
+        and alignment >= 0.55 and ctx20["efficiency"] >= 0.12
+        and (ctx50["direction"] == trend_dir or ctx50["efficiency"] < 0.10)
+    )
+    pressure_ok = bool(
+        pressure_dir and last["direction"] == pressure_dir
+        and last["body_ratio"] >= 0.28
+        and (ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10)
+        and not opposing_strong_context
+    )
+    pullback_ok = bool(
+        prior_dir and resumed and correction_small
+        and len([x for x in candles[-20:-1] if x["direction"] == prior_dir]) >= 10
+        and ctx20["efficiency"] >= 0.10
+        and (ctx50["direction"] == prior_dir or ctx50["efficiency"] < 0.10)
+    )
+    sweep_ok = bool(
+        (swept_low and last["direction"] > 0 and last["lower_ratio"] >= 0.28)
+        or (swept_high and last["direction"] < 0 and last["upper_ratio"] >= 0.28)
+    )
+    breakout_ok = bool(
+        (last["close"] > prior_high and last["direction"] > 0 and last["body_ratio"] >= 0.55)
+        or (last["close"] < prior_low and last["direction"] < 0 and last["body_ratio"] >= 0.55)
+    )
+    details["candidate_checks"] = {
+        "impulso": bool(impulse_ok),
+        "presion_5_velas": bool(pressure_ok),
+        "retroceso_reanudacion": bool(pullback_ok),
+        "rechazo_soporte": bool(near_support and last["direction"] > 0 and last["lower_ratio"] >= 0.35),
+        "rechazo_resistencia": bool(near_resistance and last["direction"] < 0 and last["upper_ratio"] >= 0.35),
+        "barrido_recuperacion": sweep_ok,
+        "ruptura": breakout_ok,
+        "pressure_direction": "call" if pressure_dir > 0 else ("put" if pressure_dir < 0 else None),
+        "trend_direction": "call" if trend_dir > 0 else ("put" if trend_dir < 0 else None),
+        "last_body_pct": round(last["body_ratio"] * 100, 1),
+        "context20_efficiency": round(ctx20["efficiency"], 4),
+        "context50_efficiency": round(ctx50["efficiency"], 4),
+    }
     pullback_ratio = pullback_body / max(median([x["body"] for x in candles[-6:-1]]), 1e-12)
     details.update({
         "context_ready": True,
