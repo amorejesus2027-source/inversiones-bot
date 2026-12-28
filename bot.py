@@ -90,7 +90,7 @@ PARES_PREFERIDOS = [
     "USDSGD-OTC",       # 7. USD/SGD (OTC)
     "GBPUSD-OTC",       # 8. GBP/USD (OTC) - añadido para análisis M1
 ]
-MAX_PARES = 0  # 0 = analizar todos los pares OTC TURBO abiertos y reconocidos por la API.
+MAX_PARES = 30  # Analizar hasta 30 pares OTC TURBO abiertos y reconocidos por la API.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
