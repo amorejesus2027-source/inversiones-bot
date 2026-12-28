@@ -416,44 +416,49 @@ def _continuation_alignment_guard(candidate, details, market, config):
 
 
 def _continuation_room_guard(candidate, details, market, config):
-    """Bloquea continuaciones sin recorrido suficiente hasta la zona contraria.
+    """Protección obligatoria contra la zona contraria para toda continuación.
 
-    Se omite si hay ruptura confirmada y no afecta a patrones de reversión.
-    La distancia se normaliza por el rango típico reciente para adaptarse a M1.
+    CALL necesita al menos un rango típico hasta resistencia; PUT necesita
+    al menos un rango típico hasta soporte. Ni la fuerza ni una ruptura
+    confirmada desactivan este filtro. Un nivel detrás del precio no cuenta
+    como obstáculo delante de la entrada.
     """
-    enabled = config.get("continuation_room_guard_enabled", True)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
-    if not enabled or not _is_continuation_logic(candidate):
+    if not _is_continuation_logic(candidate):
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
-    # Una ruptura no anula el riesgo de entrar directamente contra una zona.
-    typical = float(details.get("typical_recent_range") or 0.0)
+    if side not in {"call", "put"}:
+        return True, "Protección de zona: dirección no válida; entrada bloqueada."
+
+    typical_value = details.get("typical_recent_range")
     room_key = "resistance_distance" if side == "call" else "support_distance"
-    room = details.get(room_key)
-    if typical <= 0 or room is None:
-        return False, ""
+    room_value = details.get(room_key)
     try:
-        room = float(room)
-    except (TypeError, ValueError):
-        return False, ""
+        typical = float(typical_value)
+        room = float(room_value)
+    except (TypeError, ValueError, OverflowError):
+        return True, (
+            f"{side.upper()} bloqueado: no se pudo calcular el rango típico "
+            f"o la distancia hasta {'resistencia' if side == 'call' else 'soporte'}."
+        )
+
+    if typical <= 0:
+        return True, f"{side.upper()} bloqueado: rango típico no válido para verificar la zona contraria."
+
     # Un nivel detrás del precio no es un obstáculo delante de la entrada.
     if room < 0:
         return False, ""
 
-    # Umbral obligatorio: debe quedar al menos un rango típico completo
-    # hasta la resistencia (CALL) o soporte (PUT). La fuerza de la vela
-    # y una ruptura reciente no permiten saltarse esta protección.
+    # El mínimo nunca puede reducirse por configuración. Una fuerza elevada
+    # o una ruptura no cambian esta condición.
     max_ranges = float(config.get("continuation_room_guard_max_ranges", 1.00))
     max_ranges = max(1.00, min(2.00, max_ranges))
     room_ranges = room / typical
     if room_ranges < max_ranges:
         reason = (
-            f"{side.upper()} de continuación en observación: recorrido hasta "
+            f"{side.upper()} bloqueado por protección de zona: recorrido hasta "
             f"{'resistencia' if side == 'call' else 'soporte'} de "
-            f"{room_ranges:.3f} rangos típicos, mínimo experimental {max_ranges:.2f}; "
-            "sin ruptura confirmada."
+            f"{room_ranges:.3f} rangos típicos; mínimo obligatorio {max_ranges:.2f}."
         )
         return True, reason
     return False, ""
