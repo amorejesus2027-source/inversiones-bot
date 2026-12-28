@@ -775,8 +775,9 @@ def _analyze(df, config=None):
     range_high = max(x["high"] for x in recent20)
     range_span = max(range_high - range_low, 1e-12)
     directional_run = 0
+    expected_candle_direction = 1 if best["direction"] == "call" else -1
     for candle in reversed(candles):
-        if candle["direction"] != best["direction"]:
+        if candle["direction"] != expected_candle_direction:
             break
         directional_run += 1
     result["entry_context"] = {
