@@ -1,6 +1,6 @@
 import unittest
 import pandas as pd
-from ai_model import FEATURES, _validation_metrics, extract_features
+from ai_model import FEATURES, MIN_TRAINING_SAMPLES, _validation_metrics, extract_features
 
 class AIModeFeatureTests(unittest.TestCase):
     def candles(self, n=60):
