@@ -22,6 +22,11 @@ PARSER_NODE = next(
     if isinstance(node, ast.FunctionDef) and node.name == "_extract_betinfo_profit"
 )
 
+HISTORY_SHAPE_NODE = next(
+    node for node in TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "_history_payload_shape"
+)
+
 
 class FakeDatabase:
     def __init__(self):
@@ -148,7 +153,7 @@ def make_settlement(db, broker_response):
         "settle_ai_sample": lambda *args: False,
         "train_from_settled": lambda *args: None,
     }
-    exec(compile(ast.Module(body=[PARSER_NODE], type_ignores=[]), "bot.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[PARSER_NODE, HISTORY_SHAPE_NODE], type_ignores=[]), "bot.py", "exec"), namespace)
     exec(compile(ast.Module(body=[SETTLE_NODE], type_ignores=[]), "bot.py", "exec"), namespace)
     namespace["_extract_betinfo_profit"] = namespace["_extract_betinfo_profit"]
     return namespace["settle_pending_trades"]
