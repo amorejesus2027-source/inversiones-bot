@@ -608,13 +608,22 @@ def get_selected_trading_pair(min_samples=None):
 
 
 def count_pending_trades():
-    """Bloquea solo órdenes recientes aún dentro de la ventana de liquidación.
+    """Bloquea órdenes recientes; ante DB no verificable, falla de forma segura.
 
     Los registros antiguos siguen en PostgreSQL para auditoría y recuperación; no se
     marcan como ganados/perdidos ni mantienen el bot bloqueado indefinidamente.
-    Un error de base de datos continúa bloqueando por seguridad.
     """
-    if not DATABASE_URL or psycopg2 is None:
+    if not DATABASE_URL:
+        logging.error(
+            "ORDEN BLOQUEADA | DATABASE_URL ausente en variables del servicio Worker; "
+            "no se omite la protección de operaciones pendientes."
+        )
+        return None
+    if psycopg2 is None:
+        logging.error(
+            "ORDEN BLOQUEADA | psycopg2 no está instalado en Worker; "
+            "no se puede verificar la cola de operaciones."
+        )
         return None
     conn = None
     try:
@@ -1683,8 +1692,10 @@ def risk_guard():
     No aplica límite diario de P&L ni cooldown por pérdidas. Si no se puede
     verificar PostgreSQL, falla de forma segura y no envía una orden.
     """
-    if not DATABASE_URL or psycopg2 is None:
-        return False, "No se puede verificar el estado operativo: PostgreSQL no está disponible."
+    if not DATABASE_URL:
+        return False, "DATABASE_URL no está configurada en el servicio Worker; no se puede verificar la cola de operaciones."
+    if psycopg2 is None:
+        return False, "La dependencia psycopg2 no está disponible en Worker; no se puede verificar la cola de operaciones."
     conn = None
     try:
         conn = psycopg2.connect(DATABASE_URL, connect_timeout=5,
@@ -1775,8 +1786,8 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
-        MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION, EVOLUTION_ENABLED
+        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | database_url_configurada=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
+        MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, bool(DATABASE_URL), EXPIRATION, EVOLUTION_ENABLED
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
