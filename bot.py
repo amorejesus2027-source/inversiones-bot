@@ -2201,6 +2201,65 @@ def risk_guard():
             try: conn.close()
             except Exception: pass
 
+
+# Las muestras anteriores mezclaban señales válidas con candidatas bloqueadas.
+# Solo se usarán observaciones creadas desde este corte limpio; PRACTICE sigue siendo obligatorio.
+SHADOW_EXECUTION_CLEAN_FROM = "2026-12-28 16:00:00+00"
+SHADOW_EXECUTION_WINDOW = 20
+SHADOW_EXECUTION_MIN_SAMPLES = 20
+SHADOW_EXECUTION_MIN_WIN_RATE = 65.0
+
+
+def shadow_execution_decision(pair, direction):
+    """Autoriza una señal real solo con resultados sombra limpios y suficientes."""
+    blocked = {
+        "authorized": False, "samples": 0, "wins": 0, "losses": 0,
+        "win_rate": 0.0, "reason": "No se pudo validar el historial sombra.",
+    }
+    if db_conn is None or getattr(db_conn, "closed", 1):
+        return blocked
+    try:
+        with db_conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT outcome
+                FROM learning_shadow
+                WHERE pair = %s
+                  AND LOWER(direction) = LOWER(%s)
+                  AND status = 'resolved'
+                  AND outcome IN ('win', 'loss')
+                  AND created_at >= %s::timestamptz
+                ORDER BY resolved_at DESC NULLS LAST, id DESC
+                LIMIT %s
+                """,
+                (str(pair), str(direction).lower(),
+                 SHADOW_EXECUTION_CLEAN_FROM, SHADOW_EXECUTION_WINDOW),
+            )
+            outcomes = [str(row[0]).lower() for row in cur.fetchall()]
+        wins = sum(x == "win" for x in outcomes)
+        losses = sum(x == "loss" for x in outcomes)
+        samples = wins + losses
+        rate = round(100.0 * wins / samples, 2) if samples else 0.0
+        authorized = samples >= SHADOW_EXECUTION_MIN_SAMPLES and rate >= SHADOW_EXECUTION_MIN_WIN_RATE
+        reason = (
+            f"AUTORIZADA: {wins}/{samples} ganadas ({rate:.2f}%)."
+            if authorized else
+            f"En observación: {samples}/{SHADOW_EXECUTION_MIN_SAMPLES} muestras; "
+            f"acierto {rate:.2f}%/{SHADOW_EXECUTION_MIN_WIN_RATE:.1f}% requerido."
+        )
+        return {
+            "authorized": authorized, "samples": samples, "wins": wins,
+            "losses": losses, "win_rate": rate, "reason": reason,
+        }
+    except Exception:
+        try:
+            db_conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo consultar aprendizaje sombra limpio: %s %s.", pair, direction)
+        return blocked
+
+
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
@@ -2467,37 +2526,8 @@ def run():
                                     diag.get("candidate_logic"),
                                     diag.get("continuation_guard_reason")
                                 )
-                                # Guardar la candidata bloqueada como operación sombra.
-                                # Se resolverá con la siguiente vela M1, sin enviar orden
-                                # ni mezclar su resultado con el P&L real del broker.
-                                blocked_candidate = next(
-                                    (item for item in (diag.get("candidates") or [])
-                                     if item.get("blocked_by_guard")),
-                                    None
-                                )
-                                shadow_direction = str(
-                                    (blocked_candidate or {}).get("direction")
-                                    or diag.get("candidate_direction") or ""
-                                ).lower()
-                                shadow_score = float(
-                                    (blocked_candidate or {}).get("score")
-                                    or diag.get("score") or 0.0
-                                )
-                                if shadow_direction in {"call", "put"} and candle_from:
-                                    try:
-                                        record_shadow_signal(
-                                            db_conn, pair, candle_from, shadow_direction,
-                                            shadow_score, float(df.iloc[-1]["close"]), diag
-                                        )
-                                        logging.info(
-                                            "GUARDED_SIGNAL_SHADOW | par=%s | dirección=%s | score=%.1f | sin_orden=true",
-                                            pair, shadow_direction, shadow_score
-                                        )
-                                    except Exception:
-                                        logging.exception(
-                                            "No se pudo registrar la señal bloqueada en sombra para %s.",
-                                            pair
-                                        )
+                                # Las candidatas bloqueadas se conservan en features,
+                                # pero no contaminan learning_shadow, que autoriza entradas.
                             send_pair_analysis(pair, df, None, diag)
                             logging.info("ANÁLISIS COMPLETADO | %s | sin señal", pair)
                             continue
@@ -2587,6 +2617,21 @@ def run():
                         if pair not in set(PARES_PREFERIDOS):
                             rejection_counts["par_no_autorizado"] += 1
                             logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
+                            continue
+
+                        # Aprendizaje sombra: autoriza solo tras 20 resultados limpios
+                        # del mismo par/dirección y al menos 65% de acierto.
+                        shadow_decision = shadow_execution_decision(pair, direction)
+                        logging.info(
+                            "SHADOW_EXECUTION_GATE | par=%s | dirección=%s | autorizado=%s | "
+                            "muestras=%s | wins=%s | losses=%s | acierto=%.2f | motivo=%s",
+                            pair, direction.upper(), shadow_decision["authorized"],
+                            shadow_decision["samples"], shadow_decision["wins"],
+                            shadow_decision["losses"], shadow_decision["win_rate"],
+                            shadow_decision["reason"]
+                        )
+                        if not shadow_decision["authorized"]:
+                            rejection_counts["aprendizaje_sombra"] = rejection_counts.get("aprendizaje_sombra", 0) + 1
                             continue
 
                         if not claim_signal_once(key):
