@@ -1171,7 +1171,7 @@ def settle_pending_trades():
                        WHERE status='accepted' AND outcome IS NULL
                          AND iq_order_id IS NOT NULL
                          AND created_at >= NOW() - INTERVAL '1 hour'
-                       ORDER BY created_at DESC
+                       ORDER BY created_at ASC
                        LIMIT %s
                    ), stale AS (
                        SELECT id, iq_order_id, pair, created_at, 1 AS priority
