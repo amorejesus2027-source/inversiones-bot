@@ -591,13 +591,13 @@ def _analyze(df, config=None):
         close_pos = float(market.get("close_position", 0.5) or 0.5)
         range_pos = float(market.get("range_position_20", 0.5) or 0.5)
         directional_run = int(market.get("directional_run", 0) or 0)
-        run_aligned = (direction == "call" and directional_run >= 3) or (
-            direction == "put" and directional_run <= -3
+        run_aligned = (side == "call" and directional_run >= 3) or (
+            side == "put" and directional_run <= -3
         )
-        at_edge = (direction == "call" and range_pos >= 0.90 and close_pos >= 0.85) or (
-            direction == "put" and range_pos <= 0.10 and close_pos <= 0.15
+        at_edge = (side == "call" and range_pos >= 0.90 and close_pos >= 0.85) or (
+            side == "put" and range_pos <= 0.10 and close_pos <= 0.15
         )
-        breakout = bool(market.get("breakout_up" if direction == "call" else "breakout_down"))
+        breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
         late_entry_penalty = 0.0
         if _is_continuation_logic(candidate) and run_aligned and at_edge and not breakout:
             late_entry_penalty = min(5.0, 2.0 + max(0, abs(directional_run) - 3))
