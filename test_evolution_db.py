@@ -19,12 +19,12 @@ class FakeCursor:
         self.conn.statements.append((self.query, params))
 
     def fetchone(self):
+        if "SELECT config FROM evolution_config WHERE version=" in self.query:
+            return ({"min_force_pct": 0.0},) if self.conn.version_exists else None
         if "SELECT config FROM evolution_config" in self.query:
             return (self.conn.active_config,)
         if "SELECT COALESCE(MAX(version),0)+1" in self.query:
             return (self.conn.next_version,)
-        if "SELECT config FROM evolution_config WHERE version=" in self.query:
-            return ({"min_force_pct": 0.0},) if self.conn.version_exists else None
         return None
 
     def fetchall(self):
