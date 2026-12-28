@@ -1,8 +1,6 @@
 """Estrategia adaptativa OHLC para IQ Option OTC M1.
 
 Evalúa exclusivamente velas M1 cerradas y selecciona entre varias lógicas:
-1) IMPULSO: continuidad con cuerpo dominante y presión reciente.
-2) PRESION_5_VELAS: mayoría direccional y continuidad en las últimas velas.
 3) RETROCESO: tendencia previa, pausa/corrección y vela de reanudación.
 4) RECHAZO_ZONA: rechazo confirmado en soporte/resistencia reciente.
 5) BARRIDO_Y_RECUPERACION: falsa ruptura con recuperación del nivel.
@@ -162,57 +160,6 @@ def _evaluate(candles, config):
     ctx50 = _context_stats(candles, int(config.get("context_long", DEFAULT_CONTEXT_LONG)))
     if ctx20 is None or ctx50 is None:
         return candidates, {"context_ready": False}
-    # El contexto amplio pesa más que una secuencia corta aislada.
-    trend_dir = ctx20["direction"]
-    aligned = [x for x in candles[-20:] if x["direction"] == trend_dir]
-    alignment = len(aligned) / max(1, len(candles[-20:]))
-    recent = candles[-20:]
-    avg_body = sum(x["body"] for x in recent[:-1]) / max(1, len(recent) - 1)
-    expansion = last["body"] / avg_body if avg_body > 0 else 0.0
-    if (last["direction"] == trend_dir and last["body_ratio"] >= 0.50
-            and alignment >= 0.55 and ctx20["efficiency"] >= 0.12
-            and (ctx50["direction"] == trend_dir or ctx50["efficiency"] < 0.10)):
-        score = 48 + alignment * 24 + min(12, max(0, expansion - 1) * 8) + last["body_ratio"] * 10
-        candidates.append(_candidate("IMPULSO", "call" if trend_dir > 0 else "put", score,
-                                      "Vela cerrada amplia a favor de la presión reciente."))
-
-    # 2) PRESION_5_VELAS: detecta continuidad cuando existe mayoría direccional
-    # aunque la última vela no sea excepcionalmente grande. Esto recupera
-    # oportunidades M1 que el filtro de impulso puro dejaba fuera.
-    last5 = candles[-5:]
-    last3 = candles[-3:]
-    bullish5 = sum(x["direction"] > 0 for x in last5)
-    bearish5 = sum(x["direction"] < 0 for x in last5)
-    bullish3 = sum(x["direction"] > 0 for x in last3)
-    bearish3 = sum(x["direction"] < 0 for x in last3)
-    pressure_dir = 1 if bullish5 >= 4 and bullish3 >= 2 else (
-        -1 if bearish5 >= 4 and bearish3 >= 2 else 0
-    )
-    opposing_strong_context = bool(
-        pressure_dir and ctx20["direction"] == -pressure_dir
-        and ctx50["direction"] == -pressure_dir
-        and ctx20["efficiency"] >= 0.16
-        and ctx50["efficiency"] >= 0.12
-    )
-    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.28:
-        pressure_count = bullish5 if pressure_dir > 0 else bearish5
-        aligned_context = ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10
-        opposing_strong_context = (
-            ctx20["direction"] == -pressure_dir
-            and ctx50["direction"] == -pressure_dir
-            and ctx20["efficiency"] >= 0.16
-            and ctx50["efficiency"] >= 0.12
-        )
-        if aligned_context and not opposing_strong_context:
-            score = 37.0 + pressure_count * 3.0 + last["body_ratio"] * 10.0
-            score += min(5.0, ctx20["efficiency"] * 20.0)
-            candidates.append(_candidate(
-                "PRESION_5_VELAS",
-                "call" if pressure_dir > 0 else "put",
-                score,
-                "Mayoría de 4/5 velas y continuidad en la secuencia reciente de 3 velas."
-            ))
-
     # 3) RETROCESO: impulso de fondo, pequeña corrección y reanudación confirmada.
     prior_dir = ctx20["direction"] if ctx20["direction"] else ctx50["direction"]
     counter = [x for x in prior3 if x["direction"] == -prior_dir]
@@ -299,23 +246,6 @@ def _evaluate(candles, config):
     rejected_resistance = resistance_rejection_zone and last_sign < 0 and last["upper_ratio"] >= 0.25
     # Exponer por qué cada patrón no generó candidata. Es diagnóstico solamente:
     # no relaja umbrales ni cambia las condiciones de entrada.
-    impulse_ok = (
-        last["direction"] == trend_dir and last["body_ratio"] >= 0.50
-        and alignment >= 0.55 and ctx20["efficiency"] >= 0.12
-        and (ctx50["direction"] == trend_dir or ctx50["efficiency"] < 0.10)
-    )
-    pressure_ok = bool(
-        pressure_dir and last["direction"] == pressure_dir
-        and last["body_ratio"] >= 0.28
-        and (ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10)
-        and not opposing_strong_context
-    )
-    pullback_ok = bool(
-        prior_dir and resumed and correction_small
-        and len([x for x in candles[-20:-1] if x["direction"] == prior_dir]) >= 10
-        and ctx20["efficiency"] >= 0.10
-        and (ctx50["direction"] == prior_dir or ctx50["efficiency"] < 0.10)
-    )
     sweep_ok = bool(
         (swept_low and last["direction"] > 0 and last["lower_ratio"] >= 0.28)
         or (swept_high and last["direction"] < 0 and last["upper_ratio"] >= 0.28)
@@ -325,14 +255,11 @@ def _evaluate(candles, config):
         or (last["close"] < prior_low and last["direction"] < 0 and last["body_ratio"] >= 0.55)
     )
     details["candidate_checks"] = {
-        "impulso": bool(impulse_ok),
-        "presion_5_velas": bool(pressure_ok),
         "retroceso_reanudacion": bool(pullback_ok),
         "rechazo_soporte": bool(near_support and last["direction"] > 0 and last["lower_ratio"] >= 0.35),
         "rechazo_resistencia": bool(near_resistance and last["direction"] < 0 and last["upper_ratio"] >= 0.35),
         "barrido_recuperacion": sweep_ok,
         "ruptura": breakout_ok,
-        "pressure_direction": "call" if pressure_dir > 0 else ("put" if pressure_dir < 0 else None),
         "trend_direction": "call" if trend_dir > 0 else ("put" if trend_dir < 0 else None),
         "last_body_pct": round(last["body_ratio"] * 100, 1),
         "context20_efficiency": round(ctx20["efficiency"], 4),
