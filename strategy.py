@@ -188,6 +188,12 @@ def _evaluate(candles, config):
     pressure_dir = 1 if bullish5 >= 4 and bullish3 >= 2 else (
         -1 if bearish5 >= 4 and bearish3 >= 2 else 0
     )
+    opposing_strong_context = bool(
+        pressure_dir and ctx20["direction"] == -pressure_dir
+        and ctx50["direction"] == -pressure_dir
+        and ctx20["efficiency"] >= 0.16
+        and ctx50["efficiency"] >= 0.12
+    )
     if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.28:
         pressure_count = bullish5 if pressure_dir > 0 else bearish5
         aligned_context = ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10
