@@ -2405,10 +2405,11 @@ def run():
                         diag = apply_entry_learning(db_conn, pair, diag, config=evo_cfg) if db_conn is not None else diag
                         market_report = diag.get("market_report") or {}
                         logging.info(
-                            "MARKET_STRUCTURE_M1 | par=%s | close=%s | soporte=%s | resistencia=%s | "
-                            "posicion_20=%s | tendencia_20=%s | tendencia_50=%s | m5=%s | m15=%s | "
-                            "recorrido=%s | candidatas=%s",
+                            "MARKET_STRUCTURE_M1 | par=%s | close=%s | ema100=%s | cruce_ema100=%s | "
+                            "soporte=%s | resistencia=%s | posicion_20=%s | tendencia_20=%s | "
+                            "tendencia_50=%s | m5=%s | m15=%s | recorrido=%s | candidatas=%s",
                             pair, df.iloc[-1].get("close"),
+                            market_report.get("ema_100"), market_report.get("ema_100_cross_direction"),
                             diag.get("support_level"), diag.get("resistance_level"),
                             market_report.get("range_position_20"),
                             diag.get("context_20_direction"), diag.get("context_50_direction"),
