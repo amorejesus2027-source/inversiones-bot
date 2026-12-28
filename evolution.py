@@ -222,7 +222,7 @@ def _entry_learning_adjustment(outcomes, min_samples=8, max_adjustment=4.0):
             "status": "APPLIED"}
 
 
-def apply_entry_learning(conn, pair, diagnostics, min_samples=8):
+def apply_entry_learning(conn, pair, diagnostics, min_samples=8, config=None):
     """Apply bounded, per-pair/side/logic learning from settled broker trades only.
 
     The most specific evidence is pair + direction + strategy + force band.
@@ -234,6 +234,10 @@ def apply_entry_learning(conn, pair, diagnostics, min_samples=8):
     candidates = diagnostics.get("candidates") or []
     if not candidates or conn is None or getattr(conn, "closed", 1):
         return diagnostics
+    config = config or {}
+    min_score = float(config.get("adaptive_min_score", 53.5))
+    min_margin = float(config.get("adaptive_min_margin", 5.0))
+    min_force_pct = float(config.get("min_force_pct", 0.0) or 0.0)
     try:
         with conn.cursor() as cur:
             cur.execute(
@@ -296,7 +300,7 @@ def apply_entry_learning(conn, pair, diagnostics, min_samples=8):
         diagnostics["selected_logic"] = best["logic"]
         diagnostics["strategy"] = best["logic"]
         diagnostics["candidate_direction"] = best["direction"]
-        if best["score"] >= 53.5 and margin >= 5.0:
+        if best["score"] >= min_score and best["score"] >= min_force_pct and margin >= min_margin:
             diagnostics["signal"] = (best["direction"], best["score"],
                                      f"ADAPTATIVA | {best['logic']} | APRENDIZAJE_REAL")
             diagnostics.setdefault("reasons", []).append(
@@ -305,7 +309,7 @@ def apply_entry_learning(conn, pair, diagnostics, min_samples=8):
         else:
             diagnostics["signal"] = None
             diagnostics.setdefault("reasons", []).append(
-                "El ajuste con historial real no alcanza el umbral de entrada o margen."
+                "El ajuste con historial real no alcanza los umbrales activos " + f"(score>={max(min_score, min_force_pct):.1f}, margen>={min_margin:.1f})."
             )
         return diagnostics
     except Exception:
