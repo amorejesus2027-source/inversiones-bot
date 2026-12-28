@@ -83,13 +83,14 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 PARES_PREFERIDOS = [
     "XAUUSD-OTC",       # 1. XAUUSD (OTC)
     "EURGBP-OTC",       # 2. EUR/GBP (OTC)
-    "USDCHF-OTC",       # 3. USD/CHF (OTC)
+    "USDCHF-OTC",       # 3. USD/CHF (OTC) - ya estaba incluido
     "AUDCAD-OTC",       # 4. AUD/CAD (OTC)
     "GOOGLE/MSFT-OTC",  # 5. Alphabet/Microsoft (OTC), nombre del catálogo IQ Option
     "USDZAR-OTC",       # 6. USD/ZAR (OTC)
     "USDSGD-OTC",       # 7. USD/SGD (OTC)
+    "GBPUSD-OTC",       # 8. GBP/USD (OTC) - añadido para análisis M1
 ]
-MAX_PARES = 7  # Analiza los siete activos cuando estén abiertos y reconocidos por la API.
+MAX_PARES = 8  # Analiza hasta ocho pares preferidos si están abiertos y reconocidos por la API.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
