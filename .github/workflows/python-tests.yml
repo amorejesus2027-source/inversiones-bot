@@ -1,0 +1,22 @@
+name: Python tests
+
+on:
+  push:
+    branches:
+      - feat/shadow-strategy-evaluation
+  pull_request:
+    branches:
+      - fix/settlement-recovery-practice
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pandas numpy
+      - name: Run focused shadow tests
+        run: python -m unittest -v test_shadow_features.py
