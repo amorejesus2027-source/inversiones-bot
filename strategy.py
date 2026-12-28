@@ -102,8 +102,9 @@ def _zone_levels(candles, lookback):
 
     supports = [level for level, _ in low_levels if level <= current_price]
     resistances = [level for level, _ in high_levels if level >= current_price]
-    support = max(supports) if supports else min(level for level, _ in low_levels)
-    resistance = min(resistances) if resistances else max(level for level, _ in high_levels)
+    # Nunca presentar como obstáculo futuro un nivel que ya quedó detrás del precio.
+    support = max(supports) if supports else None
+    resistance = min(resistances) if resistances else None
     return support, resistance, typical
 
 
