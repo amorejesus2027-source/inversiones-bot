@@ -1,14 +1,24 @@
 -- Auditoria de aprendizaje sombra por par, dirección, lógica y fuerza de vela.
 -- Solo lectura: no modifica operaciones, configuración ni umbrales.
--- learning_shadow se resuelve con la vela M1 siguiente; los empates se muestran aparte.
+-- Desde esta versión se expande signal_features.features.candidates para evaluar
+-- cada lógica candidata que apuntó a la misma dirección de la señal sombra.
+-- Los registros históricos sin candidates conservan candidate_logic como respaldo.
 
 WITH resolved AS (
     SELECT
         ls.pair,
         LOWER(ls.direction) AS direction,
-        COALESCE(NULLIF(sf.features->>'candidate_logic', ''), 'SIN_LOGICA_REGISTRADA') AS strategy_logic,
+        COALESCE(
+            NULLIF(candidate.item->>'logic', ''),
+            NULLIF(sf.features->>'candidate_logic', ''),
+            'SIN_LOGICA_REGISTRADA'
+        ) AS strategy_logic,
+        COALESCE(
+            NULLIF(candidate.item->>'score', '')::double precision,
+            ls.force
+        ) AS strategy_score,
+        COALESCE((candidate.item->>'blocked_by_guard')::boolean, FALSE) AS blocked_by_guard,
         ls.outcome,
-        ls.force AS strategy_score,
         ls.candle_body_pct,
         ls.next_favorable_move,
         ls.next_adverse_move,
@@ -29,6 +39,17 @@ WITH resolved AS (
         ON sf.pair = ls.pair
        AND sf.candle_from = ls.candle_from
        AND LOWER(sf.direction) = LOWER(ls.direction)
+    LEFT JOIN LATERAL (
+        SELECT item
+        FROM jsonb_array_elements(
+            CASE
+                WHEN jsonb_typeof(sf.features->'candidates') = 'array'
+                    THEN sf.features->'candidates'
+                ELSE '[]'::jsonb
+            END
+        ) AS expanded(item)
+        WHERE LOWER(item->>'direction') = LOWER(ls.direction)
+    ) candidate ON TRUE
     WHERE ls.status = 'resolved'
       AND ls.outcome IN ('win', 'loss', 'draw')
 )
@@ -37,6 +58,7 @@ SELECT
     direction,
     strategy_logic,
     body_range,
+    blocked_by_guard,
     COUNT(*) AS muestras,
     COUNT(*) FILTER (WHERE outcome = 'win') AS ganadas,
     COUNT(*) FILTER (WHERE outcome = 'loss') AS perdidas,
@@ -55,21 +77,37 @@ SELECT
     COUNT(*) FILTER (WHERE broke_recent_level IS TRUE) AS ruptura_nivel,
     COUNT(*) FILTER (WHERE rejected_level IS TRUE) AS rechazo_nivel
 FROM resolved
-GROUP BY pair, direction, strategy_logic, body_range
-ORDER BY pair, direction, strategy_logic, body_range;
+GROUP BY pair, direction, strategy_logic, body_range, blocked_by_guard
+ORDER BY pair, direction, strategy_logic, body_range, blocked_by_guard;
 
--- Segunda vista: volumen y resultados por estrategia, sin separar fuerza.
+-- Segunda vista: resultados por estrategia y dirección, con tamaño de muestra.
 WITH resolved AS (
     SELECT
         ls.pair,
         LOWER(ls.direction) AS direction,
-        COALESCE(NULLIF(sf.features->>'candidate_logic', ''), 'SIN_LOGICA_REGISTRADA') AS strategy_logic,
+        COALESCE(
+            NULLIF(candidate.item->>'logic', ''),
+            NULLIF(sf.features->>'candidate_logic', ''),
+            'SIN_LOGICA_REGISTRADA'
+        ) AS strategy_logic,
+        COALESCE((candidate.item->>'blocked_by_guard')::boolean, FALSE) AS blocked_by_guard,
         ls.outcome
     FROM learning_shadow ls
     LEFT JOIN signal_features sf
         ON sf.pair = ls.pair
        AND sf.candle_from = ls.candle_from
        AND LOWER(sf.direction) = LOWER(ls.direction)
+    LEFT JOIN LATERAL (
+        SELECT item
+        FROM jsonb_array_elements(
+            CASE
+                WHEN jsonb_typeof(sf.features->'candidates') = 'array'
+                    THEN sf.features->'candidates'
+                ELSE '[]'::jsonb
+            END
+        ) AS expanded(item)
+        WHERE LOWER(item->>'direction') = LOWER(ls.direction)
+    ) candidate ON TRUE
     WHERE ls.status = 'resolved'
       AND ls.outcome IN ('win', 'loss', 'draw')
 )
@@ -77,6 +115,7 @@ SELECT
     pair,
     direction,
     strategy_logic,
+    blocked_by_guard,
     COUNT(*) AS muestras,
     COUNT(*) FILTER (WHERE outcome = 'win') AS ganadas,
     COUNT(*) FILTER (WHERE outcome = 'loss') AS perdidas,
@@ -92,5 +131,5 @@ SELECT
         ELSE 'LISTO_PARA_REVISION'
     END AS estado_evidencia
 FROM resolved
-GROUP BY pair, direction, strategy_logic
+GROUP BY pair, direction, strategy_logic, blocked_by_guard
 ORDER BY pair, direction, muestras DESC;
