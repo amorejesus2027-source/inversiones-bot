@@ -7,6 +7,8 @@ on:
   pull_request:
     branches:
       - fix/settlement-recovery-practice
+      - feat/entry-learning-from-real-outcomes
+      - fix/entry-learning-respect-strategy-thresholds
 
 jobs:
   unit-tests:

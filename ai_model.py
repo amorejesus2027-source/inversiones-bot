@@ -122,6 +122,94 @@ def save_trade_features(conn, order_id, pair, direction, candle_from, features):
         return False
 
 
+
+ENTRY_CONTEXT_BINS = {
+    "body_ratio": ((0.0, 0.30, "00-30%"), (0.30, 0.50, "30-50%"),
+                   (0.50, 0.70, "50-70%"), (0.70, 1.01, "70-100%")),
+    "close_position": ((0.0, 0.25, "cierre_bajo"), (0.25, 0.75, "cierre_medio"),
+                       (0.75, 1.01, "cierre_alto")),
+    "range_position_20": ((-1e9, 0.20, "zona_baja"), (0.20, 0.80, "zona_media"),
+                          (0.80, 1e9, "zona_alta")),
+    "directional_run": ((-1e9, -3.0, "racha_bajista_3+"), (-3.0, 3.0, "racha_corta"),
+                        (3.0, 1e9, "racha_alcista_3+")),
+    "distance_support_atr": ((-1e9, 0.5, "soporte_muy_cerca"), (0.5, 1.0, "soporte_cerca"),
+                             (1.0, 1e9, "soporte_lejos")),
+    "distance_resistance_atr": ((-1e9, 0.5, "resistencia_muy_cerca"), (0.5, 1.0, "resistencia_cerca"),
+                                (1.0, 1e9, "resistencia_lejos")),
+}
+
+
+def _summarize_entry_context(rows, min_samples=5):
+    """Group settled, broker-confirmed samples by side and pre-entry context bands."""
+    groups = {}
+    for direction, features, outcome in rows:
+        side = str(direction or "").lower()
+        label = str(outcome or "").lower()
+        if side not in {"call", "put"} or label not in {"win", "loss"}:
+            continue
+        if isinstance(features, str):
+            try:
+                features = json.loads(features)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(features, dict):
+            continue
+        for feature, bands in ENTRY_CONTEXT_BINS.items():
+            try:
+                value = float(features.get(feature))
+                if not math.isfinite(value):
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                continue
+            band = next((name for low, high, name in bands if low <= value < high), None)
+            if band is None:
+                continue
+            key = (side, feature, band)
+            bucket = groups.setdefault(key, {"samples": 0, "wins": 0, "losses": 0})
+            bucket["samples"] += 1
+            bucket["wins"] += int(label == "win")
+            bucket["losses"] += int(label == "loss")
+    result = []
+    for (side, feature, band), counts in groups.items():
+        n = counts["samples"]
+        if n < int(min_samples):
+            continue
+        result.append({
+            "direction": side, "feature": feature, "band": band,
+            **counts, "win_rate_pct": round(100.0 * counts["wins"] / n, 2),
+        })
+    return sorted(result, key=lambda x: (x["direction"], x["feature"], x["band"]))
+
+
+def entry_context_outcome_report(conn, pair, min_samples=5, limit=1500):
+    """Read-only report of entry contexts linked to settled broker trades."""
+    if conn is None or getattr(conn, "closed", 1):
+        return {"status": "unavailable", "groups": []}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT s.direction, s.features, t.outcome
+                   FROM ai_trade_samples s
+                   JOIN trade_history t ON t.iq_order_id=s.iq_order_id
+                   WHERE s.pair=%s AND t.status='accepted'
+                     AND t.outcome IN ('win','loss')
+                     AND s.outcome IN ('win','loss')
+                   ORDER BY t.closed_at DESC NULLS LAST, t.id DESC
+                   LIMIT %s""",
+                (str(pair), int(limit)),
+            )
+            rows = cur.fetchall()
+        groups = _summarize_entry_context(rows, min_samples=min_samples)
+        return {"status": "ok", "pair": str(pair), "samples": len(rows), "groups": groups}
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logging.exception("No se pudo resumir contexto de entradas para %s.", pair)
+        return {"status": "error", "groups": []}
+
+
 def _sigmoid(z):
     z=max(-30.0,min(30.0,z)); return 1.0/(1.0+math.exp(-z))
 

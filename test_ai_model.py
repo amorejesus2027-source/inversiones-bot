@@ -1,6 +1,6 @@
 import unittest
 import pandas as pd
-from ai_model import FEATURES, MIN_TRAINING_SAMPLES, _validation_metrics, extract_features
+from ai_model import FEATURES, MIN_TRAINING_SAMPLES, _validation_metrics, extract_features, _summarize_entry_context
 
 class AIModeFeatureTests(unittest.TestCase):
     def candles(self, n=60):
@@ -48,5 +48,22 @@ class AIModeFeatureTests(unittest.TestCase):
     def test_empty_or_mismatched_holdout_is_rejected(self):
         result = _validation_metrics([0.8], [], 0.5)
         self.assertFalse(result["valid"])
+
+
+    def test_entry_context_report_groups_only_settled_win_loss_labels(self):
+        rows = [("call", {"body_ratio": 0.82}, "win")] * 4
+        rows += [("call", {"body_ratio": 0.82}, "loss")] * 2
+        rows += [("put", {"body_ratio": 0.82}, "pending")]
+        report = _summarize_entry_context(rows, min_samples=5)
+        groups = [x for x in report if x["feature"] == "body_ratio"]
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["direction"], "call")
+        self.assertEqual(groups[0]["samples"], 6)
+        self.assertEqual(groups[0]["wins"], 4)
+        self.assertEqual(groups[0]["losses"], 2)
+
+    def test_entry_context_report_omits_small_groups(self):
+        rows = [("put", {"close_position": 0.9}, "win")] * 4
+        self.assertEqual(_summarize_entry_context(rows, min_samples=5), [])
 
 if __name__ == "__main__": unittest.main()

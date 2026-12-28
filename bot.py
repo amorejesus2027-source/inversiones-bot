@@ -19,7 +19,7 @@ from strategy import analyze_market
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, feature_directions, run_evolution, apply_entry_learning
 from candle_memory import init_candle_memory, record_candle_sequence
-from ai_model import (init_ai_model, extract_features, predict_shadow, save_trade_features, settle_ai_sample, train_from_settled)
+from ai_model import (init_ai_model, extract_features, predict_shadow, save_trade_features, settle_ai_sample, train_from_settled, entry_context_outcome_report)
 
 # Redis is used for cross-restart signal deduplication. It is optional when REDIS_URL is absent.
 try:
@@ -1150,6 +1150,13 @@ def settle_pending_trades():
                 if settle_ai_sample(settle_conn, order_id, outcome, profit):
                     ai_report = train_from_settled(settle_conn)
                     logging.info("IA SUPERVISADA | %s", ai_report)
+                    context_report = entry_context_outcome_report(settle_conn, trade.get("pair", ""))
+                    if context_report.get("status") == "ok":
+                        logging.info(
+                            "APRENDIZAJE CONTEXTO ENTRADA | par=%s | muestras=%s | grupos=%s",
+                            context_report.get("pair"), context_report.get("samples"),
+                            context_report.get("groups", [])[:12],
+                        )
                 logging.info(
                     "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
                     order_id, trade.get("pair"), outcome, profit
@@ -2165,7 +2172,7 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         # One canonical snapshot prevents signal/report/learning drift.
                         diag = analyze_market(df, config=evo_cfg) or {}
-                        diag = apply_entry_learning(db_conn, pair, diag) if db_conn is not None else diag
+                        diag = apply_entry_learning(db_conn, pair, diag, config=evo_cfg) if db_conn is not None else diag
                         signal = diag.get("signal")
 
                         try:
