@@ -502,11 +502,27 @@ def _continuation_entry_location_guard(candidate, details, market, config):
     room = details.get(room_key)
     min_room = float(config.get("continuation_entry_min_room_ranges", 0.65))
     min_room = max(0.25, min(2.0, min_room))
+    if not breakout and (typical <= 0 or room is None):
+        missing_zone = "resistencia" if side == "call" else "soporte"
+        return True, (
+            f"Entrada {side.upper()} bloqueada por ubicación: no hay una "
+            f"{missing_zone} válida confirmada delante del precio; recorrido desconocido."
+        )
     if typical > 0 and room is not None:
         try:
             room_ranges = float(room) / typical
         except (TypeError, ValueError):
             room_ranges = None
+        if room_ranges is None and not breakout:
+            return True, (
+                f"Entrada {side.upper()} bloqueada por ubicación: no se pudo "
+                "calcular el recorrido hasta la zona contraria."
+            )
+        if room_ranges is not None and room_ranges < 0.0 and not breakout:
+            return True, (
+                f"Entrada {side.upper()} bloqueada por ubicación: la zona contraria "
+                "no está delante del precio y no existe ruptura confirmada."
+            )
         if room_ranges is not None and 0.0 <= room_ranges < min_room and not breakout:
             return True, (
                 f"Entrada {side.upper()} bloqueada por ubicación: solo "
@@ -835,10 +851,15 @@ def _analyze(df, config=None):
             next((x.get("guard_reason") for x in candidates if x.get("blocked_by_guard")), "")
             if not eligible else ""
         ),
-        "available_room_ranges": round(
-            max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
-            3
-        ) if typical > 0 else None,
+        "available_room_ranges": (
+            round(
+                max(0.0, float(resistance_distance if best_diag["direction"] == "call" else support_distance)) / typical,
+                3
+            )
+            if typical > 0
+            and (resistance_distance if best_diag["direction"] == "call" else support_distance) is not None
+            else None
+        ),
     })
     if not eligible:
         result["reasons"].append(result["continuation_guard_reason"] or "Todas las candidatas quedaron bloqueadas por filtros experimentales.")
