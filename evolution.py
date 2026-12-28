@@ -104,9 +104,13 @@ def _profit(rows, threshold):
     return sum(float(r[4] or 0.0) for r in selected)
 
 
-def _candidate_threshold(train, current_threshold):
+def _candidate_threshold(train, current_threshold, min_threshold=0.0):
     forces = sorted(float(r[2]) for r in train if r[2] is not None)
     if not forces:
+        return None
+    lower = max(float(min_threshold), float(current_threshold) - 5.0)
+    upper = min(95.0, float(current_threshold) + 5.0)
+    if lower > upper:
         return None
     proposals = sorted(set(
         round(max(0.0, min(95.0, forces[int((len(forces)-1)*q)])), 1)
@@ -114,8 +118,7 @@ def _candidate_threshold(train, current_threshold):
     ))
     viable = []
     for threshold in proposals:
-        bounded = round(max(0.0, min(95.0,
-            max(current_threshold-5.0, min(current_threshold+5.0, threshold)))), 1)
+        bounded = round(max(lower, min(upper, threshold)), 1)
         metric = _rate(train, bounded)
         if metric["n"] >= max(20, int(len(train)*0.60)):
             viable.append((metric["rate"], bounded, metric))
@@ -181,10 +184,17 @@ def run_evolution(conn, min_samples=40):
             split = int(n*0.70)
             train, holdout = rows[:split], rows[split:]
             key = f"{pair}|{side}"
-            current_threshold = float(overrides.get(key, current.get("min_force_pct", 0.0)) or 0.0)
+            # La puntuación mínima de la estrategia ya es un filtro activo.
+            # El umbral evolutivo no debe nacer en 0, porque los primeros ajustes
+            # quedarían entre 0 y 5 y no cambiarían ninguna decisión real.
+            strategy_floor = float(current.get("adaptive_min_score", 53.5) or 53.5)
+            current_threshold = max(
+                strategy_floor,
+                float(overrides.get(key, current.get("min_force_pct", 0.0)) or 0.0),
+            )
             baseline = _rate(holdout, current_threshold)
             baseline_pnl = _profit(holdout, current_threshold)
-            proposal = _candidate_threshold(train, current_threshold)
+            proposal = _candidate_threshold(train, current_threshold, strategy_floor)
             item["baseline_holdout"] = {
                 "n": baseline["n"], "win_rate": round(100*baseline["rate"],2),
                 "threshold": current_threshold, "pnl": round(baseline_pnl, 4)
