@@ -863,12 +863,7 @@ def count_pending_trades():
 
 
 def _extract_betinfo_profit(response, order_id):
-    """Return net P&L for one terminal order from IQ Option history/betinfo.
-
-    Supports the observed legacy history envelope:
-    response.msg.result.closed_options[] where each option's id is a one-item
-    list, plus older betinfo dictionaries keyed by order id.
-    """
+    """Return net P&L only for one unambiguous terminal closed-options record."""
     payload = response
     if isinstance(response, (tuple, list)):
         if len(response) < 2 or response[0] is not True:
@@ -878,87 +873,53 @@ def _extract_betinfo_profit(response, order_id):
         return None
     try:
         msg = payload.get("msg")
-        result = msg.get("result") if isinstance(msg, dict) else None
-        closed = result.get("closed_options") if isinstance(result, dict) else None
-        item = None
-        if isinstance(closed, list):
-            for candidate in closed:
-                if not isinstance(candidate, dict):
-                    continue
-                candidate_id = candidate.get("id")
-                ids = candidate_id if isinstance(candidate_id, (list, tuple)) else [candidate_id]
-                if any(
-                    value is not None and not isinstance(value, bool)
-                    and str(value).strip() == str(order_id).strip()
-                    for value in ids
-                ):
-                    item = candidate
-                    break
-
-        if item is None:
-            legacy_result = payload.get("result") or payload
-            data = legacy_result.get("data") or legacy_result
-            if not isinstance(data, dict):
-                return None
-            item = data.get(str(order_id)) or data.get(int(order_id))
-            if item is None and str(data.get("id", "")) == str(order_id):
-                item = data
-        if not isinstance(item, dict):
+        if not isinstance(msg, dict):
             return None
-
-        returned_id = item.get("id")
-        ids = returned_id if isinstance(returned_id, (list, tuple)) else [returned_id]
-        if not any(
-            value is not None and not isinstance(value, bool)
-            and str(value).strip() == str(order_id).strip()
-            for value in ids
-        ):
-            logging.error(
-                "BETINFO_ID_MISMATCH | solicitado=%s | recibido=%s | se conserva pendiente",
-                order_id, returned_id
-            )
+        if msg.get("isSuccessful") is not True or msg.get("statusCode") != 200:
             return None
-
-        win_state = str(item.get("win", item.get("status", ""))).strip().lower()
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return None
+        closed = result.get("closed_options")
+        if not isinstance(closed, list):
+            return None
+        matches = []
+        for candidate in closed:
+            if not isinstance(candidate, dict):
+                continue
+            candidate_id = candidate.get("id")
+            ids = candidate_id if isinstance(candidate_id, (list, tuple)) else [candidate_id]
+            if any(value is not None and not isinstance(value, bool)
+                   and str(value).strip() == str(order_id).strip() for value in ids):
+                matches.append(candidate)
+        if len(matches) != 1:
+            if len(matches) > 1:
+                logging.error("HISTORY_DUPLICATE_ID | id=%s | coincidencias=%s", order_id, len(matches))
+            return None
+        item = matches[0]
+        win_state = str(item.get("win", "")).strip().lower()
         if win_state not in {"win", "loose", "lose", "loss", "equal", "draw"}:
             return None
-
         try:
-            amount = abs(float(item.get("amount", item.get("deposit", 0)) or 0))
+            amount = abs(float(item.get("amount", 0) or 0))
         except (TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(amount):
+        if not math.isfinite(amount) or amount <= 0:
             return None
-
         if win_state in {"equal", "draw"}:
             return 0.0
         if win_state in {"loose", "lose", "loss"}:
-            return -amount if amount > 0 else None
-
-        # Observed IQ Option closed_options: amount=500, win_amount=890
-        # means gross returned amount 890 and net profit 390.
-        payout_raw = item.get("win_amount")
-        if payout_raw is not None:
-            try:
-                payout = float(payout_raw)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if not math.isfinite(payout) or amount <= 0:
-                return None
-            net = payout - amount
-            return net if net > 0 else None
-
-        # Older betinfo variants may expose gross profit instead.
+            return -amount
         try:
-            gross_profit = float(item["profit"])
+            payout = float(item["win_amount"])
         except (KeyError, TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(gross_profit):
+        if not math.isfinite(payout) or payout <= amount:
             return None
-        net = gross_profit - amount if amount > 0 else gross_profit
-        return net if net > 0 else None
+        return payout - amount
     except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
         return None
+
 
 def _get_recent_options_history_bounded(limit=10, timeout=8.0):
     """Read-only, bounded legacy closed-options history query."""
