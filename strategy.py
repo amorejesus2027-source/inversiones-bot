@@ -532,6 +532,40 @@ def _put_lower_wick_rebound_guard(candidate, details, market, config):
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
 
+def _call_upper_wick_rejection_guard(candidate, details, market, config):
+    """Evalúa rechazo vendedor en continuaciones CALL de forma simétrica al PUT."""
+    enabled = config.get("call_upper_wick_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or candidate.get("direction") != "call" or not _is_continuation_logic(candidate):
+        return False, "", 0.0, 0.0, False
+
+    try:
+        wick_pct = max(0.0, min(100.0, float(details.get("last_upper_wick_pct", 0.0) or 0.0)))
+        start_pct = max(0.0, min(99.0, float(config.get("call_upper_wick_penalty_start_pct", 35.0))))
+        confirm_pct = max(start_pct + 1.0, min(100.0, float(config.get("call_upper_wick_confirmation_pct", 45.0))))
+        max_penalty = max(0.0, min(20.0, float(config.get("call_upper_wick_penalty_max", 10.0))))
+    except (TypeError, ValueError):
+        return False, "", 0.0, 0.0, False
+
+    penalty = 0.0
+    if wick_pct >= start_pct:
+        penalty = min(max_penalty, (wick_pct - start_pct) / (confirm_pct - start_pct) * max_penalty)
+
+    breakout_up = bool(market.get("breakout_up"))
+    m5_bullish = str(market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))).upper() == "ALCISTA"
+    confirmation = breakout_up and m5_bullish
+    blocked = wick_pct >= confirm_pct and not confirmation
+    reason = ""
+    if blocked:
+        reason = (
+            f"CALL de continuación bloqueada: mecha superior {wick_pct:.1f}% "
+            f">= {confirm_pct:.1f}% y falta confirmación adicional "
+            "(ruptura alcista con M5 alcista)."
+        )
+    return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
+
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
@@ -702,6 +736,9 @@ def _analyze(df, config=None):
         lower_wick_blocked, lower_wick_reason, lower_wick_penalty, lower_wick_pct, lower_wick_confirmed = (
             _put_lower_wick_rebound_guard(candidate, details, market, config)
         )
+        upper_wick_blocked, upper_wick_reason, upper_wick_penalty, upper_wick_pct, upper_wick_confirmed = (
+            _call_upper_wick_rejection_guard(candidate, details, market, config)
+        )
 
         # No se descartan familias completas de estrategia. Rechazos,
         # barridos y rupturas se evalúan con sus propios criterios y los demás
@@ -722,11 +759,11 @@ def _analyze(df, config=None):
         )
         blocked_by_guard = (
             continuation_blocked or extension_blocked or alignment_blocked
-            or room_blocked or breakout_blocked or lower_wick_blocked
+            or room_blocked or breakout_blocked or lower_wick_blocked or upper_wick_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or alignment_reason
-            or room_reason or breakout_reason or lower_wick_reason
+            or room_reason or breakout_reason or lower_wick_reason or upper_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -742,6 +779,7 @@ def _analyze(df, config=None):
             + rebound_penalty
             + rsi_extension_penalty
             + lower_wick_penalty
+            + upper_wick_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
@@ -754,6 +792,11 @@ def _analyze(df, config=None):
         candidate["put_lower_wick_confirmation"] = bool(lower_wick_confirmed)
         candidate["put_lower_wick_guard_blocked"] = bool(lower_wick_blocked)
         candidate["put_lower_wick_guard_reason"] = lower_wick_reason
+        candidate["call_upper_wick_pct"] = upper_wick_pct
+        candidate["call_upper_wick_penalty"] = upper_wick_penalty
+        candidate["call_upper_wick_confirmation"] = bool(upper_wick_confirmed)
+        candidate["call_upper_wick_guard_blocked"] = bool(upper_wick_blocked)
+        candidate["call_upper_wick_guard_reason"] = upper_wick_reason
         candidate["blocked_by_guard"] = bool(blocked_by_guard)
         candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
@@ -788,6 +831,11 @@ def _analyze(df, config=None):
         "put_lower_wick_confirmation": best_diag.get("put_lower_wick_confirmation", False),
         "put_lower_wick_guard_blocked": best_diag.get("put_lower_wick_guard_blocked", False),
         "put_lower_wick_guard_reason": best_diag.get("put_lower_wick_guard_reason", ""),
+        "call_upper_wick_pct": best_diag.get("call_upper_wick_pct", 0.0),
+        "call_upper_wick_penalty": best_diag.get("call_upper_wick_penalty", 0.0),
+        "call_upper_wick_confirmation": best_diag.get("call_upper_wick_confirmation", False),
+        "call_upper_wick_guard_blocked": best_diag.get("call_upper_wick_guard_blocked", False),
+        "call_upper_wick_guard_reason": best_diag.get("call_upper_wick_guard_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
