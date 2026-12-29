@@ -20,9 +20,9 @@ El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 from statistics import median
 
 MIN_CANDLES = 30
-DEFAULT_MIN_SCORE = 53.5
-DEFAULT_MIN_MARGIN = 5.0
-DEFAULT_MIN_BODY_RATIO = 0.28
+DEFAULT_MIN_SCORE = 65.0
+DEFAULT_MIN_MARGIN = 8.0
+DEFAULT_MIN_BODY_RATIO = 0.38
 DEFAULT_ZONE_LOOKBACK = 60
 DEFAULT_CONTEXT_SHORT = 20
 DEFAULT_CONTEXT_LONG = 50
@@ -138,7 +138,7 @@ def _evaluate(candles, config):
     pressure_dir = 1 if bullish5 >= 4 and bullish3 >= 2 else (
         -1 if bearish5 >= 4 and bearish3 >= 2 else 0
     )
-    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.28:
+    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.38:
         pressure_count = bullish5 if pressure_dir > 0 else bearish5
         aligned_context = ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10
         opposing_strong_context = (
@@ -148,7 +148,7 @@ def _evaluate(candles, config):
             and ctx50["efficiency"] >= 0.12
         )
         if aligned_context and not opposing_strong_context:
-            score = 37.0 + pressure_count * 3.0 + last["body_ratio"] * 10.0
+            score = 39.0 + pressure_count * 3.0 + last["body_ratio"] * 10.0
             score += min(5.0, ctx20["efficiency"] * 20.0)
             candidates.append(_candidate(
                 "PRESION_5_VELAS",
@@ -331,7 +331,10 @@ def _full_market_diagnostics(candles):
     prior20 = candles[-21:-1]
     recent_high = max(x["high"] for x in prior20) if prior20 else last["high"]
     recent_low = min(x["low"] for x in prior20) if prior20 else last["low"]
+    median_recent_range = median([x["range"] for x in candles[-6:-1] if x["range"] > 0]) or 0.0
+    last_body_to_median_range = last["body"] / median_recent_range if median_recent_range > 0 else 0.0
     return {
+        "last_body_to_median_range": round(last_body_to_median_range, 4),
         "market_report": {
             "data_source": "OHLC IQ OPTION M1; velas cerradas; M5/M15 sintéticas agregadas desde M1",
             "last_3_directions": ["ALCISTA" if x["direction"] > 0 else ("BAJISTA" if x["direction"] < 0 else "DOJI") for x in last3],
@@ -368,7 +371,7 @@ def _continuation_zone_proximity_guard(candidate, details, config):
     if typical <= 0:
         return False, ""
     threshold = max(0.20, min(2.0, float(
-        config.get("continuation_zone_distance_ranges", 0.65)
+        config.get("continuation_zone_distance_ranges", 1.00)
     )))
     distances = (
         ("soporte", details.get("support_distance")),
@@ -406,7 +409,7 @@ def _continuation_extension_guard(candidate, details, market, config):
     side = str(candidate.get("direction", "")).lower()
     rsi = float(market.get("rsi_14", 50.0) or 50.0)
     directional_rsi = rsi if side == "call" else (100.0 - rsi)
-    threshold = float(config.get("continuation_extension_guard_rsi", 72.0))
+    threshold = float(config.get("continuation_extension_guard_rsi", 68.0))
     long_direction = str(details.get("context_50_direction", "NEUTRAL"))
     short_direction = str(details.get("context_20_direction", "NEUTRAL"))
     expected = "ALCISTA" if side == "call" else "BAJISTA"
@@ -442,7 +445,7 @@ def _breakout_exhaustion_guard(candidate, details, market, config):
 
     rsi = float(market.get("rsi_14", 50.0) or 50.0)
     directional_rsi = rsi if side == "call" else 100.0 - rsi
-    threshold = float(config.get("breakout_exhaustion_rsi", 76.0))
+    threshold = float(config.get("breakout_exhaustion_rsi", 72.0))
     last_three = market.get("last_3_directions") or []
     expected = "ALCISTA" if side == "call" else "BAJISTA"
     aligned_three = len(last_three) == 3 and all(str(x).upper() == expected for x in last_three)
@@ -454,6 +457,28 @@ def _breakout_exhaustion_guard(candidate, details, market, config):
             "ya avanzaron en la misma dirección; riesgo de entrada tardía."
         )
         return True, reason
+    return False, ""
+
+
+def _continuation_late_impulse_guard(candidate, details, market, config):
+    """Evita perseguir una vela desproporcionada tras varias velas direccionales."""
+    enabled = config.get("continuation_late_impulse_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or not _is_continuation_logic(candidate):
+        return False, ""
+    ratio = float(market.get("last_body_to_median_range", 0.0) or 0.0)
+    max_ratio = float(config.get("continuation_max_last_body_ranges", 1.35))
+    side = str(candidate.get("direction", "")).lower()
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    last_three = market.get("last_3_directions") or []
+    same_way = len(last_three) == 3 and all(str(x).upper() == expected for x in last_three)
+    if ratio >= max_ratio and same_way:
+        return True, (
+            f"Continuación {side.upper()} bloqueada: cuerpo de la última vela "
+            f"{ratio:.2f} veces el rango mediano (máximo {max_ratio:.2f}) "
+            "después de tres velas en la misma dirección; posible entrada tardía."
+        )
     return False, ""
 
 
@@ -515,7 +540,7 @@ def _continuation_room_guard(candidate, details, market, config):
 
     # Umbral experimental moderado: evita entrar pegado a una zona,
     # sin exigir un rango completo que pueda bloquear casi todo M1.
-    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.30))
+    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.75))
     max_ranges = max(0.05, min(1.50, max_ranges))
     room_ranges = room / typical
     if room_ranges < max_ranges:
@@ -804,13 +829,18 @@ def _analyze(df, config=None):
         breakout_blocked, breakout_reason = _breakout_exhaustion_guard(
             candidate, details, market, config
         )
+        late_impulse_blocked, late_impulse_reason = _continuation_late_impulse_guard(
+            candidate, details, market, config
+        )
         blocked_by_guard = (
             continuation_blocked or extension_blocked or zone_blocked or alignment_blocked
-            or room_blocked or breakout_blocked or lower_wick_blocked or upper_wick_blocked
+            or room_blocked or breakout_blocked or late_impulse_blocked
+            or lower_wick_blocked or upper_wick_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or zone_reason or alignment_reason
-            or room_reason or breakout_reason or lower_wick_reason or upper_wick_reason
+            or room_reason or breakout_reason or late_impulse_reason
+            or lower_wick_reason or upper_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -820,6 +850,8 @@ def _analyze(df, config=None):
         candidate["alignment_guard_reason"] = alignment_reason
         candidate["breakout_exhaustion_guard_blocked"] = bool(breakout_blocked)
         candidate["breakout_exhaustion_guard_reason"] = breakout_reason
+        candidate["late_impulse_guard_blocked"] = bool(late_impulse_blocked)
+        candidate["late_impulse_guard_reason"] = late_impulse_reason
         total_penalty = (
             (zone_penalty * room_factor)
             + context_penalty
