@@ -3,6 +3,7 @@ import os
 import logging
 import math
 import json
+import sqlite3
 import queue
 import threading
 from decimal import Decimal
@@ -41,7 +42,8 @@ logging.basicConfig(
 
 EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = None  # PostgreSQL eliminado: el Worker usa SQLite local.
+LOCAL_DB_PATH = os.getenv("WORKER_STATE_DB", "worker_state.sqlite3")
 REDIS_URL = os.getenv("REDIS_URL")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -102,7 +104,12 @@ iq = None
 SEÑAL = None
 ULTIMA_VELA = None
 ULTIMA_VELA_ANALIZADA = None
-db_conn = None
+db_conn = None  # Compatibilidad con módulos antiguos; no se inicializa PostgreSQL.
+local_conn = None
+LOCAL_DB_LOCK = threading.RLock()
+LOCAL_PENDING_UNTIL = 0.0
+LAST_ORDER_AT = 0.0
+PROCESS_STARTED_AT = time.monotonic()
 LAST_AI_FEATURES = {}
 LAST_AI_CANDLE = None
 STATS_LAST_CHECK_MINUTE = None
@@ -241,149 +248,89 @@ def start_telegram():
 
 
 def db_connect():
-    """Connect/reconnect to Railway PostgreSQL. Does not affect IQ connection."""
-    global db_conn
-    if not DATABASE_URL or psycopg2 is None:
-        return False
-
-    try:
-        if db_conn is not None and db_conn.closed == 0:
-            return True
-        db_conn = psycopg2.connect(
-            DATABASE_URL,
-            connect_timeout=5,
-            sslmode=os.getenv("PGSSLMODE", "require"),
-        )
-        db_conn.autocommit = False
-        logging.info("PostgreSQL conectado.")
-        return True
-    except Exception:
-        logging.exception("No se pudo conectar a PostgreSQL.")
-        db_conn = None
-        return False
+    """PostgreSQL está deshabilitado; el Worker no realiza conexiones externas de base de datos."""
+    return False
 
 
 def db_execute(query, params=None, many=None):
-    """Run a database operation; log failures without stopping the bot."""
-    global db_conn
-    if not db_connect():
-        return False
-    try:
-        with db_conn.cursor() as cur:
-            if many is not None:
-                execute_values(cur, query, many)
-            else:
-                cur.execute(query, params)
-        db_conn.commit()
-        return True
-    except Exception:
-        logging.exception("Error guardando datos en PostgreSQL.")
-        try:
-            db_conn.rollback()
-        except Exception:
-            pass
-        try:
-            db_conn.close()
-        except Exception:
-            pass
-        db_conn = None
-        return False
+    """Compatibilidad para módulos antiguos: las escrituras PostgreSQL se omiten."""
+    return False
 
 
 def init_database():
-    if not DATABASE_URL:
-        logging.error("DATABASE_URL no está configurada. El aprendizaje y el historial no funcionarán.")
-        return
-    if psycopg2 is None:
-        logging.error("Falta psycopg2. Agrega psycopg2-binary>=2.9,<3 a requirements.txt.")
-        return
-    if not db_connect():
-        logging.error("PostgreSQL no disponible; no se puede habilitar el aprendizaje por par.")
-        return
+    """Inicializa un ledger SQLite privado dentro del único servicio Worker."""
+    global local_conn
+    try:
+        with LOCAL_DB_LOCK:
+            local_conn = sqlite3.connect(LOCAL_DB_PATH, timeout=5, check_same_thread=False)
+            local_conn.execute("PRAGMA journal_mode=WAL")
+            local_conn.execute("PRAGMA synchronous=FULL")
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT,
+                    pair TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    signal_direction TEXT,
+                    amount REAL NOT NULL,
+                    expiry_seconds INTEGER NOT NULL,
+                    score REAL,
+                    strategy TEXT,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    expires_at REAL,
+                    reject_reason TEXT
+                )
+            """)
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_signals (
+                    signal_key TEXT PRIMARY KEY,
+                    pair TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    score REAL NOT NULL,
+                    strategy TEXT,
+                    created_at REAL NOT NULL
+                )
+            """)
+            local_conn.commit()
+        logging.info("LEDGER LOCAL ACTIVO | SQLite=%s | PostgreSQL deshabilitado | servicio=worker", LOCAL_DB_PATH)
+        if REDIS_URL:
+            logging.info("Redis configurado para deduplicación distribuida; no se usa como base de datos.")
+        return True
+    except Exception:
+        logging.exception("No se pudo inicializar el ledger SQLite del Worker; las órdenes permanecerán bloqueadas.")
+        local_conn = None
+        return False
 
-    statements = [
-        """
-        CREATE TABLE IF NOT EXISTS candle_history (
-            pair TEXT NOT NULL,
-            candle_from BIGINT NOT NULL,
-            candle_to BIGINT,
-            open DOUBLE PRECISION,
-            high DOUBLE PRECISION,
-            low DOUBLE PRECISION,
-            close DOUBLE PRECISION,
-            volume DOUBLE PRECISION,
-            saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (pair, candle_from)
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS signal_history (
-            id BIGSERIAL PRIMARY KEY,
-            pair TEXT NOT NULL,
-            candle_from BIGINT,
-            signal_direction TEXT NOT NULL,
-            execution_direction TEXT,
-            force DOUBLE PRECISION,
-            strategy TEXT,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            UNIQUE (pair, candle_from, signal_direction, strategy)
-        )
-        """,
-        """
-        CREATE TABLE IF NOT EXISTS trade_history (
-            id BIGSERIAL PRIMARY KEY,
-            iq_order_id TEXT UNIQUE,
-            pair TEXT NOT NULL,
-            signal_direction TEXT,
-            execution_direction TEXT NOT NULL,
-            amount NUMERIC(18, 4) NOT NULL,
-            expiration_minutes INTEGER NOT NULL,
-            force DOUBLE PRECISION,
-            strategy TEXT,
-            status TEXT NOT NULL,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-        """,
-    ]
-    for statement in statements:
-        if not db_execute(statement):
-            logging.error("No se pudo inicializar el esquema PostgreSQL.")
-            return
 
-    # Migraciones compatibles con tablas existentes: no borran el historial.
-    migrations = [
-        "ALTER TABLE signal_history ADD COLUMN IF NOT EXISTS execution_direction TEXT",
-        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS result_profit NUMERIC(18, 4)",
-        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS outcome TEXT",
-        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ",
-        "ALTER TABLE trade_history ADD COLUMN IF NOT EXISTS reject_reason TEXT",
-    ]
-    for statement in migrations:
-        if not db_execute(statement):
-            logging.error("No se pudo actualizar el esquema de estadísticas PostgreSQL.")
-            return
+def _local_pending_count():
+    if local_conn is None:
+        return None
+    now = time.time()
+    try:
+        with LOCAL_DB_LOCK:
+            row = local_conn.execute(
+                "SELECT COUNT(*) FROM worker_trades WHERE status='accepted' AND expires_at > ?",
+                (now,),
+            ).fetchone()
+        return int(row[0] or 0)
+    except Exception:
+        logging.exception("No se pudo verificar la cola local de operaciones.")
+        return None
 
-    index_statements = [
-        "CREATE INDEX IF NOT EXISTS idx_signal_history_created_at ON signal_history (created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_signal_history_pair_created ON signal_history (pair, created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_trade_history_created_at ON trade_history (created_at)",
-        "CREATE INDEX IF NOT EXISTS idx_trade_history_pair_status ON trade_history (pair, status)",
-    ]
-    for statement in index_statements:
-        if not db_execute(statement):
-            logging.error("No se pudo crear un índice de estadísticas PostgreSQL.")
-            return
 
-    if not init_learning(db_conn):
-        logging.warning("Aprendizaje sombra no disponible.")
-    if not init_candle_memory(db_conn):
-        logging.warning("Memoria secuencial de velas no disponible.")
-    if not init_evolution(db_conn):
-        logging.warning("Motor evolutivo no disponible; se usarán parámetros base.")
-    if not init_ai_model(db_conn):
-        logging.warning("Modelo IA supervisado no disponible; el bot conserva su estrategia base.")
-    logging.info("PostgreSQL, memoria vela-a-vela, aprendizaje sombra y motor evolutivo inicializados.")
-
+def _local_last_order_at():
+    if local_conn is None:
+        return None
+    try:
+        with LOCAL_DB_LOCK:
+            row = local_conn.execute(
+                "SELECT MAX(created_at) FROM worker_trades WHERE status='accepted'"
+            ).fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+    except Exception:
+        logging.exception("No se pudo leer el último envío local.")
+        return None
 
 def candle_epoch(row):
     value = row.get("from")
@@ -465,28 +412,31 @@ def save_trade(
     order_id, pair, signal_direction, execution_direction,
     force, strategy_name, accepted, reject_reason=None
 ):
-    db_execute(
-        """
-        INSERT INTO trade_history
-            (iq_order_id, pair, signal_direction, execution_direction,
-             amount, expiration_minutes, force, strategy, status, reject_reason)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (iq_order_id) DO NOTHING
-        """,
-        (
-            str(order_id) if order_id is not None else None,
-            pair,
-            signal_direction,
-            execution_direction,
-            Decimal(str(BASE_AMOUNT)),
-            EXPIRATION,
-            float(force),
-            strategy_name,
-            "accepted" if accepted else "rejected",
-            str(reject_reason)[:500] if reject_reason else None,
-        ),
-    )
-
+    """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
+    if local_conn is None:
+        logging.error("LEDGER LOCAL AUSENTE | no se pudo registrar operación de %s.", pair)
+        return False
+    now = time.time()
+    expiry = now + EXPIRATION * 60 + 20 if accepted else now
+    try:
+        with LOCAL_DB_LOCK:
+            local_conn.execute(
+                """INSERT INTO worker_trades
+                   (order_id, pair, direction, signal_direction, amount,
+                    expiry_seconds, score, strategy, status, created_at,
+                    expires_at, reject_reason)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (str(order_id) if order_id is not None else None, pair,
+                 execution_direction, signal_direction, BASE_AMOUNT,
+                 EXPIRATION * 60, float(force), strategy_name,
+                 "accepted" if accepted else "rejected", now, expiry,
+                 str(reject_reason)[:500] if reject_reason else None),
+            )
+            local_conn.commit()
+        return True
+    except Exception:
+        logging.exception("No se pudo guardar la operación en SQLite local.")
+        return False
 
 def get_pair_win_rate(pair):
     """Win rate calculated only from resolved accepted trades in PostgreSQL."""
@@ -608,57 +558,11 @@ def get_selected_trading_pair(min_samples=None):
 
 
 def count_pending_trades():
-    """Bloquea órdenes recientes; ante DB no verificable, falla de forma segura.
-
-    Los registros antiguos siguen en PostgreSQL para auditoría y recuperación; no se
-    marcan como ganados/perdidos ni mantienen el bot bloqueado indefinidamente.
-    """
-    if not DATABASE_URL:
-        logging.error(
-            "ORDEN BLOQUEADA | DATABASE_URL ausente en variables del servicio Worker; "
-            "no se omite la protección de operaciones pendientes."
-        )
-        return None
-    if psycopg2 is None:
-        logging.error(
-            "ORDEN BLOQUEADA | psycopg2 no está instalado en Worker; "
-            "no se puede verificar la cola de operaciones."
-        )
-        return None
-    conn = None
-    try:
-        conn = psycopg2.connect(
-            DATABASE_URL,
-            connect_timeout=5,
-            sslmode=os.getenv("PGSSLMODE", "require"),
-        )
-        with conn.cursor() as cur:
-            cur.execute("""SELECT
-                               COUNT(*) FILTER (
-                                   WHERE created_at >= NOW() - (%s * INTERVAL '1 second')
-                               ) AS recientes,
-                               COUNT(*) AS total_sin_liquidar
-                           FROM trade_history
-                           WHERE status='accepted' AND outcome IS NULL
-                             AND iq_order_id IS NOT NULL""", (PENDING_BLOCK_SECONDS,))
-            row = cur.fetchone()
-            recent = int(row[0] or 0)
-            stale = max(0, int(row[1] or 0) - recent)
-            if stale:
-                logging.warning(
-                    "HISTORIAL ANTIGUO SIN LIQUIDAR | total=%s | fuera_ventana_bloqueo=%s | "
-                    "se conservan sin inventar resultado.", int(row[1] or 0), stale
-                )
-            return recent
-    except Exception:
-        logging.exception("No se pudo contar operaciones pendientes; se bloquean nuevas órdenes por seguridad.")
-        return None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    """Cuenta operaciones aún dentro de su expiración usando el ledger del Worker."""
+    pending = _local_pending_count()
+    if pending is None:
+        logging.error("ORDEN BLOQUEADA | ledger SQLite no verificable.")
+    return pending
 
 
 def _extract_betinfo_profit(response, order_id):
@@ -1687,30 +1591,24 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Verifica que PostgreSQL responda; no pausa por pérdidas consecutivas.
+    """Protección local: ledger verificable, una operación activa y una por minuto."""
+    if local_conn is None:
+        return False, "El ledger SQLite del Worker no está disponible."
+    # Tras reinicio se deja completar la expiración máxima antes de habilitar entradas.
+    if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60 + 20:
+        return False, "Periodo de seguridad tras arranque: esperando completar una expiración M1."
+    pending = _local_pending_count()
+    if pending is None:
+        return False, "No se pudo verificar la cola local de operaciones."
+    if pending > 0:
+        return False, f"Ya existe una operación pendiente en Worker ({pending})."
+    last_order = _local_last_order_at()
+    if last_order is None:
+        return False, "No se pudo verificar el último envío de orden."
+    if last_order and time.time() - last_order < 60:
+        return False, "Límite protegido: ya se envió una operación durante el último minuto."
+    return True, "Ledger SQLite verificado; sin operación pendiente y límite M1 disponible."
 
-    No aplica límite diario de P&L ni cooldown por pérdidas. Si no se puede
-    verificar PostgreSQL, falla de forma segura y no envía una orden.
-    """
-    if not DATABASE_URL:
-        return False, "DATABASE_URL no está configurada en el servicio Worker; no se puede verificar la cola de operaciones."
-    if psycopg2 is None:
-        return False, "La dependencia psycopg2 no está disponible en Worker; no se puede verificar la cola de operaciones."
-    conn = None
-    try:
-        conn = psycopg2.connect(DATABASE_URL, connect_timeout=5,
-                                sslmode=os.getenv("PGSSLMODE", "require"))
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1")
-            cur.fetchone()
-        return True, "PostgreSQL disponible; sin pausa por pérdidas consecutivas ni límite diario de P&L."
-    except Exception as exc:
-        logging.exception("No se pudo verificar PostgreSQL; orden bloqueada.")
-        return False, f"Error verificando PostgreSQL: {str(exc)[:180]}"
-    finally:
-        if conn is not None:
-            try: conn.close()
-            except Exception: pass
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo):
     if not TRADING_ENABLED:
@@ -1744,7 +1642,6 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             direccion.upper(), par, id_op
         )
         save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
-        save_trade_features(db_conn, id_op, par, direccion, LAST_AI_CANDLE, LAST_AI_FEATURES)
         tg(
             "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
@@ -1785,9 +1682,11 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | análisis de los 7 pares seleccionados (si están abiertos y reconocidos) | "
-        "máximo %s par(es), %s orden(es) por minuto | motor adaptativo OHLC integral (M1 + M5/M15 sintéticos + EMA/RSI/MACD/ATR + zonas/retroceso/ruptura) | PRACTICE | trading_habilitado=%s | database_url_configurada=%s | expiración %s minuto(s) | evolución=%s (propuestas inactivas hasta aprobación).",
-        MAX_PARES, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, bool(DATABASE_URL), EXPIRATION, EVOLUTION_ENABLED
+        "Bot listo | OTC TURBO | pares seleccionados=%s | máximo %s orden(es) por minuto | "
+        "motor adaptativo OHLC M1 + M5/M15 | PRACTICE | trading_habilitado=%s | "
+        "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s minuto(s) | "
+        "aprendizaje histórico=solo lectura no disponible sin PostgreSQL.",
+        len(PARES_PREFERIDOS), MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
        "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
@@ -1798,7 +1697,7 @@ def run():
     while True:
         try:
             global LAST_EVOLUTION_CHECK
-            if EVOLUTION_ENABLED and db_conn is not None and time.time() - LAST_EVOLUTION_CHECK >= EVOLUTION_INTERVAL:
+            if False and EVOLUTION_ENABLED and db_conn is not None and time.time() - LAST_EVOLUTION_CHECK >= EVOLUTION_INTERVAL:
                 LAST_EVOLUTION_CHECK = time.time()
                 report = run_evolution(db_conn, min_samples=EVOLUTION_MIN_SAMPLES)
                 logging.info("EVOLUCIÓN | %s", report)
@@ -1873,7 +1772,7 @@ def run():
                             send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 50})
                             continue
 
-                        save_candles(pair, df)
+                        # Las velas se analizan en memoria; no se persisten en PostgreSQL.
                         analyzed += 1
                         ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
@@ -1881,7 +1780,8 @@ def run():
                         signal = get_reversal_signal(df, config=evo_cfg)
 
                         try:
-                            resolve_shadow_signals(db_conn, pair, df)
+                            if db_conn is not None:
+                                resolve_shadow_signals(db_conn, pair, df)
                         except Exception:
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
@@ -1896,7 +1796,8 @@ def run():
                             "none"
                         )
                         try:
-                            record_features(db_conn, pair, candle_from, candidate_direction, diag)
+                            if db_conn is not None:
+                                record_features(db_conn, pair, candle_from, candidate_direction, diag)
                         except Exception:
                             logging.exception("No se pudieron registrar features de %s.", pair)
 
@@ -1924,7 +1825,7 @@ def run():
                                     (blocked_candidate or {}).get("score")
                                     or diag.get("score") or 0.0
                                 )
-                                if shadow_direction in {"call", "put"} and candle_from:
+                                if db_conn is not None and shadow_direction in {"call", "put"} and candle_from:
                                     try:
                                         record_shadow_signal(
                                             db_conn, pair, candle_from, shadow_direction,
@@ -1945,7 +1846,7 @@ def run():
 
                         direction, force, strategy_name = signal
                         force = float(force)
-                        ai_prediction = predict_shadow(db_conn, ai_features) if ai_features else {"status":"no_prediction"}
+                        ai_prediction = predict_shadow(db_conn, ai_features) if (db_conn is not None and ai_features) else {"status":"disabled_without_postgresql"}
                         if ai_prediction.get("status") == "shadow_only":
                             logging.info("IA SOMBRA | par=%s | score_win=%s%% | muestras=%s | no autoriza operaciones",
                                          pair, ai_prediction.get("win_score_pct"), ai_prediction.get("samples"))
@@ -1955,8 +1856,9 @@ def run():
                         LAST_AI_CANDLE = candle_from
                         entry_price = float(df.iloc[-1]["close"])
                         try:
-                            record_shadow_signal(
-                                db_conn, pair, candle_from, direction, force, entry_price, diag
+                            if db_conn is not None:
+                                record_shadow_signal(
+                                    db_conn, pair, candle_from, direction, force, entry_price, diag
                             )
                         except Exception:
                             logging.exception("No se pudo registrar aprendizaje sombra de %s.", pair)
@@ -1970,7 +1872,16 @@ def run():
                         if key in PROCESSED_SIGNAL_KEYS:
                             logging.info("Señal repetida omitida: %s", key)
                             continue
-                        save_signal(pair, df, direction, force, strategy_name)
+                        if local_conn is not None:
+                            try:
+                                with LOCAL_DB_LOCK:
+                                    local_conn.execute(
+                                        "INSERT OR IGNORE INTO worker_signals VALUES (?, ?, ?, ?, ?, ?)",
+                                        ("|".join(map(str, key)), pair, direction.lower(), force, strategy_name, time.time())
+                                    )
+                                    local_conn.commit()
+                            except Exception:
+                                logging.exception("No se pudo registrar señal en ledger local.")
 
                         if trades_this_minute >= MAX_TRADES_PER_MINUTE:
                             logging.info("Señal %s detectada; límite de órdenes alcanzado.", pair)
@@ -1987,8 +1898,7 @@ def run():
                         # Las señales sombra se mantienen separadas; la autorización evolutiva
                         # usa únicamente operaciones reales liquidadas por IQ Option.
 
-                        # Solo bloquea liquidaciones recientes (ventana configurable de 5 min).
-                        # Las 128 órdenes antiguas permanecen intactas y no bloquean para siempre.
+                        # Protección local: no se omite la verificación de operaciones pendientes.
                         pending_count = count_pending_trades()
                         if pending_count is None or pending_count > 0:
                             logging.warning(
@@ -1997,8 +1907,7 @@ def run():
                             )
                             continue
 
-                        # Lista cerrada de activos autorizados. Cada par conserva sus estadísticas
-                        # independientes en PostgreSQL.
+                        # Lista cerrada de activos autorizados.
                         if pair not in set(PARES_PREFERIDOS):
                             logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                             continue
