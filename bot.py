@@ -149,7 +149,8 @@ _INIT_V2_BUSY = False
 _INIT_V2_RESULT = None
 _INIT_V2_ERROR = None
 _INIT_V2_FETCHED_AT = 0.0
-_INIT_V2_CACHE_SECONDS = 20.0
+_INIT_V2_CACHE_SECONDS = 45.0
+_INIT_V2_MAX_STALE_SECONDS = 120.0
 _INIT_V2_TIMEOUT_SECONDS = 8.0
 LAST_HEARTBEAT = 0.0
 LAST_WAIT_LOG = 0.0
@@ -1340,21 +1341,25 @@ def _init_v2_fetch_worker():
         result = None
         error = exc
     with _INIT_V2_LOCK:
-        _INIT_V2_RESULT = result
-        _INIT_V2_ERROR = error
-        _INIT_V2_FETCHED_AT = time.monotonic()
+        if result is not None:
+            _INIT_V2_RESULT = result
+            _INIT_V2_ERROR = None
+            _INIT_V2_FETCHED_AT = time.monotonic()
+        else:
+            _INIT_V2_ERROR = error or RuntimeError("IQ Option devolvió un catálogo vacío.")
         _INIT_V2_BUSY = False
         _INIT_V2_READY.set()
 
 
 def _get_init_v2_with_timeout():
-    """Devuelve catálogo cacheado o espera como máximo 8 s por IQ Option."""
+    """Usa caché reciente y refresca en segundo plano para no retrasar el ciclo M1."""
     global _INIT_V2_BUSY
+    now = time.monotonic()
     with _INIT_V2_LOCK:
-        fresh = (_INIT_V2_RESULT is not None and
-                 time.monotonic() - _INIT_V2_FETCHED_AT < _INIT_V2_CACHE_SECONDS)
-        if fresh:
-            return _INIT_V2_RESULT
+        cached = _INIT_V2_RESULT
+        age = now - _INIT_V2_FETCHED_AT if cached is not None else float("inf")
+        if cached is not None and age < _INIT_V2_CACHE_SECONDS:
+            return cached
         if not _INIT_V2_BUSY:
             _INIT_V2_BUSY = True
             _INIT_V2_READY.clear()
@@ -1363,10 +1368,18 @@ def _get_init_v2_with_timeout():
                 name="iqoption-init-v2",
                 daemon=True,
             ).start()
+        # Mientras el catálogo anterior siga dentro de su vida máxima,
+        # se usa para el análisis y se refresca fuera del camino crítico.
+        if cached is not None and age < _INIT_V2_MAX_STALE_SECONDS:
+            logging.info(
+                "CATALOGO_CACHE_REUTILIZADO | edad=%.1fs | refresco=segundo_plano",
+                age
+            )
+            return cached
     if not _INIT_V2_READY.wait(_INIT_V2_TIMEOUT_SECONDS):
         logging.error(
             "TIMEOUT consultando catálogo TURBO de IQ Option (%ss). "
-            "El Worker sigue vivo; se omiten compras hasta confirmar activos.",
+            "No existe catálogo reciente utilizable; compras bloqueadas.",
             _INIT_V2_TIMEOUT_SECONDS,
         )
         return None
@@ -1543,19 +1556,24 @@ def get_open_turbo_assets(server_minute=None):
         errors.append(f"init_v2: {type(exc).__name__}: {exc}")
         logging.warning("Fallo al consultar init_v2: %s", exc)
 
-    # Consultar siempre el wrapper: init_v2 puede devolver un subconjunto OTC.
-    try:
-        fallback = _fallback_turbo_open_time()
-        discovered.update(fallback)
-        logging.info(
-            "CATALOGO_TURBO_OPEN_TIME | simbolos=%s | pares=%s",
-            len(fallback), sorted(fallback)
-        )
-        if not fallback:
-            errors.append("get_all_open_time()['turbo'] no devolvió símbolos reconocibles y abiertos")
-    except Exception as exc:
-        errors.append(f"open_time: {type(exc).__name__}: {exc}")
-        logging.exception("Falló get_all_open_time()['turbo'].")
+    # init_v2 ya entrega los activos TURBO habilitados y no suspendidos.
+    # Evitar get_all_open_time en el camino crítico: esta llamada suele agotar
+    # 4 s y el mismo catálogo se consulta de nuevo antes de ejecutar.
+    if not discovered:
+        try:
+            fallback = _fallback_turbo_open_time()
+            discovered.update(fallback)
+            logging.info(
+                "CATALOGO_TURBO_OPEN_TIME | simbolos=%s | pares=%s",
+                len(fallback), sorted(fallback)
+            )
+            if not fallback:
+                errors.append("get_all_open_time()['turbo'] no devolvió símbolos reconocibles y abiertos")
+        except Exception as exc:
+            errors.append(f"open_time: {type(exc).__name__}: {exc}")
+            logging.exception("Falló get_all_open_time()['turbo'].")
+    else:
+        logging.info("CATALOGO_TURBO_OPEN_TIME | omitido=true | motivo=init_v2_habilitado")
 
     if discovered:
         logging.info(
@@ -1897,6 +1915,21 @@ def run():
     if REDIS_URL:
         redis_connect()
 
+    # Resolver el universo OTC antes del primer límite M1. Así el ciclo de
+    # apertura reutiliza un catálogo caliente y no espera la consulta de activos.
+    logging.info("PRECALENTAMIENTO_UNIVERSO_OTC | inicio=true")
+    warm_pairs = get_all_available_pairs()
+    if len(warm_pairs) == OTC_REQUIRED_PAIRS:
+        logging.info(
+            "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s | pares=%s",
+            len(warm_pairs), warm_pairs
+        )
+    else:
+        logging.warning(
+            "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s/%s | se reintentará en el ciclo M1",
+            len(warm_pairs), OTC_REQUIRED_PAIRS
+        )
+
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
@@ -1947,7 +1980,7 @@ def run():
                 ULTIMA_VELA_ANALIZADA = current_minute
                 schedule_settlement_check()
 
-                logging.info("ETAPA 1/4 | consultando catálogo Forex normal TURBO.")
+                logging.info("ETAPA 1/4 | validando catálogo OTC TURBO.")
                 pairs = get_all_available_pairs()
                 logging.info("ETAPA 1/4 COMPLETADA | pares_confirmados=%s", len(pairs))
                 if not pairs:
@@ -2152,17 +2185,19 @@ def run():
                         "MEJOR_OPORTUNIDAD_M1 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
                         len(candidates_to_trade), pair, direction.upper(), force
                     )
-                    opened_now = get_open_turbo_assets(current_minute)
+                    # PARES se validó con el catálogo de este mismo ciclo;
+                    # no volver a consultar IQ Option justo antes de la ventana M1.
+                    opened_now = set(PARES)
                     pending_count = count_pending_trades()
                     if pair not in set(PARES):
                         logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                     elif int(time.time()) // 60 != current_minute:
                         logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
-                    elif not (1.0 <= (time.time() % 60) < 2.0):
+                    elif not (ENTRY_START <= (time.time() % 60) < ENTRY_END):
                         logging.warning(
                             "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
-                            "ventana_permitida=1.000-<2.000 | par=%s | no se envía tarde.",
-                            time.time() % 60, pair
+                            "ventana_permitida=%.3f-<%.3f | par=%s | no se envía tarde.",
+                            time.time() % 60, ENTRY_START, ENTRY_END, pair
                         )
                     elif opened_now is None or pair not in opened_now:
                         logging.warning("MEJOR SEÑAL OMITIDA | %s ya no está confirmado abierto en TURBO.", pair)
