@@ -334,8 +334,8 @@ def _full_market_diagnostics(candles):
     median_recent_range = median([x["range"] for x in candles[-6:-1] if x["range"] > 0]) or 0.0
     last_body_to_median_range = last["body"] / median_recent_range if median_recent_range > 0 else 0.0
     return {
-        "last_body_to_median_range": round(last_body_to_median_range, 4),
         "market_report": {
+            "last_body_to_median_range": round(last_body_to_median_range, 4),
             "data_source": "OHLC IQ OPTION M1; velas cerradas; M5/M15 sintéticas agregadas desde M1",
             "last_3_directions": ["ALCISTA" if x["direction"] > 0 else ("BAJISTA" if x["direction"] < 0 else "DOJI") for x in last3],
             "last_10_counts": {"bullish": sum(x["direction"] > 0 for x in recent10), "bearish": sum(x["direction"] < 0 for x in recent10), "doji": sum(x["direction"] == 0 for x in recent10)},
