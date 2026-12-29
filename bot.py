@@ -171,6 +171,17 @@ CANDLE_STALE_RECOVERY_SECONDS = 30.0
 CANDLE_CALL_GENERATION = 0
 IQ_RECONNECT_RUNNING = False
 
+# Streaming M1: historial sembrado una vez y velas cerradas leídas desde el socket,
+# para que el ciclo crítico no descargue nueve historiales en serie.
+CANDLE_STREAM_ENABLED = os.getenv("CANDLE_STREAM_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+CANDLE_STREAM_MAXDICT = 120
+CANDLE_STREAM_LOCK = threading.RLock()
+CANDLE_STREAM_HISTORY = {}
+CANDLE_STREAM_ACTIVE = set()
+CANDLE_STREAM_API_ID = None
+CANDLE_STREAM_ATTEMPTED_API_ID = None
+CANDLE_STREAM_MODE = False
+
 
 def redis_connect():
     """Connect to Railway Redis. If REDIS_URL is configured, fail closed on errors."""
@@ -1330,6 +1341,137 @@ def get_df(par, server_time):
     return df.sort_values("from").reset_index(drop=True) if "from" in df.columns else df
 
 
+def start_candle_streams(pairs):
+    """Siembra 120 velas históricas y suscribe el socket M1 para cada par OTC."""
+    global CANDLE_STREAM_HISTORY, CANDLE_STREAM_ACTIVE
+    global CANDLE_STREAM_API_ID, CANDLE_STREAM_ATTEMPTED_API_ID, CANDLE_STREAM_MODE
+    if not CANDLE_STREAM_ENABLED or iq is None:
+        return False
+    api_id = id(iq)
+    if CANDLE_STREAM_API_ID == api_id and CANDLE_STREAM_MODE:
+        return True
+    if CANDLE_STREAM_ATTEMPTED_API_ID == api_id:
+        return False
+    CANDLE_STREAM_ATTEMPTED_API_ID = api_id
+    required = list(pairs or [])
+    if len(required) != OTC_REQUIRED_PAIRS:
+        logging.warning(
+            "CANDLE_STREAM_DISABLED | pares=%s | requeridos=%s",
+            len(required), OTC_REQUIRED_PAIRS
+        )
+        return False
+    if not all(callable(getattr(iq, name, None)) for name in (
+        "start_candles_stream", "get_realtime_candles", "stop_candles_stream"
+    )):
+        logging.warning("CANDLE_STREAM_DISABLED | iqoptionapi_no_expone_stream_M1")
+        return False
+
+    seeded = {}
+    for pair in required:
+        history = get_df(pair, int(time.time()))
+        if history is None or len(history) < 50:
+            logging.warning(
+                "CANDLE_STREAM_SEED_FAILED | par=%s | velas=%s | mínimo=50",
+                pair, 0 if history is None else len(history)
+            )
+            return False
+        seeded[pair] = history.tail(CANDLE_STREAM_MAXDICT).copy()
+
+    started = []
+    try:
+        for pair in required:
+            iq.start_candles_stream(pair, TIMEFRAME, CANDLE_STREAM_MAXDICT)
+            started.append(pair)
+    except Exception:
+        logging.exception("CANDLE_STREAM_START_FAILED | se deshabilita streaming M1")
+        for pair in started:
+            try:
+                iq.stop_candles_stream(pair, TIMEFRAME)
+            except Exception:
+                pass
+        return False
+
+    with CANDLE_STREAM_LOCK:
+        CANDLE_STREAM_HISTORY = seeded
+        CANDLE_STREAM_ACTIVE = set(started)
+        CANDLE_STREAM_API_ID = api_id
+        CANDLE_STREAM_MODE = len(started) == OTC_REQUIRED_PAIRS
+    logging.info(
+        "CANDLE_STREAM_READY | activos=%s/%s | timeframe=%ss | buffer=%s | modo=%s",
+        len(started), OTC_REQUIRED_PAIRS, TIMEFRAME, CANDLE_STREAM_MAXDICT,
+        CANDLE_STREAM_MODE
+    )
+    return CANDLE_STREAM_MODE
+
+
+def get_stream_df(pair, server_time):
+    """Combina historial sembrado con el socket y devuelve solo velas M1 cerradas."""
+    global CANDLE_STREAM_MODE
+    if iq is None or id(iq) != CANDLE_STREAM_API_ID or pair not in CANDLE_STREAM_ACTIVE:
+        return pd.DataFrame()
+    try:
+        live = iq.get_realtime_candles(pair, TIMEFRAME)
+        if not isinstance(live, dict) or not live:
+            raise RuntimeError("el socket todavía no entrega velas")
+        items = list(live.items())
+        records = []
+        for timestamp, candle in items:
+            if not isinstance(candle, dict):
+                continue
+            raw_from = candle.get("from", timestamp)
+            start = int(float(raw_from))
+            if start > 10**12:
+                start //= 1000
+            raw_to = candle.get("to", start + TIMEFRAME)
+            end = int(float(raw_to))
+            if end > 10**12:
+                end //= 1000
+            high = candle.get("max", candle.get("high"))
+            low = candle.get("min", candle.get("low"))
+            records.append({
+                "from": start,
+                "to": end,
+                "open": float(candle["open"]),
+                "high": float(high),
+                "low": float(low),
+                "close": float(candle["close"]),
+                "volume": float(candle.get("volume", 0.0) or 0.0),
+            })
+        if not records:
+            raise RuntimeError("el socket no entregó registros OHLC válidos")
+        live_df = pd.DataFrame(records)
+        with CANDLE_STREAM_LOCK:
+            history = CANDLE_STREAM_HISTORY.get(pair)
+            if history is None or history.empty:
+                raise RuntimeError("no existe historial base sembrado")
+            combined = pd.concat([history, live_df], ignore_index=True)
+        combined["from"] = pd.to_numeric(combined["from"], errors="coerce")
+        combined = combined.dropna(subset=["from"])
+        combined = combined.drop_duplicates(subset=["from"], keep="last")
+        combined = combined.loc[combined["from"] + TIMEFRAME <= int(server_time)].copy()
+        combined = combined.sort_values("from").reset_index(drop=True)
+        if len(combined) < 50:
+            raise RuntimeError(f"historial cerrado insuficiente: {len(combined)} velas")
+        expected_last = (int(server_time) // TIMEFRAME) * TIMEFRAME - TIMEFRAME
+        actual_last = int(combined.iloc[-1]["from"])
+        if actual_last < expected_last:
+            raise RuntimeError(
+                f"socket atrasado: última vela={actual_last}, esperada={expected_last}"
+            )
+        result = combined.tail(CANDLE_STREAM_MAXDICT).reset_index(drop=True)
+        with CANDLE_STREAM_LOCK:
+            CANDLE_STREAM_HISTORY[pair] = result.copy()
+        return result
+    except Exception as exc:
+        with CANDLE_STREAM_LOCK:
+            CANDLE_STREAM_MODE = False
+        logging.warning(
+            "CANDLE_STREAM_READ_FAILED | par=%s | motivo=%s | streaming desactivado; "
+            "se usará descarga M1 desde el siguiente ciclo.",
+            pair, str(exc)[:220]
+        )
+        return pd.DataFrame()
+
 
 def _init_v2_fetch_worker():
     """Obtiene catálogo IQ Option en segundo plano y publica el resultado."""
@@ -1929,6 +2071,8 @@ def run():
             "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s/%s | se reintentará en el ciclo M1",
             len(warm_pairs), OTC_REQUIRED_PAIRS
         )
+    stream_ready = start_candle_streams(warm_pairs) if len(warm_pairs) == OTC_REQUIRED_PAIRS else False
+    logging.info("CANDLE_STREAM_PREWARM | activo=%s", stream_ready)
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
@@ -1995,6 +2139,20 @@ def run():
                 ordered_pairs = pairs[offset:] + pairs[:offset]
                 PAIR_ROTATION_INDEX = (offset + 1) % len(pairs)
                 ordered_pairs = ordered_pairs[:MAX_PARES] if MAX_PARES > 0 else ordered_pairs
+                # Si la sesión IQ cambió por reconexión, sembrar y suscribir
+                # el stream fuera del camino de compra; este ciclo queda en observación.
+                if (
+                    CANDLE_STREAM_ENABLED and iq is not None
+                    and CANDLE_STREAM_API_ID != id(iq)
+                    and CANDLE_STREAM_ATTEMPTED_API_ID != id(iq)
+                ):
+                    start_candle_streams(ordered_pairs)
+                stream_mode_this_cycle = bool(
+                    CANDLE_STREAM_MODE and iq is not None
+                    and CANDLE_STREAM_API_ID == id(iq)
+                    and set(ordered_pairs).issubset(CANDLE_STREAM_ACTIVE)
+                )
+                logging.info("CANDLE_SOURCE_M1 | modo=%s", "STREAM" if stream_mode_this_cycle else "GET_CANDLES")
                 trades_this_minute = 0
                 analyzed = 0
                 signals = 0
@@ -2015,7 +2173,7 @@ def run():
 
                     logging.info("LECTURA M1 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
-                        df = get_df(pair, now)
+                        df = get_stream_df(pair, now) if stream_mode_this_cycle else get_df(pair, now)
                         if df is None or len(df) < 50:
                             received = 0 if df is None else len(df)
                             reason = f"Se requieren 50 velas M1 cerradas para contexto multiescala; recibidas: {received}."
