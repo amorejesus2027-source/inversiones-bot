@@ -392,6 +392,34 @@ def _continuation_extension_guard(candidate, details, market, config):
     return False, ""
 
 
+def _breakout_exhaustion_guard(candidate, details, market, config):
+    """Evita perseguir una ruptura ya extendida; solo afecta a continuaciones/rupturas."""
+    logic = str(candidate.get("logic", "")).upper()
+    if not (_is_continuation_logic(candidate) or logic.startswith("RUPTURA")):
+        return False, ""
+
+    side = str(candidate.get("direction", "")).lower()
+    breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
+    if not breakout:
+        return False, ""
+
+    rsi = float(market.get("rsi_14", 50.0) or 50.0)
+    directional_rsi = rsi if side == "call" else 100.0 - rsi
+    threshold = float(config.get("breakout_exhaustion_rsi", 76.0))
+    last_three = market.get("last_3_directions") or []
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    aligned_three = len(last_three) == 3 and all(str(x).upper() == expected for x in last_three)
+
+    if directional_rsi >= threshold and aligned_three:
+        reason = (
+            f"Ruptura {side.upper()} en observación: RSI direccional "
+            f"{directional_rsi:.1f} >= {threshold:.1f} y las últimas 3 velas "
+            "ya avanzaron en la misma dirección; riesgo de entrada tardía."
+        )
+        return True, reason
+    return False, ""
+
+
 def _continuation_alignment_guard(candidate, details, market, config):
     """Bloquea continuaciones con contexto M5/largo contrario o vela muy débil.
     Los patrones de reversión y rechazo quedan fuera de este filtro.
@@ -643,11 +671,16 @@ def _analyze(df, config=None):
         room_blocked, room_reason = _continuation_room_guard(
             candidate, details, market, config
         )
+        breakout_blocked, breakout_reason = _breakout_exhaustion_guard(
+            candidate, details, market, config
+        )
         blocked_by_guard = (
-            continuation_blocked or extension_blocked or alignment_blocked or room_blocked
+            continuation_blocked or extension_blocked or alignment_blocked
+            or room_blocked or breakout_blocked
         )
         guard_reason = (
-            continuation_reason or extension_reason or alignment_reason or room_reason
+            continuation_reason or extension_reason or alignment_reason
+            or room_reason or breakout_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -655,6 +688,8 @@ def _analyze(df, config=None):
         candidate["room_guard_reason"] = room_reason
         candidate["alignment_guard_blocked"] = bool(alignment_blocked)
         candidate["alignment_guard_reason"] = alignment_reason
+        candidate["breakout_exhaustion_guard_blocked"] = bool(breakout_blocked)
+        candidate["breakout_exhaustion_guard_reason"] = breakout_reason
         total_penalty = (
             (zone_penalty * room_factor)
             + context_penalty
