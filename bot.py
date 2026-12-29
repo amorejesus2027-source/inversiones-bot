@@ -72,27 +72,17 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 1  # Inicia el ciclo lo antes posible; la lectura secuencial aún puede retrasar la orden.
+ANALYSIS_START = 0  # Comienza al abrir el minuto para preparar la señal antes de la ventana de entrada.
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
 PARES_PREFERIDOS = [
-    "XAUUSD-OTC",
-    "EURGBP-OTC",
-    "USDCHF-OTC",
-    "AUDCAD-OTC",
-    "GOOGLE/MSFT-OTC",
     "USDZAR-OTC",
     "USDSGD-OTC",
-    "EURUSD-OTC",
-    "GBPUSD-OTC",
-    "GBPJPY-OTC",
-    "NZDUSD-OTC",
-    "USDHKD-OTC",
 ]
-MAX_PARES = 11  # Analiza hasta 11 OTC TURBO abiertos y compatibles con iqoptionapi.
+MAX_PARES = 2  # Universo reducido fijo para priorizar la ventana de entrada M1.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -2015,6 +2005,12 @@ def run():
                         logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                     elif int(time.time()) // 60 != current_minute:
                         logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
+                    elif not (1.0 <= (time.time() % 60) < 2.0):
+                        logging.warning(
+                            "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
+                            "ventana_permitida=1.000-<2.000 | par=%s | no se envía tarde.",
+                            time.time() % 60, pair
+                        )
                     elif opened_now is None or pair not in opened_now:
                         logging.warning("MEJOR SEÑAL OMITIDA | %s ya no está confirmado abierto en TURBO.", pair)
                     elif pending_count is None or pending_count > 0:
