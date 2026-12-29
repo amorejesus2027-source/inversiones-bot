@@ -27,13 +27,10 @@ try:
 except ImportError:
     redis = None
 
-# PostgreSQL stores candle history, accepted orders, and settled outcomes used by per-pair learning.
-try:
-    import psycopg2
-    from psycopg2.extras import execute_values
-except ImportError:
-    psycopg2 = None
-    execute_values = None
+# PostgreSQL fue retirado de la ejecución del Worker. El ledger usa sqlite3,
+# incluido en la biblioteca estándar de Python.
+psycopg2 = None
+execute_values = None
 
 logging.basicConfig(
     level=logging.INFO,
