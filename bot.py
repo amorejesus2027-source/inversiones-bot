@@ -284,6 +284,16 @@ def init_database():
                     reject_reason TEXT
                 )
             """)
+            trade_columns = {row[1] for row in local_conn.execute("PRAGMA table_info(worker_trades)").fetchall()}
+            for column, sql_type in (
+                ("outcome", "TEXT"),
+                ("result_profit", "REAL"),
+                ("closed_at", "REAL"),
+                ("entry_reference_price", "REAL"),
+                ("features_json", "TEXT"),
+            ):
+                if column not in trade_columns:
+                    local_conn.execute(f"ALTER TABLE worker_trades ADD COLUMN {column} {sql_type}")
             local_conn.execute("""
                 CREATE TABLE IF NOT EXISTS worker_signals (
                     signal_key TEXT PRIMARY KEY,
@@ -420,7 +430,8 @@ def save_signal(pair, df, direction, force, strategy_name):
 
 def save_trade(
     order_id, pair, signal_direction, execution_direction,
-    force, strategy_name, accepted, reject_reason=None
+    force, strategy_name, accepted, reject_reason=None,
+    entry_reference_price=None, features=None
 ):
     """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
     global LOCAL_PENDING_UNTIL, LAST_ORDER_AT
@@ -441,13 +452,15 @@ def save_trade(
                 """INSERT INTO worker_trades
                    (order_id, pair, direction, signal_direction, amount,
                     expiry_seconds, score, strategy, status, created_at,
-                    expires_at, reject_reason)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    expires_at, reject_reason, entry_reference_price, features_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (str(order_id) if order_id is not None else None, pair,
                  execution_direction, signal_direction, BASE_AMOUNT,
                  EXPIRATION * 60, float(force), strategy_name,
                  "accepted" if accepted else "rejected", now, expiry,
-                 str(reject_reason)[:500] if reject_reason else None),
+                 str(reject_reason)[:500] if reject_reason else None,
+                 float(entry_reference_price) if entry_reference_price is not None else None,
+                 json.dumps(features or {}, ensure_ascii=False, default=str, separators=(",", ":"))),
             )
             local_conn.commit()
         return True
