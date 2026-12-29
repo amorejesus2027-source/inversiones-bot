@@ -309,8 +309,9 @@ def init_database():
 
 
 def _local_pending_count():
+    memory_pending = 1 if time.monotonic() < LOCAL_PENDING_UNTIL else 0
     if local_conn is None:
-        return None
+        return memory_pending if memory_pending else None
     now = time.time()
     try:
         with LOCAL_DB_LOCK:
@@ -318,24 +319,26 @@ def _local_pending_count():
                 "SELECT COUNT(*) FROM worker_trades WHERE status='accepted' AND expires_at > ?",
                 (now,),
             ).fetchone()
-        return int(row[0] or 0)
+        return max(memory_pending, int(row[0] or 0))
     except Exception:
         logging.exception("No se pudo verificar la cola local de operaciones.")
-        return None
+        return memory_pending if memory_pending else None
 
 
 def _local_last_order_at():
+    memory_last = LAST_ORDER_AT or 0.0
     if local_conn is None:
-        return None
+        return memory_last if memory_last else None
     try:
         with LOCAL_DB_LOCK:
             row = local_conn.execute(
                 "SELECT MAX(created_at) FROM worker_trades WHERE status='accepted'"
             ).fetchone()
-        return float(row[0]) if row and row[0] is not None else 0.0
+        stored = float(row[0]) if row and row[0] is not None else 0.0
+        return max(memory_last, stored)
     except Exception:
         logging.exception("No se pudo leer el último envío local.")
-        return None
+        return memory_last if memory_last else None
 
 def candle_epoch(row):
     value = row.get("from")
@@ -418,10 +421,15 @@ def save_trade(
     force, strategy_name, accepted, reject_reason=None
 ):
     """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
-    if local_conn is None:
-        logging.error("LEDGER LOCAL AUSENTE | no se pudo registrar operación de %s.", pair)
-        return False
+    global LOCAL_PENDING_UNTIL, LAST_ORDER_AT
     now = time.time()
+    if accepted:
+        # Fallback en memoria: protege incluso si SQLite falla después de aceptar IQ Option.
+        LOCAL_PENDING_UNTIL = max(LOCAL_PENDING_UNTIL, time.monotonic() + EXPIRATION * 60 + 20)
+        LAST_ORDER_AT = now
+    if local_conn is None:
+        logging.critical("LEDGER LOCAL AUSENTE | orden aceptada=%s | se conserva freno en memoria.", accepted)
+        return False
     expiry = now + EXPIRATION * 60 + 20 if accepted else now
     try:
         with LOCAL_DB_LOCK:
