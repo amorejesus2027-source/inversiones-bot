@@ -76,13 +76,24 @@ ANALYSIS_START = 0  # Comienza al abrir el minuto para preparar la señal antes 
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
-# Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
+# Universo operativo autorizado: los 12 instrumentos pueden generar señales y órdenes.
+# Cada activo debe estar abierto en TURBO y reconocido por la versión instalada de iqoptionapi.
+# Los activos no disponibles se omiten automáticamente; no se sustituyen por símbolos inventados.
 PARES_PREFERIDOS = [
     "USDZAR-OTC",
     "USDSGD-OTC",
+    "USDCHF-OTC",
+    "AUDCAD-OTC",
+    "EURGBP-OTC",
+    "EURUSD-OTC",
+    "GBPUSD-OTC",
+    "USDJPY-OTC",
+    "USDCAD-OTC",
+    "AUDUSD-OTC",
+    "NZDUSD-OTC",
+    "XAUUSD-OTC",
 ]
-MAX_PARES = 2  # Universo reducido fijo para priorizar la ventana de entrada M1.
+MAX_PARES = 12  # Analiza y habilita ejecución en los 12 pares OTC autorizados.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
