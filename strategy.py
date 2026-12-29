@@ -395,21 +395,21 @@ def _continuation_zone_proximity_guard(candidate, details, config):
     if typical <= 0:
         return False, ""
     threshold = max(0.20, min(2.0, float(
-        config.get("continuation_zone_distance_ranges", 1.00)
+        config.get("continuation_zone_distance_ranges", 0.50)
     )))
-    distances = (
-        ("soporte", details.get("support_distance")),
-        ("resistencia", details.get("resistance_distance")),
-    )
+    # Solo importa el obstáculo que está delante de la entrada:
+    # resistencia para CALL y soporte para PUT. Un nivel detrás del precio
+    # no debe bloquear una continuación en sentido contrario.
+    side = str(candidate.get("direction", "")).lower()
+    name = "resistencia" if side == "call" else "soporte"
+    raw_distance = details.get("resistance_distance" if side == "call" else "support_distance")
     close_levels = []
-    for name, raw_distance in distances:
-        if raw_distance is None:
-            continue
+    if raw_distance is not None:
         try:
-            distance = abs(float(raw_distance)) / typical
+            distance = float(raw_distance) / typical
         except (TypeError, ValueError):
-            continue
-        if distance <= threshold:
+            distance = None
+        if distance is not None and 0.0 <= distance <= threshold:
             close_levels.append(f"{name} ({distance:.2f} rangos)")
     if close_levels:
         return True, (
@@ -523,7 +523,7 @@ def _continuation_alignment_guard(candidate, details, market, config):
     if m5 == opposite and long_context == opposite and not breakout:
         return True, f"Continuación {side.upper()} bloqueada: M5 y contexto de 50 velas contradicen la señal, sin ruptura."
     body_pct = float(details.get("last_body_ratio_pct", market.get("last_body_ratio_pct", 100.0)) or 0.0)
-    min_body = float(config.get("continuation_min_body_pct", 35.0))
+    min_body = float(config.get("continuation_min_body_pct", 30.0))
     if body_pct < min_body and not breakout:
         return True, f"Continuación {side.upper()} bloqueada: cuerpo {body_pct:.1f}% inferior al mínimo {min_body:.1f}% y sin ruptura."
     return False, ""
@@ -564,7 +564,7 @@ def _continuation_room_guard(candidate, details, market, config):
 
     # Umbral experimental moderado: evita entrar pegado a una zona,
     # sin exigir un rango completo que pueda bloquear casi todo M1.
-    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.75))
+    max_ranges = float(config.get("continuation_room_guard_max_ranges", 0.50))
     max_ranges = max(0.05, min(1.50, max_ranges))
     room_ranges = room / typical
     if room_ranges < max_ranges:
