@@ -82,15 +82,20 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
 # Solo se procesan cuando IQ Option los confirma abiertos en TURBO y la API los reconoce.
 PARES_PREFERIDOS = [
-    "XAUUSD-OTC",       # 1. XAUUSD (OTC)
-    "EURGBP-OTC",       # 2. EUR/GBP (OTC)
-    "USDCHF-OTC",       # 3. USD/CHF (OTC)
-    "AUDCAD-OTC",       # 4. AUD/CAD (OTC)
-    "GOOGLE/MSFT-OTC",  # 5. Alphabet/Microsoft (OTC), nombre del catálogo IQ Option
-    "USDZAR-OTC",       # 6. USD/ZAR (OTC)
-    "USDSGD-OTC",       # 7. USD/SGD (OTC)
+    "XAUUSD-OTC",
+    "EURGBP-OTC",
+    "USDCHF-OTC",
+    "AUDCAD-OTC",
+    "GOOGLE/MSFT-OTC",
+    "USDZAR-OTC",
+    "USDSGD-OTC",
+    "EURUSD-OTC",
+    "GBPUSD-OTC",
+    "GBPJPY-OTC",
+    "NZDUSD-OTC",
+    "USDHKD-OTC",
 ]
-MAX_PARES = 7  # Analiza los siete activos cuando estén abiertos y reconocidos por la API.
+MAX_PARES = 12  # Solo analiza activos confirmados como OTC TURBO abierto por IQ Option.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -327,7 +332,7 @@ def _local_last_order_at():
             row = local_conn.execute(
                 "SELECT MAX(created_at) FROM worker_trades WHERE status='accepted'"
             ).fetchone()
-        return float(row[0]) if row and row[0] is not None else None
+        return float(row[0]) if row and row[0] is not None else 0.0
     except Exception:
         logging.exception("No se pudo leer el último envío local.")
         return None
@@ -1753,6 +1758,7 @@ def run():
                     len(ordered_pairs), ordered_pairs[0]
                 )
 
+                candidates_to_trade = []
                 for index, pair in enumerate(ordered_pairs, start=1):
                     now = int(time.time())
                     if now // 60 != current_minute:
@@ -1882,60 +1888,60 @@ def run():
                                     local_conn.commit()
                             except Exception:
                                 logging.exception("No se pudo registrar señal en ledger local.")
-
-                        if trades_this_minute >= MAX_TRADES_PER_MINUTE:
-                            logging.info("Señal %s detectada; límite de órdenes alcanzado.", pair)
-                            continue
-
-                        if int(time.time()) // 60 != current_minute:
-                            logging.info("Señal vencida antes de validar compra: %s", key)
-                            break
-                        opened_now = get_open_turbo_assets(current_minute)
-                        if opened_now is None or pair not in opened_now:
-                            logging.info("%s: señal detectada, pero no se confirmó abierto TURBO.", pair)
-                            continue
-
-                        # Las señales sombra se mantienen separadas; la autorización evolutiva
-                        # usa únicamente operaciones reales liquidadas por IQ Option.
-
-                        # Protección local: no se omite la verificación de operaciones pendientes.
-                        pending_count = count_pending_trades()
-                        if pending_count is None or pending_count > 0:
-                            logging.warning(
-                                "ORDEN BLOQUEADA POR LIQUIDACIONES RECIENTES O ERROR DB | pendientes_recientes=%s | par=%s",
-                                pending_count, pair
-                            )
-                            continue
-
-                        # Lista cerrada de activos autorizados.
-                        if pair not in set(PARES_PREFERIDOS):
-                            logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
-                            continue
-
-                        if not claim_signal_once(key):
-                            logging.info("Señal duplicada o bloqueada por Redis: %s", key)
-                            continue
-
-                        SEÑAL = (pair, direction, force, strategy_name, df, key)
-                        ULTIMA_VELA = current_minute
+                        candidates_to_trade.append({
+                            "pair": pair, "direction": direction.lower(),
+                            "signal_direction": direction, "score": force,
+                            "strategy": strategy_name, "df": df, "key": key,
+                            "diag": diag, "candle_from": candle_from,
+                        })
                         logging.info(
-                            "ORDEN M1 | %s | %s | índice=%.1f/100 | %s",
+                            "CANDIDATA_GLOBAL | par=%s | dirección=%s | score=%.1f | lógica=%s",
                             pair, direction.upper(), force, strategy_name
                         )
-                        trades_this_minute += 1
-                        accepted = ejecutar(pair, direction.lower(), direction, force, strategy_name)
-                        SEÑAL = None
-                        if not accepted:
-                            logging.warning("IQ Option rechazó la orden de %s.", pair)
 
                     except Exception:
                         logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
                         continue
 
+                # Se comparan todas las señales del universo antes de elegir una sola.
+                if candidates_to_trade and int(time.time()) // 60 == current_minute:
+                    best = max(candidates_to_trade, key=lambda item: item["score"])
+                    pair = best["pair"]
+                    key = best["key"]
+                    direction = best["direction"]
+                    force = best["score"]
+                    strategy_name = best["strategy"]
+                    logging.info(
+                        "MEJOR_OPORTUNIDAD_M1 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
+                        len(candidates_to_trade), pair, direction.upper(), force
+                    )
+                    opened_now = get_open_turbo_assets(current_minute)
+                    pending_count = count_pending_trades()
+                    if pair not in set(PARES_PREFERIDOS):
+                        logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
+                    elif int(time.time()) // 60 != current_minute:
+                        logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
+                    elif opened_now is None or pair not in opened_now:
+                        logging.warning("MEJOR SEÑAL OMITIDA | %s ya no está confirmado abierto en TURBO.", pair)
+                    elif pending_count is None or pending_count > 0:
+                        logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
+                    elif not claim_signal_once(key):
+                        logging.warning("Señal duplicada o no reservada: %s", key)
+                    else:
+                        SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
+                        ULTIMA_VELA = current_minute
+                        trades_this_minute = 1
+                        accepted = ejecutar(pair, direction, best["signal_direction"], force, strategy_name)
+                        SEÑAL = None
+                        if not accepted:
+                            logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
+                elif candidates_to_trade:
+                    logging.warning("Candidatas M1 vencidas antes de completar el análisis; no se ejecuta ninguna.")
+
                 logging.info(
                     "CICLO M1 FINALIZADO | analizados=%s | señales=%s | "
-                    "intentos_orden=%s | universo=%s",
-                    analyzed, signals, trades_this_minute, len(pairs)
+                    "candidatas=%s | intentos_orden=%s | universo=%s",
+                    analyzed, signals, len(candidates_to_trade), trades_this_minute, len(pairs)
                 )
             else:
                 # Mensaje de espera de baja frecuencia para diferenciar espera normal de bloqueo.
