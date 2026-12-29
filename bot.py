@@ -1196,15 +1196,15 @@ def connect():
                         len(candidate.get_all_ACTIVES_OPCODE() or {})
                     )
                 else:
-                    logging.error(
-                        "CATALOGO_ACTIVES_NO_CONFIRMADO | timeout_o_error=%s | "
-                        "se bloqueará trading si no hay nueve OTC compatibles.",
+                    logging.warning(
+                        "CATALOGO_ACTIVES_REFRESH_INCOMPLETO | timeout_o_error=%s | "
+                        "la compatibilidad se verificará con ACTIVES antes de habilitar el universo OTC.",
                         refresh_error["value"] or "timeout 12s"
                     )
             else:
-                logging.error(
-                    "La versión de iqoptionapi no expone update_ACTIVES_OPCODE; "
-                    "no se asumirán nueve pares OTC compatibles."
+                logging.warning(
+                    "CATALOGO_ACTIVES_REFRESH_NO_DISPONIBLE | iqoptionapi no expone "
+                    "update_ACTIVES_OPCODE; la selección seguirá validando los nueve pares con ACTIVES."
                 )
 
             iq = candidate
