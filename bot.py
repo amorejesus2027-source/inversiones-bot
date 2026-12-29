@@ -352,6 +352,40 @@ def _local_last_order_at():
         logging.exception("No se pudo leer el último envío local.")
         return memory_last if memory_last else None
 
+def local_adaptive_score_adjustment(pair, direction):
+    """Ajusta suavemente la prioridad con resultados reales del ledger local.
+
+    Usa una media bayesiana conservadora para no sobreajustar muestras pequeñas.
+    Nunca bloquea una señal ni modifica risk_guard, importe o expiración.
+    """
+    if local_conn is None:
+        return 0.0, 0, 0.0
+    try:
+        with LOCAL_DB_LOCK:
+            rows = local_conn.execute(
+                """SELECT outcome FROM worker_trades
+                   WHERE status='accepted' AND outcome IN ('win', 'loss')
+                     AND pair=? AND direction=?
+                   ORDER BY closed_at DESC LIMIT 12""",
+                (str(pair), str(direction).lower()),
+            ).fetchall()
+        outcomes = [str(row[0]).lower() for row in rows if row and row[0]]
+        samples = len(outcomes)
+        if samples < 3:
+            return 0.0, samples, 0.0
+        wins = sum(value == "win" for value in outcomes)
+        # Prior equivalente a 4 operaciones con 55% de acierto.
+        posterior_rate = (wins + 2.2) / (samples + 4.0)
+        adjustment = max(-5.0, min(5.0, (posterior_rate - 0.55) * 35.0))
+        return round(adjustment, 2), samples, round(posterior_rate * 100.0, 1)
+    except Exception:
+        logging.exception(
+            "No se pudo calcular el ajuste adaptativo local | par=%s | dirección=%s",
+            pair, direction
+        )
+        return 0.0, 0, 0.0
+
+
 def candle_epoch(row):
     value = row.get("from")
     if pd.isna(value):
@@ -1854,6 +1888,21 @@ def run():
 
                         direction, force, strategy_name = signal
                         force = float(force)
+                        base_force = force
+                        history_adjustment, history_samples, history_rate = local_adaptive_score_adjustment(
+                            pair, direction
+                        )
+                        force = max(0.0, min(100.0, force + history_adjustment))
+                        diag["local_history_adjustment"] = history_adjustment
+                        diag["local_history_samples"] = history_samples
+                        diag["local_history_smoothed_win_rate"] = history_rate
+                        if history_samples >= 3:
+                            logging.info(
+                                "ADAPTIVE_LOCAL_SCORE | par=%s | dirección=%s | muestras=%s | "
+                                "tasa_suavizada=%.1f%% | score_base=%.1f | ajuste=%+.2f | score_final=%.1f",
+                                pair, direction.upper(), history_samples, history_rate,
+                                base_force, history_adjustment, force
+                            )
                         ai_prediction = predict_shadow(db_conn, ai_features) if (db_conn is not None and ai_features) else {"status":"disabled_without_postgresql"}
                         if ai_prediction.get("status") == "shadow_only":
                             logging.info("IA SOMBRA | par=%s | score_win=%s%% | muestras=%s | no autoriza operaciones",
