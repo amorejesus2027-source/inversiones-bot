@@ -72,7 +72,7 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 5  # Deja margen para que venza la operación M1 anterior antes del siguiente ciclo.
+ANALYSIS_START = 1  # Inicia el ciclo lo antes posible; la lectura secuencial aún puede retrasar la orden.
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
