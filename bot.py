@@ -79,7 +79,22 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Universo operativo cerrado: exactamente nueve pares OTC TURBO, nunca Forex normal.
 # Se seleccionan solo símbolos OTC abiertos y reconocidos por el catálogo dinámico de IQ Option.
 OTC_REQUIRED_PAIRS = 9
-PARES_PREFERIDOS = []  # Se conserva el nombre por compatibilidad con módulos antiguos.
+# Prioridad de divisas OTC observadas en el catálogo del broker.
+PARES_PREFERIDOS = [
+    "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
+    "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
+    "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
+]
+OTC_CURRENCY_CODES = {
+    "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
+    "SGD", "HKD", "INR", "ZAR", "TRY", "BRL", "MXN", "PLN",
+    "THB", "COP", "ARS", "BDT", "BOB", "CLP", "DOP", "IDR",
+    "MYR", "NGN", "PHP", "SAR", "VND", "SEK", "NOK", "DKK",
+    "CNY", "KRW", "TWD", "AED", "EGP", "PKR", "KES", "UAH",
+    "ILS", "QAR", "KWD", "BHD", "OMR", "MAD", "PEN", "CRC",
+    "UYU", "PYG", "ISK", "HUF", "CZK", "RON", "BGN", "RSD",
+    "GEL", "KZT", "UZS", "LKR",
+}
 MAX_PARES = OTC_REQUIRED_PAIRS  # No ampliar ni sustituir por pares normales.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
@@ -1610,29 +1625,41 @@ def get_all_available_pairs():
         PARES = []
         return []
 
-    compatible = sorted(opened_otc.intersection(supported))
+    compatible_api = opened_otc.intersection(supported)
+    currency_otc = {
+        pair for pair in compatible_api
+        if pair[:3] in OTC_CURRENCY_CODES and pair[3:6] in OTC_CURRENCY_CODES
+    }
+    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in currency_otc]
+    additional_open = sorted(currency_otc.difference(preferred_open))
+    compatible = preferred_open + additional_open
     unsupported = sorted(opened_otc.difference(supported))
+    non_currency = sorted(compatible_api.difference(currency_otc))
     logging.info(
-        "UNIVERSO OTC TURBO | abiertos=%s | compatibles_api=%s | no_reconocidos=%s",
-        len(opened_otc), len(compatible), len(unsupported)
+        "UNIVERSO OTC DIVISAS | OTC_abiertos=%s | compatibles_api=%s | "
+        "pares_divisas=%s | no_reconocidos=%s | no_divisas_excluidos=%s",
+        len(opened_otc), len(compatible_api), len(currency_otc),
+        len(unsupported), len(non_currency)
     )
     if unsupported:
         logging.info("OTC abiertos aún no reconocidos por iqoptionapi: %s", unsupported[:20])
+    if non_currency:
+        logging.info("OTC no divisas excluidos del universo: %s", non_currency[:20])
 
-    # Fail closed: no analizar/operar con una cesta parcial ni sustituir OTC por Forex normal.
+    # Fail closed: no analizar/operar con una cesta parcial ni sustituir por cripto/commodities.
     if len(compatible) < OTC_REQUIRED_PAIRS:
         PARES = []
         logging.error(
-            "OTC_INSUFICIENTES | requeridos=%s | abiertos=%s | compatibles=%s | "
+            "OTC_DIVISAS_INSUFICIENTES | requeridos=%s | disponibles=%s | "
             "trading_bloqueado=true | símbolos=%s",
-            OTC_REQUIRED_PAIRS, len(opened_otc), len(compatible), compatible
+            OTC_REQUIRED_PAIRS, len(compatible), compatible
         )
         return []
 
     pares_seleccionados = compatible[:OTC_REQUIRED_PAIRS]
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO OTC CONFIRMADO | requeridos=%s | seleccionados=%s | pares=%s",
+        "UNIVERSO OTC DIVISAS CONFIRMADO | requeridos=%s | seleccionados=%s | pares=%s",
         OTC_REQUIRED_PAIRS, len(pares_seleccionados), pares_seleccionados
     )
     return pares_seleccionados
