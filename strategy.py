@@ -360,8 +360,10 @@ def _continuation_zone_proximity_guard(candidate, details, config):
     enabled = config.get("continuation_zone_guard_enabled", True)
     if isinstance(enabled, str):
         enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
-    if not enabled or not _is_continuation_logic(candidate):
+    if not enabled:
         return False, ""
+    # Todas las candidatas restantes ya pertenecen al conjunto de continuidad,
+    # incluidas las rupturas confirmadas.
     typical = float(details.get("typical_recent_range") or 0.0)
     if typical <= 0:
         return False, ""
