@@ -706,182 +706,154 @@ def _get_betinfo_bounded(order_id, timeout=None):
 
 
 def settle_pending_trades():
-    """Consulta resultados con rotación justa, sin descartar órdenes no verificables."""
-    global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID
+    """Liquida operaciones aceptadas usando exclusivamente el ledger SQLite local."""
+    global LAST_RESULT_CHECK
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
     LAST_RESULT_CHECK = now
-    if iq is None or psycopg2 is None or not DATABASE_URL:
+    if iq is None:
+        return
+    if local_conn is None:
+        logging.error("LIQUIDACION_BLOQUEADA | ledger SQLite no disponible.")
         return
 
-    settle_conn = None
     try:
-        settle_conn = psycopg2.connect(
-            DATABASE_URL,
-            connect_timeout=5,
-            sslmode=os.getenv("PGSSLMODE", "require"),
-        )
-        settle_conn.autocommit = False
-        with settle_conn.cursor() as cur:
-            # Prioriza órdenes recientes ya vencidas para que no esperen detrás
-            # de cientos de registros antiguos sin respuesta. Reserva un cupo
-            # por ciclo para rotar el backlog antiguo sin borrarlo ni etiquetarlo.
-            recent_limit = max(1, MAX_SETTLEMENTS_PER_PASS - 1)
-            cur.execute(
-                """WITH recent AS (
-                       SELECT id, iq_order_id, pair, created_at, 0 AS priority
-                       FROM trade_history
-                       WHERE status='accepted' AND outcome IS NULL
-                         AND iq_order_id IS NOT NULL
-                         AND created_at >= NOW() - INTERVAL '1 hour'
-                       ORDER BY created_at DESC
-                       LIMIT %s
-                   ), stale AS (
-                       SELECT id, iq_order_id, pair, created_at, 1 AS priority
-                       FROM trade_history
-                       WHERE status='accepted' AND outcome IS NULL
-                         AND iq_order_id IS NOT NULL
-                         AND created_at < NOW() - INTERVAL '1 hour'
-                       ORDER BY CASE WHEN id > %s THEN 0 ELSE 1 END, id ASC
-                       LIMIT 1
-                   )
-                   SELECT id, iq_order_id, pair, created_at
-                   FROM (SELECT * FROM recent UNION ALL SELECT * FROM stale) batch
-                   ORDER BY priority ASC, created_at DESC""",
-                (recent_limit, LAST_SETTLEMENT_ROW_ID)
-            )
-            pending = [
-                {"row_id": row[0], "order_id": row[1], "pair": row[2], "created_at": row[3]}
-                for row in cur.fetchall()
-            ]
-            cur.execute("""SELECT COUNT(*), MIN(created_at)
-                           FROM trade_history
-                           WHERE status='accepted' AND outcome IS NULL
-                             AND iq_order_id IS NOT NULL""")
-            backlog_count, oldest_pending = cur.fetchone()
-        settle_conn.commit()
-        if backlog_count:
-            logging.info(
-                "LIQUIDACIÓN PENDIENTE | total=%s | lote_ más_antiguo=%s | lote=%s",
-                int(backlog_count), oldest_pending, len(pending)
-            )
+        with LOCAL_DB_LOCK:
+            pending = local_conn.execute(
+                """SELECT id, order_id, pair, direction, amount, created_at,
+                          expires_at, entry_reference_price, score, strategy
+                   FROM worker_trades
+                   WHERE status='accepted'
+                     AND outcome IS NULL
+                     AND order_id IS NOT NULL
+                     AND expires_at <= ?
+                   ORDER BY created_at ASC
+                   LIMIT ?""",
+                (now - 5.0, MAX_SETTLEMENTS_PER_PASS),
+            ).fetchall()
+        if not pending:
+            return
+        logging.info("LIQUIDACION_LOCAL | pendientes_vencidas=%s | lote=%s", len(pending), len(pending))
     except Exception:
-        logging.exception("No se pudieron leer operaciones pendientes en PostgreSQL.")
-        if settle_conn is not None:
-            try:
-                settle_conn.rollback()
-            except Exception:
-                pass
+        logging.exception("No se pudieron leer operaciones vencidas del ledger SQLite.")
         return
 
-    try:
-        for trade in pending:
-            order_id = trade.get("order_id")
-            # Avanzar incluso si el broker no devuelve datos: el siguiente ciclo
-            # revisará otro lote y eventualmente volverá a intentar esta orden.
-            if trade.get("created_at") is not None and trade["created_at"] < datetime.now(timezone.utc) - timedelta(hours=1):
-                LAST_SETTLEMENT_ROW_ID = int(trade.get("row_id") or LAST_SETTLEMENT_ROW_ID)
-            if order_id is None:
-                logging.warning("LIQUIDACION_SIN_ID | fila=%s", trade.get("row_id"))
+    for trade in pending:
+        row_id, order_id, pair, direction, amount, created_at, expires_at, entry_price, score, strategy_name = trade
+        try:
+            logging.info(
+                "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s | dirección=%s",
+                row_id, order_id, pair, str(direction).upper()
+            )
+            raw_result = None
+            api = getattr(iq, "api", None)
+            socket_closed = getattr(api, "socket_option_closed", None)
+            cached = None
+            if isinstance(socket_closed, dict):
+                cached = socket_closed.get(int(order_id))
+            if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
+                msg = cached["msg"]
+                state = str(msg.get("win", "")).strip().lower()
+                try:
+                    deposit = abs(float(msg.get("sum", amount) or amount))
+                except (TypeError, ValueError, OverflowError):
+                    deposit = float(amount or 0.0)
+                if state in {"equal", "draw"}:
+                    raw_result = (state, 0.0)
+                elif state in {"loose", "lose", "loss"} and deposit > 0:
+                    raw_result = (state, -deposit)
+                elif state == "win":
+                    try:
+                        payout = float(msg["win_amount"])
+                        raw_result = (state, payout - deposit)
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        raw_result = None
+
+            if raw_result is not None:
+                profit = _extract_iqoption_profit(raw_result)
+            else:
+                response = _get_betinfo_bounded(int(order_id))
+                if response is None:
+                    logging.warning(
+                        "LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente",
+                        order_id
+                    )
+                    continue
+                profit = _extract_betinfo_profit(response, order_id)
+
+            if profit is None or not math.isfinite(float(profit)):
+                logging.warning(
+                    "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | se conserva pendiente",
+                    order_id
+                )
+                continue
+
+            profit = float(profit)
+            outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
+            closed_at = time.time()
+            with LOCAL_DB_LOCK:
+                cursor = local_conn.execute(
+                    """UPDATE worker_trades
+                       SET outcome=?, result_profit=?, closed_at=?
+                       WHERE id=? AND status='accepted' AND outcome IS NULL""",
+                    (outcome, profit, closed_at, int(row_id)),
+                )
+                local_conn.commit()
+            if cursor.rowcount != 1:
+                logging.warning(
+                    "LIQUIDACION_NO_ACTUALIZADA | fila=%s | id=%s | filas=%s",
+                    row_id, order_id, cursor.rowcount
+                )
                 continue
             logging.info(
-                "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s",
-                trade.get("row_id"), order_id, trade.get("pair")
+                "OPERACIÓN CERRADA | id=%s | par=%s | dirección=%s | resultado=%s | beneficio=%.2f | score=%.1f | estrategia=%s",
+                order_id, pair, str(direction).upper(), outcome, profit,
+                float(score or 0.0), strategy_name or "N/D"
             )
-            created = trade.get("created_at")
-            try:
-                if created is not None:
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=timezone.utc)
-                    age = (datetime.now(timezone.utc) - created).total_seconds()
-                    if age < (EXPIRATION * 60 + 5):
-                        logging.info("LIQUIDACION_AUN_NO_VENCE | id=%s | edad_segundos=%.1f", order_id, age)
-                        continue
-                # check_win_v4() y el wrapper estable get_betinfo() pueden esperar
-                # indefinidamente. Solo se lee el evento si ya llegó; en otro caso
-                # se usa la petición de bajo nivel con espera finita.
-                raw_result = None
-                socket_closed = getattr(getattr(iq, "api", None), "socket_option_closed", None)
-                cached = socket_closed.get(int(order_id)) if isinstance(socket_closed, dict) else None
-                if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
-                    msg = cached["msg"]
-                    state = str(msg.get("win", "")).lower()
-                    if state in {"win", "loose", "lose", "loss", "equal", "draw"}:
-                        raw_result = (
-                            state,
-                            0.0 if state in {"equal", "draw"}
-                            else (-float(msg.get("sum", 0)) if state in {"loose", "lose", "loss"}
-                                  else float(msg.get("win_amount", 0)) - float(msg.get("sum", 0)))
-                        )
-                if raw_result is None:
-                    # No enviar órdenes históricas al canal betinfo compartido.
-                    # En algunos forks, get_betinfo puede quedar bloqueado; como la
-                    # llamada usa un objeto compartido, una consulta antigua colgada
-                    # impediría consultar liquidaciones recientes. Para órdenes
-                    # antiguas solo se acepta el evento terminal ya cacheado arriba.
-                    if created is not None:
-                        if created.tzinfo is None:
-                            created = created.replace(tzinfo=timezone.utc)
-                        age = (datetime.now(timezone.utc) - created).total_seconds()
-                    else:
-                        age = 0.0
-                    if age >= 3600:
-                        logging.warning(
-                            "LIQUIDACION_ANTIGUA_SIN_CACHE | id=%s | edad_horas=%.1f | "
-                            "no se consulta betinfo compartido; se conserva pendiente",
-                            order_id, age / 3600.0
-                        )
-                        continue
-                    raw_result = _get_betinfo_bounded(int(order_id))
-                    if raw_result is None:
-                        logging.warning("LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente", order_id)
-                        continue
-                    profit = _extract_betinfo_profit(raw_result, order_id)
-                else:
-                    profit = _extract_iqoption_profit(raw_result)
-                if profit is None:
-                    logging.warning(
-                        "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | tipo=%s | se conserva pendiente",
-                        order_id, type(raw_result).__name__
-                    )
-                    continue
-                outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
-                closed_at = datetime.now(timezone.utc)
-                with settle_conn.cursor() as cur:
-                    cur.execute(
-                        """UPDATE trade_history
-                           SET outcome=%s, result_profit=%s, closed_at=%s
-                           WHERE id=%s AND iq_order_id=%s AND outcome IS NULL""",
-                        (outcome, profit, closed_at, int(trade["row_id"]), str(order_id)),
-                    )
-                updated_rows = cur.rowcount
-                settle_conn.commit()
-                if updated_rows != 1:
-                    logging.warning(
-                        "LIQUIDACION_NO_ACTUALIZADA | fila=%s | id=%s | filas=%s",
-                        trade.get("row_id"), order_id, updated_rows
-                    )
-                    continue
-                # La etiqueta IA solo se crea después de confirmar la liquidación del broker.
-                if settle_ai_sample(settle_conn, order_id, outcome, profit):
-                    ai_report = train_from_settled(settle_conn)
-                    logging.info("IA SUPERVISADA | %s", ai_report)
-                logging.info(
-                    "OPERACIÓN CERRADA | id=%s | par=%s | resultado=%s | beneficio=%s",
-                    order_id, trade.get("pair"), outcome, profit
-                )
-            except Exception:
-                logging.exception("No se pudo consultar/cerrar el resultado de la orden %s.", order_id)
-                try:
-                    settle_conn.rollback()
-                except Exception:
-                    pass
-    finally:
-        try:
-            settle_conn.close()
         except Exception:
-            pass
+            logging.exception("No se pudo liquidar la operación local id=%s.", order_id)
+
+    try:
+        with LOCAL_DB_LOCK:
+            totals = local_conn.execute(
+                """SELECT COUNT(*),
+                          SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN outcome='loss' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN outcome='draw' THEN 1 ELSE 0 END),
+                          COALESCE(SUM(result_profit), 0)
+                   FROM worker_trades
+                   WHERE status='accepted' AND outcome IS NOT NULL"""
+            ).fetchone()
+            by_pair = local_conn.execute(
+                """SELECT pair, direction, COUNT(*),
+                          SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN outcome='loss' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN outcome='draw' THEN 1 ELSE 0 END),
+                          ROUND(100.0 * SUM(CASE WHEN outcome='win' THEN 1 ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN outcome IN ('win','loss') THEN 1 ELSE 0 END), 0), 2),
+                          ROUND(COALESCE(SUM(result_profit), 0), 2)
+                   FROM worker_trades
+                   WHERE status='accepted' AND outcome IS NOT NULL
+                   GROUP BY pair, direction
+                   ORDER BY pair, direction"""
+            ).fetchall()
+        total, wins, losses, draws, net_profit = totals
+        logging.info(
+            "ESTADISTICAS_TRADING_LOCAL | muestras=%s | ganadas=%s | perdidas=%s | empates=%s | beneficio_neto=%.2f",
+            int(total or 0), int(wins or 0), int(losses or 0), int(draws or 0), float(net_profit or 0.0)
+        )
+        for row in by_pair:
+            pair_name, side, samples, pair_wins, pair_losses, pair_draws, rate, pair_profit = row
+            logging.info(
+                "ESTADISTICA_PAR_DIRECCION | par=%s | dirección=%s | muestras=%s | ganadas=%s | perdidas=%s | empates=%s | acierto=%s%% | beneficio_neto=%.2f",
+                pair_name, str(side).upper(), int(samples or 0), int(pair_wins or 0),
+                int(pair_losses or 0), int(pair_draws or 0),
+                "N/D" if rate is None else f"{float(rate):.2f}", float(pair_profit or 0.0)
+            )
+    except Exception:
+        logging.exception("No se pudieron calcular estadísticas del ledger SQLite.")
+
 
 
 def _settlement_worker():
@@ -1627,7 +1599,7 @@ def risk_guard():
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M1 disponible."
 
 
-def ejecutar(par, direccion, signal_direction, fuerza, tipo):
+def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
         tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
@@ -1645,7 +1617,8 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
         logging.exception("Error enviando orden a IQ Option.")
         save_trade(
             None, par, signal_direction, direccion, fuerza, tipo, False,
-            reject_reason=f"Exception: {exc}"
+            reject_reason=f"Exception: {exc}",
+            entry_reference_price=entry_reference_price, features=features
         )
         tg(
             f"❌ ERROR AL ENVIAR ORDEN\nPar: {par}\n"
@@ -1658,7 +1631,10 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
             "OPERACIÓN ACEPTADA | %s | %s | ID=%s | importe=%.2f | expiración=%ss | cuenta=PRACTICE",
             direccion.upper(), par, id_op, BASE_AMOUNT, EXPIRATION * 60
         )
-        save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
+        save_trade(
+            id_op, par, signal_direction, direccion, fuerza, tipo, True,
+            entry_reference_price=entry_reference_price, features=features
+        )
         tg(
             "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
@@ -1676,7 +1652,8 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
         rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
         save_trade(
             None, par, signal_direction, direccion, fuerza, tipo, False,
-            reject_reason=rejection_reason
+            reject_reason=rejection_reason,
+            entry_reference_price=entry_reference_price, features=features
         )
         tg(
             f"⛔ ORDEN RECHAZADA\nPar: {par}\n"
@@ -1943,7 +1920,11 @@ def run():
                         SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
                         ULTIMA_VELA = current_minute
                         trades_this_minute = 1
-                        accepted = ejecutar(pair, direction, best["signal_direction"], force, strategy_name)
+                        accepted = ejecutar(
+                            pair, direction, best["signal_direction"], force, strategy_name,
+                            entry_reference_price=float(best["df"].iloc[-1]["close"]),
+                            features=best.get("diag") or {}
+                        )
                         SEÑAL = None
                         if not accepted:
                             logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
