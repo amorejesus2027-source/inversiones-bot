@@ -72,7 +72,7 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 0  # Comienza al abrir el minuto para preparar la señal antes de la ventana de entrada.
+ANALYSIS_START = 50  # Preanaliza en los últimos 10 s; la orden se reserva para la apertura del minuto siguiente.
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
@@ -1888,7 +1888,7 @@ def run():
 
             if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
                 logging.info(
-                    "INICIO CICLO M1 | minuto_epoch=%s | segundo=%s | fuente_reloj=UTC_RAILWAY",
+                    "INICIO PREANALISIS M1 | minuto_epoch=%s | segundo=%s | objetivo=apertura_siguiente_vela | fuente_reloj=UTC_RAILWAY",
                     current_minute, seconds
                 )
                 ULTIMA_VELA_ANALIZADA = current_minute
@@ -2077,50 +2077,54 @@ def run():
                         logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
                         continue
 
-                # Se comparan todas las señales del universo antes de elegir una sola.
-                if candidates_to_trade and int(time.time()) // 60 == current_minute:
-                    best = max(candidates_to_trade, key=lambda item: item["score"])
-                    pair = best["pair"]
-                    key = best["key"]
-                    direction = best["direction"]
-                    force = best["score"]
-                    strategy_name = best["strategy"]
-                    logging.info(
-                        "MEJOR_OPORTUNIDAD_M1 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
-                        len(candidates_to_trade), pair, direction.upper(), force
-                    )
-                    opened_now = get_open_turbo_assets(current_minute)
-                    pending_count = count_pending_trades()
-                    if pair not in set(PARES):
-                        logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
-                    elif int(time.time()) // 60 != current_minute:
-                        logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
-                    elif not (1.0 <= (time.time() % 60) < 2.0):
+                # La lectura de velas y el análisis ocurren antes del cambio de minuto.
+                # Se espera la apertura siguiente y se descarta cualquier ciclo que llegue tarde.
+                if candidates_to_trade:
+                    target_minute = current_minute + 1
+                    while int(time.time()) // 60 < target_minute:
+                        remaining = target_minute * 60.0 - time.time()
+                        time.sleep(min(0.05, max(0.005, remaining)))
+
+                    execution_epoch = time.time()
+                    execution_minute = int(execution_epoch // 60)
+                    execution_second = execution_epoch % 60.0
+                    if execution_minute != target_minute or not (1.0 <= execution_second < 2.0):
                         logging.warning(
-                            "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
-                            "ventana_permitida=1.000-<2.000 | par=%s | no se envía tarde.",
-                            time.time() % 60, pair
+                            "PREANALISIS SIN VENTANA | objetivo_minuto=%s | minuto_actual=%s | "
+                            "segundo_actual=%.3f | candidatas=%s | no_se_envia_tarde=true",
+                            target_minute, execution_minute, execution_second, len(candidates_to_trade)
                         )
-                    elif opened_now is None or pair not in opened_now:
-                        logging.warning("MEJOR SEÑAL OMITIDA | %s ya no está confirmado abierto en TURBO.", pair)
-                    elif pending_count is None or pending_count > 0:
-                        logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
-                    elif not claim_signal_once(key):
-                        logging.warning("Señal duplicada o no reservada: %s", key)
                     else:
-                        SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
-                        ULTIMA_VELA = current_minute
-                        trades_this_minute = 1
-                        accepted = ejecutar(
-                            pair, direction, best["signal_direction"], force, strategy_name,
-                            entry_reference_price=float(best["df"].iloc[-1]["close"]),
-                            features=best.get("diag") or {}
+                        best = max(candidates_to_trade, key=lambda item: item["score"])
+                        pair = best["pair"]
+                        key = best["key"]
+                        direction = best["direction"]
+                        force = best["score"]
+                        strategy_name = best["strategy"]
+                        logging.info(
+                            "MEJOR_OPORTUNIDAD_M1 | candidatas=%s | seleccionada=%s | %s | score=%.1f | "
+                            "entrada_objetivo=apertura_siguiente_vela | segundo=%.3f",
+                            len(candidates_to_trade), pair, direction.upper(), force, execution_second
                         )
-                        SEÑAL = None
-                        if not accepted:
-                            logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
-                elif candidates_to_trade:
-                    logging.warning("Candidatas M1 vencidas antes de completar el análisis; no se ejecuta ninguna.")
+                        pending_count = count_pending_trades()
+                        if pair not in set(PARES):
+                            logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
+                        elif pending_count is None or pending_count > 0:
+                            logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
+                        elif not claim_signal_once(key):
+                            logging.warning("Señal duplicada o no reservada: %s", key)
+                        else:
+                            SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
+                            ULTIMA_VELA = target_minute
+                            trades_this_minute = 1
+                            accepted = ejecutar(
+                                pair, direction, best["signal_direction"], force, strategy_name,
+                                entry_reference_price=float(best["df"].iloc[-1]["close"]),
+                                features=best.get("diag") or {}
+                            )
+                            SEÑAL = None
+                            if not accepted:
+                                logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
 
                 logging.info(
                     "CICLO M1 FINALIZADO | analizados=%s | señales=%s | "
