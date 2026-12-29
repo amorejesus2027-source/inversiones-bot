@@ -92,7 +92,7 @@ PARES_PREFERIDOS = [
     "NZDUSD-OTC",
     "USDHKD-OTC",
 ]
-MAX_PARES = 12  # Solo analiza activos confirmados como OTC TURBO abierto por IQ Option.
+MAX_PARES = 11  # Analiza hasta 11 OTC TURBO abiertos y compatibles con iqoptionapi.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -163,6 +163,9 @@ CANDLE_CALL_ERROR = None
 CANDLE_CALL_READY = threading.Event()
 CANDLE_CALL_STARTED = 0.0
 CANDLE_CALL_TIMEOUT_SECONDS = 8.0
+CANDLE_STALE_RECOVERY_SECONDS = 30.0
+CANDLE_CALL_GENERATION = 0
+IQ_RECONNECT_RUNNING = False
 
 
 def redis_connect():
@@ -1181,32 +1184,70 @@ def connect():
             delay = min(delay * 2.0, 60.0)
 
 
-def _candle_fetch_worker(par, server_time):
-    """Llama get_candles en segundo plano para que una espera de la API no congele M1."""
+def _candle_fetch_worker(par, server_time, generation, api_instance):
+    """Consulta aislada; una respuesta vieja no puede pisar una consulta nueva."""
     global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR
     try:
-        result = iq.get_candles(par, TIMEFRAME, 120, server_time)
+        result = api_instance.get_candles(par, TIMEFRAME, 120, server_time)
         error = None
     except Exception as exc:
         result, error = None, exc
     with CANDLE_CALL_LOCK:
-        CANDLE_CALL_RESULT = result
-        CANDLE_CALL_ERROR = error
-        CANDLE_CALL_BUSY = False
-        CANDLE_CALL_READY.set()
+        if generation == CANDLE_CALL_GENERATION:
+            CANDLE_CALL_RESULT = result
+            CANDLE_CALL_ERROR = error
+            CANDLE_CALL_BUSY = False
+            CANDLE_CALL_READY.set()
+
+
+def _recover_stuck_iq_connection():
+    """Reconecta IQ Option en un hilo separado tras una consulta de velas colgada."""
+    global IQ_RECONNECT_RUNNING
+    try:
+        logging.error("RECUPERACION_IQ | consulta de velas estancada; reconectando sesión PRACTICE.")
+        connect()
+    except Exception:
+        logging.exception("RECUPERACION_IQ | fallo inesperado durante reconexión.")
+    finally:
+        with CANDLE_CALL_LOCK:
+            IQ_RECONNECT_RUNNING = False
 
 
 def get_df(par, server_time):
-    """Descarga 120 velas M1 con espera limitada y conserva solo velas cerradas."""
-    global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR, CANDLE_CALL_STARTED
+    """Descarga 120 velas M1; invalida consultas colgadas y recupera la sesión."""
+    global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR
+    global CANDLE_CALL_STARTED, CANDLE_CALL_GENERATION, IQ_RECONNECT_RUNNING
     with CANDLE_CALL_LOCK:
         if CANDLE_CALL_BUSY:
             elapsed = time.monotonic() - CANDLE_CALL_STARTED
-            logging.warning(
-                "%s: consulta de velas anterior sigue bloqueada (%.1fs); se omite este par.",
-                par, elapsed
-            )
+            if elapsed >= CANDLE_STALE_RECOVERY_SECONDS and not IQ_RECONNECT_RUNNING:
+                CANDLE_CALL_GENERATION += 1
+                CANDLE_CALL_BUSY = False
+                CANDLE_CALL_RESULT = None
+                CANDLE_CALL_ERROR = None
+                CANDLE_CALL_READY.set()
+                IQ_RECONNECT_RUNNING = True
+                logging.error(
+                    "CANDLE_STALE_RECOVERY | par=%s | bloqueo=%.1fs | nueva_sesion=PRACTICE",
+                    par, elapsed
+                )
+                threading.Thread(
+                    target=_recover_stuck_iq_connection,
+                    name="iq-stale-reconnect",
+                    daemon=True,
+                ).start()
+            else:
+                logging.warning(
+                    "%s: consulta de velas en curso (%.1fs); se omite hasta recuperar IQ.",
+                    par, elapsed
+                )
             return pd.DataFrame()
+        if IQ_RECONNECT_RUNNING or iq is None:
+            logging.warning("%s: sesión IQ en recuperación; se omite esta lectura.", par)
+            return pd.DataFrame()
+        api_instance = iq
+        CANDLE_CALL_GENERATION += 1
+        generation = CANDLE_CALL_GENERATION
         CANDLE_CALL_BUSY = True
         CANDLE_CALL_RESULT = None
         CANDLE_CALL_ERROR = None
@@ -1214,14 +1255,14 @@ def get_df(par, server_time):
         CANDLE_CALL_READY.clear()
         threading.Thread(
             target=_candle_fetch_worker,
-            args=(par, server_time),
+            args=(par, server_time, generation, api_instance),
             name=f"candles-{par}",
             daemon=True,
         ).start()
 
     if not CANDLE_CALL_READY.wait(CANDLE_CALL_TIMEOUT_SECONDS):
         logging.error(
-            "%s: TIMEOUT descargando velas M1 después de %ss; el ciclo sigue sin bloquearse.",
+            "%s: TIMEOUT descargando velas M1 después de %ss; se conserva la sesión para recuperación controlada.",
             par, CANDLE_CALL_TIMEOUT_SECONDS
         )
         return pd.DataFrame()
@@ -1458,31 +1499,33 @@ def get_all_available_pairs():
         for x in opened
         if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     }
-    # Intersección estricta: aunque haya otros OTC abiertos, se ignoran.
-    normalized = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized]
-
     supported = get_supported_const_pairs()
     if supported is None:
         logging.error("No se pudo verificar el catálogo ACTIVES; se bloquea la selección de pares.")
         PARES = []
         return []
 
-    compatible = [pair for pair in normalized if pair in supported]
-    unsupported = [pair for pair in normalized if pair not in supported]
+    # Prioriza pares conocidos y completa con otros OTC TURBO abiertos
+    # compatibles con la versión instalada de iqoptionapi.
+    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized and pair in supported]
+    additional_open = sorted(pair for pair in opened_normalized if pair in supported and pair not in PARES_PREFERIDOS)
+    compatible = preferred_open + additional_open
+    unsupported = sorted(pair for pair in opened_normalized if pair not in supported)
     if unsupported:
-        logging.warning(
-            "OTC TURBO descartados: %s activos abiertos no existen en ACTIVES de iqoptionapi: %s",
-            len(unsupported), unsupported
+        logging.info(
+            "OTC TURBO no compatibles con iqoptionapi: %s | ejemplos=%s",
+            len(unsupported), unsupported[:12]
         )
 
-    total_turbo = len(normalized)
+    total_turbo = len(opened_normalized)
     total_compatibles = len(compatible)
     pares_seleccionados = compatible[:MAX_PARES] if MAX_PARES > 0 else compatible
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO OTC UTILIZABLE | TURBO_abiertos=%s | reconocidos_por_api=%s | "
-        "lista_fija=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
-        total_turbo, total_compatibles, PARES_PREFERIDOS, MAX_PARES, len(pares_seleccionados), pares_seleccionados
+        "UNIVERSO OTC DINÁMICO | TURBO_abiertos=%s | compatibles=%s | "
+        "preferidos=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
+        total_turbo, total_compatibles, len(preferred_open), MAX_PARES,
+        len(pares_seleccionados), pares_seleccionados
     )
     if not pares_seleccionados:
         logging.error("No hay pares OTC que estén abiertos en TURBO y reconocidos por iqoptionapi.")
