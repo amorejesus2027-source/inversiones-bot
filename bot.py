@@ -67,7 +67,7 @@ if _env_amount is not None:
         if float(_env_amount) != BASE_AMOUNT:
             logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 1200 USD.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 500.")
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 1200 USD.")
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -80,20 +80,20 @@ ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca e
 # Cada activo debe estar abierto en TURBO y reconocido por la versión instalada de iqoptionapi.
 # Los activos no disponibles se omiten automáticamente; no se sustituyen por símbolos inventados.
 PARES_PREFERIDOS = [
-    "USDZAR-OTC",
-    "USDSGD-OTC",
-    "USDCHF-OTC",
-    "AUDCAD-OTC",
-    "EURGBP-OTC",
-    "EURUSD-OTC",
-    "GBPUSD-OTC",
-    "USDJPY-OTC",
-    "USDCAD-OTC",
-    "AUDUSD-OTC",
-    "NZDUSD-OTC",
-    "XAUUSD-OTC",
+    "USDZAR",
+    "USDSGD",
+    "USDNZD",
+    "NZDUSD",
+    "GBPCAD",
+    "GBPNZD",
+    "EURNZD",
+    "GBPAUD",
+    "EURUSD",
+    "EURCHF",
+    "EURJPY",
+    "EURTHB",
 ]
-MAX_PARES = 12  # Analiza y habilita ejecución en los 12 pares OTC autorizados.
+MAX_PARES = 12  # Analiza y habilita ejecución solo en los 12 pares normales solicitados.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1424,17 +1424,17 @@ def _fallback_turbo_open_time():
 
 
 def get_open_turbo_assets(server_minute=None):
-    """Devuelve OTC TURBO abiertos; None indica que no pudieron verificarse."""
+    """Devuelve activos TURBO abiertos; None indica que no pudieron verificarse."""
     errors = []
     try:
         if hasattr(iq, "get_all_init_v2"):
-            logging.info("Consultando catálogo OTC TURBO mediante init_v2...")
+            logging.info("Consultando catálogo TURBO mediante init_v2...")
             payload = _get_init_v2_with_timeout()
             parsed = _parse_turbo_init_payload(payload) if payload is not None else set()
             if parsed:
                 logging.info("Activos TURBO init_v2 identificados: %s", sorted(parsed))
                 return parsed
-            errors.append("init_v2 sin símbolos TURBO OTC reconocibles")
+            errors.append("init_v2 sin símbolos TURBO reconocibles")
         else:
             errors.append("iqoptionapi no ofrece get_all_init_v2()")
     except Exception as exc:
@@ -1447,7 +1447,7 @@ def get_open_turbo_assets(server_minute=None):
         if parsed:
             logging.info("Activos TURBO confirmados por fallback: %s", sorted(parsed))
             return parsed
-        errors.append("fallback turbo sin pares OTC abiertos")
+        errors.append("fallback turbo sin pares normales abiertos")
     except Exception as exc:
         errors.append(f"fallback: {exc}")
         logging.exception("Falló el fallback de disponibilidad TURBO.")
@@ -1457,7 +1457,7 @@ def get_open_turbo_assets(server_minute=None):
 
 
 def get_supported_const_pairs():
-    """Obtiene los símbolos que la constante ACTIVES de iqoptionapi reconoce.
+    """Obtiene todos los símbolos que la constante ACTIVES de iqoptionapi reconoce.
 
     get_all_init_v2 puede listar activos nuevos que la biblioteca instalada aún
     no conoce. get_candles() falla con "Asset ... not found on consts" para esos
@@ -1478,7 +1478,7 @@ def get_supported_const_pairs():
         for name in actives_map.keys():
             if isinstance(name, str):
                 normalized = name.strip().upper().removeprefix("FRONT.")
-                if normalized.endswith("-OTC"):
+                if normalized:
                     supported.add(normalized)
         return supported
     except Exception:
@@ -1487,7 +1487,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Devuelve pares OTC TURBO abiertos y reconocidos por iqoptionapi."""
+    """Devuelve pares normales TURBO abiertos y reconocidos por iqoptionapi."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -1498,7 +1498,7 @@ def get_all_available_pairs():
     opened_normalized = {
         str(x).strip().upper().removeprefix("FRONT.")
         for x in opened
-        if str(x).strip() and str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
+        if str(x).strip() and not str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
     }
     supported = get_supported_const_pairs()
     if supported is None:
@@ -1506,15 +1506,14 @@ def get_all_available_pairs():
         PARES = []
         return []
 
-    # Prioriza pares conocidos y completa con otros OTC TURBO abiertos
-    # compatibles con la versión instalada de iqoptionapi.
+    # Universo cerrado: solo los pares normales pedidos, sin OTC ni sustituciones.
     preferred_open = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized and pair in supported]
-    additional_open = sorted(pair for pair in opened_normalized if pair in supported and pair not in PARES_PREFERIDOS)
+    additional_open = []
     compatible = preferred_open + additional_open
     unsupported = sorted(pair for pair in opened_normalized if pair not in supported)
     if unsupported:
         logging.info(
-            "OTC TURBO no compatibles con iqoptionapi: %s | ejemplos=%s",
+            "Pares normales TURBO no compatibles con iqoptionapi: %s | ejemplos=%s",
             len(unsupported), unsupported[:12]
         )
 
@@ -1523,13 +1522,13 @@ def get_all_available_pairs():
     pares_seleccionados = compatible[:MAX_PARES] if MAX_PARES > 0 else compatible
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO OTC DINÁMICO | TURBO_abiertos=%s | compatibles=%s | "
+        "UNIVERSO FOREX NORMAL | TURBO_abiertos=%s | compatibles=%s | "
         "preferidos=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
         total_turbo, total_compatibles, len(preferred_open), MAX_PARES,
         len(pares_seleccionados), pares_seleccionados
     )
     if not pares_seleccionados:
-        logging.error("No hay pares OTC que estén abiertos en TURBO y reconocidos por iqoptionapi.")
+        logging.error("Ninguno de los 12 pares normales solicitados está abierto en TURBO y reconocido por iqoptionapi.")
     return pares_seleccionados
 
 
