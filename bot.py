@@ -316,7 +316,12 @@ def _local_pending_count():
                 "SELECT COUNT(*) FROM worker_trades WHERE status='accepted' AND expires_at > ?",
                 (now,),
             ).fetchone()
-        return max(memory_pending, int(row[0] or 0))
+        pending = max(memory_pending, int(row[0] or 0))
+        logging.info(
+            "ESTADO_OPERACIONES | pendientes=%s | espera_expiracion_restante=%ss",
+            pending, max(0, int(LOCAL_PENDING_UNTIL - time.monotonic()))
+        )
+        return pending
     except Exception:
         logging.exception("No se pudo verificar la cola local de operaciones.")
         return memory_pending if memory_pending else None
@@ -422,12 +427,14 @@ def save_trade(
     now = time.time()
     if accepted:
         # Fallback en memoria: protege incluso si SQLite falla después de aceptar IQ Option.
-        LOCAL_PENDING_UNTIL = max(LOCAL_PENDING_UNTIL, time.monotonic() + EXPIRATION * 60 + 20)
+        LOCAL_PENDING_UNTIL = max(LOCAL_PENDING_UNTIL, time.monotonic() + EXPIRATION * 60)
         LAST_ORDER_AT = now
     if local_conn is None:
         logging.critical("LEDGER LOCAL AUSENTE | orden aceptada=%s | se conserva freno en memoria.", accepted)
         return False
-    expiry = now + EXPIRATION * 60 + 20 if accepted else now
+    # La expiración real de IQ Option es de 60 s; no añadir 20 s extra,
+    # porque el ciclo siguiente empieza justo después del vencimiento M1.
+    expiry = now + EXPIRATION * 60 if accepted else now
     try:
         with LOCAL_DB_LOCK:
             local_conn.execute(
@@ -1605,7 +1612,7 @@ def risk_guard():
     if local_conn is None:
         return False, "El ledger SQLite del Worker no está disponible."
     # Tras reinicio se deja completar la expiración máxima antes de habilitar entradas.
-    if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60 + 20:
+    if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60:
         return False, "Periodo de seguridad tras arranque: esperando completar una expiración M1."
     pending = _local_pending_count()
     if pending is None:
@@ -1648,8 +1655,8 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo):
 
     if estado:
         logging.info(
-            "OPERACIÓN ACEPTADA | %s | %s | ID=%s",
-            direccion.upper(), par, id_op
+            "OPERACIÓN ACEPTADA | %s | %s | ID=%s | importe=%.2f | expiración=%ss | cuenta=PRACTICE",
+            direccion.upper(), par, id_op, BASE_AMOUNT, EXPIRATION * 60
         )
         save_trade(id_op, par, signal_direction, direccion, fuerza, tipo, True)
         tg(
