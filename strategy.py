@@ -740,6 +740,44 @@ def _analyze(df, config=None):
             _call_upper_wick_rejection_guard(candidate, details, market, config)
         )
 
+        # Penalización gradual para rupturas marginales sin confirmación M5.
+        # Evita que una ruptura mínima junto a una zona técnica mantenga un score
+        # excesivamente alto cuando M5 todavía no acompaña. No bloquea por sí sola.
+        breakout_quality_penalty = 0.0
+        breakout_clearance_ranges = None
+        breakout_quality_reason = ""
+        side = str(candidate.get("direction", "")).lower()
+        breakout_key = "breakout_up" if side == "call" else "breakout_down"
+        if bool(market.get(breakout_key)):
+            typical_breakout_range = float(details.get("typical_recent_range") or 0.0)
+            breakout_level = market.get("recent_20_high" if side == "call" else "recent_20_low")
+            if typical_breakout_range > 0 and breakout_level is not None:
+                clearance = (
+                    (last["close"] - float(breakout_level)) if side == "call"
+                    else (float(breakout_level) - last["close"])
+                ) / typical_breakout_range
+                breakout_clearance_ranges = round(clearance, 3)
+                min_clearance = max(0.05, min(1.0, float(config.get("breakout_min_clearance_ranges", 0.25))))
+                expected_m5 = "ALCISTA" if side == "call" else "BAJISTA"
+                m5_direction = str(
+                    market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))
+                ).upper()
+                if clearance < min_clearance and m5_direction != expected_m5:
+                    m5_opposes = m5_direction in {"ALCISTA", "BAJISTA"}
+                    base_penalty = 5.0 if m5_opposes else 4.0
+                    directional_rsi = rsi if side == "call" else 100.0 - rsi
+                    rsi_start = float(config.get("breakout_quality_rsi_start", 65.0))
+                    rsi_factor = max(0.0, min(1.0, float(config.get("breakout_quality_rsi_factor", 0.30))))
+                    max_penalty = max(0.0, min(12.0, float(config.get("breakout_quality_penalty_max", 8.0))))
+                    breakout_quality_penalty = min(
+                        max_penalty, base_penalty + max(0.0, directional_rsi - rsi_start) * rsi_factor
+                    )
+                    breakout_quality_reason = (
+                        f"Ruptura {side.upper()} marginal: avance de {clearance:.3f} rangos típicos "
+                        f"(< {min_clearance:.2f}) y M5 {m5_direction}; "
+                        f"penalización gradual {breakout_quality_penalty:.1f} puntos."
+                    )
+
         # No se descartan familias completas de estrategia. Rechazos,
         # barridos y rupturas se evalúan con sus propios criterios y los demás
         # guards de riesgo siguen aplicándose a las continuaciones.
@@ -780,6 +818,7 @@ def _analyze(df, config=None):
             + rsi_extension_penalty
             + lower_wick_penalty
             + upper_wick_penalty
+            + breakout_quality_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
@@ -797,6 +836,9 @@ def _analyze(df, config=None):
         candidate["call_upper_wick_confirmation"] = bool(upper_wick_confirmed)
         candidate["call_upper_wick_guard_blocked"] = bool(upper_wick_blocked)
         candidate["call_upper_wick_guard_reason"] = upper_wick_reason
+        candidate["breakout_quality_penalty"] = round(breakout_quality_penalty, 2)
+        candidate["breakout_clearance_ranges"] = breakout_clearance_ranges
+        candidate["breakout_quality_reason"] = breakout_quality_reason
         candidate["blocked_by_guard"] = bool(blocked_by_guard)
         candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
@@ -836,6 +878,9 @@ def _analyze(df, config=None):
         "call_upper_wick_confirmation": best_diag.get("call_upper_wick_confirmation", False),
         "call_upper_wick_guard_blocked": best_diag.get("call_upper_wick_guard_blocked", False),
         "call_upper_wick_guard_reason": best_diag.get("call_upper_wick_guard_reason", ""),
+        "breakout_quality_penalty": best_diag.get("breakout_quality_penalty", 0.0),
+        "breakout_clearance_ranges": best_diag.get("breakout_clearance_ranges"),
+        "breakout_quality_reason": best_diag.get("breakout_quality_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
@@ -881,6 +926,8 @@ def _analyze(df, config=None):
 
     result["signal"] = (best["direction"], best["score"], f"ADAPTATIVA | {best['logic']}")
     result["reasons"].append(best["reason"])
+    if best.get("breakout_quality_reason"):
+        result["reasons"].append(best["breakout_quality_reason"])
     return result
 
 
