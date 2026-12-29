@@ -609,6 +609,70 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
 
+
+def _directional_confirmation_diagnostics(candidate, market):
+    """Clasifica la confirmación direccional sin modificar score ni elegibilidad."""
+    side = str(candidate.get("direction", "")).lower()
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    opposite = "BAJISTA" if side == "call" else "ALCISTA"
+    confirming, opposing, neutral = [], [], []
+
+    ema = str(market.get("ema_alignment", "NEUTRAL")).upper()
+    if ema == expected:
+        confirming.append("EMA")
+    elif ema == opposite:
+        opposing.append("EMA")
+    else:
+        neutral.append("EMA")
+
+    for key, label in (("m5_synthetic", "M5"), ("m15_synthetic", "M15")):
+        direction = str(market.get(key, {}).get("direction", "NEUTRAL")).upper()
+        if direction == expected:
+            confirming.append(label)
+        elif direction == opposite:
+            opposing.append(label)
+        else:
+            neutral.append(label)
+
+    macd = float(market.get("macd_12_26", 0.0) or 0.0)
+    if (side == "call" and macd > 0) or (side == "put" and macd < 0):
+        confirming.append("MACD")
+    elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
+        opposing.append("MACD")
+    else:
+        neutral.append("MACD")
+
+    rsi = float(market.get("rsi_14", 50.0) or 50.0)
+    directional_rsi = rsi if side == "call" else 100.0 - rsi
+    rsi_extended = directional_rsi >= 70.0
+    if len(confirming) >= 3 and not opposing:
+        status = "CONFIRMADA"
+    elif len(confirming) >= 2 and len(opposing) <= 1:
+        status = "PARCIAL"
+    else:
+        status = "SIN_CONFIRMACION"
+
+    reasons = []
+    if confirming:
+        reasons.append("A favor: " + ", ".join(confirming))
+    if opposing:
+        reasons.append("En contra: " + ", ".join(opposing))
+    if neutral:
+        reasons.append("Neutrales: " + ", ".join(neutral))
+    if rsi_extended:
+        reasons.append(f"RSI direccional extendido ({directional_rsi:.1f})")
+
+    return {
+        "directional_confirmation_status": status,
+        "directional_confirming_factors": confirming,
+        "directional_opposing_factors": opposing,
+        "directional_neutral_factors": neutral,
+        "directional_rsi": round(directional_rsi, 2),
+        "directional_rsi_extended": bool(rsi_extended),
+        "directional_confirmation_reason": "; ".join(reasons),
+    }
+
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
@@ -678,6 +742,7 @@ def _analyze(df, config=None):
     # como extensión, no como señal de giro por sí solo.
     market = result.get("market_report", {})
     for candidate in candidates:
+        candidate.update(_directional_confirmation_diagnostics(candidate, market))
         side = candidate["direction"]
         expected = "ALCISTA" if side == "call" else "BAJISTA"
         adjustment = 0.0
@@ -953,6 +1018,13 @@ def _analyze(df, config=None):
         "price_extension_distance_atr": best_diag.get("price_extension_distance_atr", 0.0),
         "price_extension_rsi": best_diag.get("price_extension_rsi", 50.0),
         "price_extension_guard_reason": best_diag.get("price_extension_guard_reason", ""),
+        "directional_confirmation_status": best_diag.get("directional_confirmation_status", "SIN_CONFIRMACION"),
+        "directional_confirming_factors": best_diag.get("directional_confirming_factors", []),
+        "directional_opposing_factors": best_diag.get("directional_opposing_factors", []),
+        "directional_neutral_factors": best_diag.get("directional_neutral_factors", []),
+        "directional_rsi": best_diag.get("directional_rsi", 50.0),
+        "directional_rsi_extended": best_diag.get("directional_rsi_extended", False),
+        "directional_confirmation_reason": best_diag.get("directional_confirmation_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
