@@ -392,6 +392,49 @@ def _continuation_extension_guard(candidate, details, market, config):
     return False, ""
 
 
+def _price_extension_guard(candidate, details, market, config):
+    """Bloquea continuaciones/rupturas con recorrido ya extendido frente a EMA21 y ATR."""
+    enabled = config.get("price_extension_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    logic = str(candidate.get("logic", "")).upper()
+    if not enabled or not (_is_continuation_logic(candidate) or logic.startswith("RUPTURA")):
+        return False, "", 0.0, 50.0
+
+    side = str(candidate.get("direction", "")).lower()
+    try:
+        close = float(market.get("last_candle", {}).get("close"))
+        ema21 = float(market.get("ema_21"))
+        atr = float(market.get("atr_14"))
+        rsi = float(market.get("rsi_14", 50.0) or 50.0)
+    except (TypeError, ValueError):
+        return False, "", 0.0, 50.0
+    if atr <= 0:
+        return False, "", 0.0, rsi
+
+    directional_distance = (close - ema21) / atr if side == "call" else (ema21 - close) / atr
+    directional_rsi = rsi if side == "call" else 100.0 - rsi
+    last_three = market.get("last_3_directions") or []
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    aligned_count = sum(str(value).upper() == expected for value in last_three[-3:])
+
+    rsi_threshold = float(config.get("price_extension_rsi_threshold", 68.0))
+    distance_threshold = max(0.5, min(3.0, float(config.get("price_extension_atr_threshold", 1.25))))
+    extreme_distance = max(distance_threshold, min(4.0, float(config.get("price_extension_extreme_atr", 1.60))))
+    blocked = (
+        (directional_distance >= distance_threshold and directional_rsi >= rsi_threshold)
+        or (directional_distance >= extreme_distance and aligned_count >= 2)
+    )
+    reason = ""
+    if blocked:
+        reason = (
+            f"{side.upper()} bloqueada por extensión de precio: distancia direccional "
+            f"{directional_distance:.2f} ATR desde EMA21, RSI direccional "
+            f"{directional_rsi:.1f}, velas alineadas {aligned_count}/3."
+        )
+    return blocked, reason, round(directional_distance, 3), round(directional_rsi, 2)
+
+
 def _breakout_exhaustion_guard(candidate, details, market, config):
     """Evita perseguir una ruptura ya extendida; solo afecta a continuaciones/rupturas."""
     logic = str(candidate.get("logic", "")).upper()
@@ -566,6 +609,92 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
 
+
+def _directional_confirmation_diagnostics(candidate, market, config=None):
+    """Clasifica confirmación y extensión sin modificar score ni elegibilidad."""
+    config = config or {}
+    side = str(candidate.get("direction", "")).lower()
+    expected = "ALCISTA" if side == "call" else "BAJISTA"
+    opposite = "BAJISTA" if side == "call" else "ALCISTA"
+    confirming, opposing, neutral = [], [], []
+
+    ema = str(market.get("ema_alignment", "NEUTRAL")).upper()
+    if ema == expected:
+        confirming.append("EMA")
+    elif ema == opposite:
+        opposing.append("EMA")
+    else:
+        neutral.append("EMA")
+
+    for key, label in (("m5_synthetic", "M5"), ("m15_synthetic", "M15")):
+        direction = str(market.get(key, {}).get("direction", "NEUTRAL")).upper()
+        if direction == expected:
+            confirming.append(label)
+        elif direction == opposite:
+            opposing.append(label)
+        else:
+            neutral.append(label)
+
+    macd = float(market.get("macd_12_26", 0.0) or 0.0)
+    if (side == "call" and macd > 0) or (side == "put" and macd < 0):
+        confirming.append("MACD")
+    elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
+        opposing.append("MACD")
+    else:
+        neutral.append("MACD")
+
+    rsi = float(market.get("rsi_14", 50.0) or 50.0)
+    directional_rsi = rsi if side == "call" else 100.0 - rsi
+    rsi_extended = directional_rsi >= 70.0
+    try:
+        close = float(market.get("last_candle", {}).get("close"))
+        ema21 = float(market.get("ema_21"))
+        atr = float(market.get("atr_14"))
+        extension_threshold = max(
+            0.5, min(3.0, float(config.get("price_extension_atr_threshold", 1.25)))
+        )
+        distance_atr = (
+            (close - ema21) / atr if side == "call" else (ema21 - close) / atr
+        ) if atr > 0 else 0.0
+    except (TypeError, ValueError):
+        distance_atr = 0.0
+        extension_threshold = 1.25
+    price_extended = distance_atr >= extension_threshold
+    if len(confirming) >= 3 and not opposing:
+        status = "CONFIRMADA"
+    elif len(confirming) >= 2 and len(opposing) <= 1:
+        status = "PARCIAL"
+    else:
+        status = "SIN_CONFIRMACION"
+
+    reasons = []
+    if confirming:
+        reasons.append("A favor: " + ", ".join(confirming))
+    if opposing:
+        reasons.append("En contra: " + ", ".join(opposing))
+    if neutral:
+        reasons.append("Neutrales: " + ", ".join(neutral))
+    if rsi_extended:
+        reasons.append(f"RSI direccional extendido ({directional_rsi:.1f})")
+    if price_extended:
+        reasons.append(
+            f"Precio extendido {distance_atr:.2f} ATR desde EMA21 "
+            f"(umbral diagnóstico {extension_threshold:.2f} ATR)"
+        )
+
+    return {
+        "directional_confirmation_status": status,
+        "directional_confirming_factors": confirming,
+        "directional_opposing_factors": opposing,
+        "directional_neutral_factors": neutral,
+        "directional_rsi": round(directional_rsi, 2),
+        "directional_rsi_extended": bool(rsi_extended),
+        "directional_price_distance_atr": round(distance_atr, 3),
+        "directional_price_extended": bool(price_extended),
+        "directional_confirmation_reason": "; ".join(reasons),
+    }
+
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
@@ -635,6 +764,7 @@ def _analyze(df, config=None):
     # como extensión, no como señal de giro por sí solo.
     market = result.get("market_report", {})
     for candidate in candidates:
+        candidate.update(_directional_confirmation_diagnostics(candidate, market, config))
         side = candidate["direction"]
         expected = "ALCISTA" if side == "call" else "BAJISTA"
         adjustment = 0.0
@@ -739,6 +869,61 @@ def _analyze(df, config=None):
         upper_wick_blocked, upper_wick_reason, upper_wick_penalty, upper_wick_pct, upper_wick_confirmed = (
             _call_upper_wick_rejection_guard(candidate, details, market, config)
         )
+        price_extension_blocked, price_extension_reason, price_extension_atr, price_extension_rsi = (
+            _price_extension_guard(candidate, details, market, config)
+        )
+
+        # Penalización gradual para rupturas marginales sin confirmación M5.
+        # Evita que una ruptura mínima junto a una zona técnica mantenga un score
+        # excesivamente alto cuando M5 todavía no acompaña. No bloquea por sí sola.
+        breakout_quality_penalty = 0.0
+        breakout_clearance_ranges = None
+        breakout_quality_reason = ""
+        breakout_quality_blocked = False
+        side = str(candidate.get("direction", "")).lower()
+        breakout_key = "breakout_up" if side == "call" else "breakout_down"
+        if bool(market.get(breakout_key)):
+            typical_breakout_range = float(details.get("typical_recent_range") or 0.0)
+            breakout_level = market.get("recent_20_high" if side == "call" else "recent_20_low")
+            if typical_breakout_range > 0 and breakout_level is not None:
+                clearance = (
+                    (last["close"] - float(breakout_level)) if side == "call"
+                    else (float(breakout_level) - last["close"])
+                ) / typical_breakout_range
+                breakout_clearance_ranges = round(clearance, 3)
+                min_clearance = max(0.05, min(1.0, float(config.get("breakout_min_clearance_ranges", 0.25))))
+                expected_m5 = "ALCISTA" if side == "call" else "BAJISTA"
+                m5_direction = str(
+                    market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))
+                ).upper()
+                if clearance < min_clearance and m5_direction != expected_m5:
+                    m5_opposes = m5_direction in {"ALCISTA", "BAJISTA"}
+                    base_penalty = 5.0 if m5_opposes else 4.0
+                    directional_rsi = rsi if side == "call" else 100.0 - rsi
+                    rsi_start = float(config.get("breakout_quality_rsi_start", 65.0))
+                    rsi_factor = max(0.0, min(1.0, float(config.get("breakout_quality_rsi_factor", 0.30))))
+                    max_penalty = max(0.0, min(12.0, float(config.get("breakout_quality_penalty_max", 8.0))))
+                    breakout_quality_penalty = min(
+                        max_penalty, base_penalty + max(0.0, directional_rsi - rsi_start) * rsi_factor
+                    )
+                    near_breakout_zone = bool(
+                        details.get("near_resistance" if side == "call" else "near_support", False)
+                    )
+                    block_rsi = float(config.get("breakout_quality_block_rsi", 65.0))
+                    if near_breakout_zone and directional_rsi >= block_rsi:
+                        breakout_quality_blocked = True
+                        breakout_quality_reason = (
+                            f"Ruptura {side.upper()} marginal bloqueada: avance de {clearance:.3f} "
+                            f"rangos típicos (< {min_clearance:.2f}), zona técnica cercana, "
+                            f"M5 {m5_direction} y RSI direccional {directional_rsi:.1f} "
+                            f">= {block_rsi:.1f}."
+                        )
+                    else:
+                        breakout_quality_reason = (
+                            f"Ruptura {side.upper()} marginal: avance de {clearance:.3f} rangos típicos "
+                            f"(< {min_clearance:.2f}) y M5 {m5_direction}; "
+                            f"penalización gradual {breakout_quality_penalty:.1f} puntos."
+                        )
 
         # No se descartan familias completas de estrategia. Rechazos,
         # barridos y rupturas se evalúan con sus propios criterios y los demás
@@ -760,10 +945,12 @@ def _analyze(df, config=None):
         blocked_by_guard = (
             continuation_blocked or extension_blocked or alignment_blocked
             or room_blocked or breakout_blocked or lower_wick_blocked or upper_wick_blocked
+            or breakout_quality_blocked or price_extension_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or alignment_reason
             or room_reason or breakout_reason or lower_wick_reason or upper_wick_reason
+            or breakout_quality_reason or price_extension_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -780,6 +967,7 @@ def _analyze(df, config=None):
             + rsi_extension_penalty
             + lower_wick_penalty
             + upper_wick_penalty
+            + breakout_quality_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
@@ -797,6 +985,14 @@ def _analyze(df, config=None):
         candidate["call_upper_wick_confirmation"] = bool(upper_wick_confirmed)
         candidate["call_upper_wick_guard_blocked"] = bool(upper_wick_blocked)
         candidate["call_upper_wick_guard_reason"] = upper_wick_reason
+        candidate["breakout_quality_penalty"] = round(breakout_quality_penalty, 2)
+        candidate["breakout_clearance_ranges"] = breakout_clearance_ranges
+        candidate["breakout_quality_reason"] = breakout_quality_reason
+        candidate["breakout_quality_guard_blocked"] = bool(breakout_quality_blocked)
+        candidate["price_extension_guard_blocked"] = bool(price_extension_blocked)
+        candidate["price_extension_distance_atr"] = price_extension_atr
+        candidate["price_extension_rsi"] = price_extension_rsi
+        candidate["price_extension_guard_reason"] = price_extension_reason
         candidate["blocked_by_guard"] = bool(blocked_by_guard)
         candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
@@ -836,6 +1032,23 @@ def _analyze(df, config=None):
         "call_upper_wick_confirmation": best_diag.get("call_upper_wick_confirmation", False),
         "call_upper_wick_guard_blocked": best_diag.get("call_upper_wick_guard_blocked", False),
         "call_upper_wick_guard_reason": best_diag.get("call_upper_wick_guard_reason", ""),
+        "breakout_quality_penalty": best_diag.get("breakout_quality_penalty", 0.0),
+        "breakout_clearance_ranges": best_diag.get("breakout_clearance_ranges"),
+        "breakout_quality_reason": best_diag.get("breakout_quality_reason", ""),
+        "breakout_quality_guard_blocked": best_diag.get("breakout_quality_guard_blocked", False),
+        "price_extension_guard_blocked": best_diag.get("price_extension_guard_blocked", False),
+        "price_extension_distance_atr": best_diag.get("price_extension_distance_atr", 0.0),
+        "price_extension_rsi": best_diag.get("price_extension_rsi", 50.0),
+        "price_extension_guard_reason": best_diag.get("price_extension_guard_reason", ""),
+        "directional_confirmation_status": best_diag.get("directional_confirmation_status", "SIN_CONFIRMACION"),
+        "directional_confirming_factors": best_diag.get("directional_confirming_factors", []),
+        "directional_opposing_factors": best_diag.get("directional_opposing_factors", []),
+        "directional_neutral_factors": best_diag.get("directional_neutral_factors", []),
+        "directional_rsi": best_diag.get("directional_rsi", 50.0),
+        "directional_rsi_extended": best_diag.get("directional_rsi_extended", False),
+        "directional_price_distance_atr": best_diag.get("directional_price_distance_atr", 0.0),
+        "directional_price_extended": best_diag.get("directional_price_extended", False),
+        "directional_confirmation_reason": best_diag.get("directional_confirmation_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
@@ -881,6 +1094,8 @@ def _analyze(df, config=None):
 
     result["signal"] = (best["direction"], best["score"], f"ADAPTATIVA | {best['logic']}")
     result["reasons"].append(best["reason"])
+    if best.get("breakout_quality_reason"):
+        result["reasons"].append(best["breakout_quality_reason"])
     return result
 
 

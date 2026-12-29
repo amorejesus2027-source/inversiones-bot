@@ -71,9 +71,9 @@ if _env_amount is not None:
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
-ENTRY_END = 2
-ANALYSIS_START = 5  # Deja margen para que venza la operación M1 anterior antes del siguiente ciclo.
-ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
+ENTRY_END = 5  # Ventana objetivo: enviar la orden dentro de los primeros cinco segundos de la vela.
+ANALYSIS_START = 0  # Iniciar el análisis al abrir el minuto, sin esperar cinco segundos.
+ENTRY_DEADLINE = ENTRY_END  # No perseguir señales cuando ya pasó la ventana inicial.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Lista cerrada solicitada: no se permite analizar ni sustituir por otros activos.
@@ -1658,7 +1658,24 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         tg(f"🛑 ORDEN BLOQUEADA POR PROTECCIÓN DE RIESGO\nPar: {par}\nDirección analizada: {direccion.upper()}\nMotivo: {risk_reason}")
         return False
 
+    # Revalidar justo antes de enviar: análisis y freno de riesgo pueden consumir
+    # la ventana inicial de la vela. Si se vence, se omite en lugar de entrar tarde.
+    entry_second = time.time() % 60.0
+    if entry_second < ENTRY_START or entry_second > ENTRY_DEADLINE:
+        logging.warning(
+            "ENTRY_WINDOW_MISSED | par=%s | dirección=%s | segundo_entrada=%.3f | "
+            "ventana_permitida=%s-%ss | orden_no_enviada=true",
+            par, direccion.upper(), entry_second, ENTRY_START, ENTRY_DEADLINE
+        )
+        return False
+
     try:
+        logging.info(
+            "ENTRY_SEND | par=%s | dirección=%s | segundo_entrada=%.3f | "
+            "vela_epoch=%s | referencia_cierre_anterior=%s",
+            par, direccion.upper(), entry_second,
+            int(time.time() // 60) * 60, entry_reference_price
+        )
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
         logging.exception("Error enviando orden a IQ Option.")
@@ -1675,8 +1692,8 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
     if estado:
         logging.info(
-            "OPERACIÓN ACEPTADA | %s | %s | ID=%s | importe=%.2f | expiración=%ss | cuenta=PRACTICE",
-            direccion.upper(), par, id_op, BASE_AMOUNT, EXPIRATION * 60
+            "OPERACIÓN ACEPTADA | %s | %s | ID=%s | importe=%.2f | expiración=%ss | segundo_entrada=%.3f | cuenta=PRACTICE",
+            direccion.upper(), par, id_op, BASE_AMOUNT, EXPIRATION * 60, entry_second
         )
         save_trade(
             id_op, par, signal_direction, direccion, fuerza, tipo, True,
