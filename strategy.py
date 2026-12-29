@@ -746,6 +746,7 @@ def _analyze(df, config=None):
         breakout_quality_penalty = 0.0
         breakout_clearance_ranges = None
         breakout_quality_reason = ""
+        breakout_quality_blocked = False
         side = str(candidate.get("direction", "")).lower()
         breakout_key = "breakout_up" if side == "call" else "breakout_down"
         if bool(market.get(breakout_key)):
@@ -772,11 +773,24 @@ def _analyze(df, config=None):
                     breakout_quality_penalty = min(
                         max_penalty, base_penalty + max(0.0, directional_rsi - rsi_start) * rsi_factor
                     )
-                    breakout_quality_reason = (
-                        f"Ruptura {side.upper()} marginal: avance de {clearance:.3f} rangos típicos "
-                        f"(< {min_clearance:.2f}) y M5 {m5_direction}; "
-                        f"penalización gradual {breakout_quality_penalty:.1f} puntos."
+                    near_breakout_zone = bool(
+                        details.get("near_resistance" if side == "call" else "near_support", False)
                     )
+                    block_rsi = float(config.get("breakout_quality_block_rsi", 65.0))
+                    if near_breakout_zone and directional_rsi >= block_rsi:
+                        breakout_quality_blocked = True
+                        breakout_quality_reason = (
+                            f"Ruptura {side.upper()} marginal bloqueada: avance de {clearance:.3f} "
+                            f"rangos típicos (< {min_clearance:.2f}), zona técnica cercana, "
+                            f"M5 {m5_direction} y RSI direccional {directional_rsi:.1f} "
+                            f">= {block_rsi:.1f}."
+                        )
+                    else:
+                        breakout_quality_reason = (
+                            f"Ruptura {side.upper()} marginal: avance de {clearance:.3f} rangos típicos "
+                            f"(< {min_clearance:.2f}) y M5 {m5_direction}; "
+                            f"penalización gradual {breakout_quality_penalty:.1f} puntos."
+                        )
 
         # No se descartan familias completas de estrategia. Rechazos,
         # barridos y rupturas se evalúan con sus propios criterios y los demás
@@ -798,10 +812,12 @@ def _analyze(df, config=None):
         blocked_by_guard = (
             continuation_blocked or extension_blocked or alignment_blocked
             or room_blocked or breakout_blocked or lower_wick_blocked or upper_wick_blocked
+            or breakout_quality_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or alignment_reason
             or room_reason or breakout_reason or lower_wick_reason or upper_wick_reason
+            or breakout_quality_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -839,6 +855,7 @@ def _analyze(df, config=None):
         candidate["breakout_quality_penalty"] = round(breakout_quality_penalty, 2)
         candidate["breakout_clearance_ranges"] = breakout_clearance_ranges
         candidate["breakout_quality_reason"] = breakout_quality_reason
+        candidate["breakout_quality_guard_blocked"] = bool(breakout_quality_blocked)
         candidate["blocked_by_guard"] = bool(blocked_by_guard)
         candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
@@ -881,6 +898,7 @@ def _analyze(df, config=None):
         "breakout_quality_penalty": best_diag.get("breakout_quality_penalty", 0.0),
         "breakout_clearance_ranges": best_diag.get("breakout_clearance_ranges"),
         "breakout_quality_reason": best_diag.get("breakout_quality_reason", ""),
+        "breakout_quality_guard_blocked": best_diag.get("breakout_quality_guard_blocked", False),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
