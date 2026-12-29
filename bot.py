@@ -76,24 +76,11 @@ ANALYSIS_START = 0  # Comienza al abrir el minuto para preparar la señal antes 
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo autorizado: los 12 instrumentos pueden generar señales y órdenes.
-# Cada activo debe estar abierto en TURBO y reconocido por la versión instalada de iqoptionapi.
-# Los activos no disponibles se omiten automáticamente; no se sustituyen por símbolos inventados.
-PARES_PREFERIDOS = [
-    "USDZAR",
-    "USDSGD",
-    "USDNZD",
-    "NZDUSD",
-    "GBPCAD",
-    "GBPNZD",
-    "EURNZD",
-    "GBPAUD",
-    "EURUSD",
-    "EURCHF",
-    "EURJPY",
-    "EURTHB",
-]
-MAX_PARES = 12  # Analiza y habilita ejecución solo en los 12 pares normales solicitados.
+# Universo operativo cerrado: exactamente nueve pares OTC TURBO, nunca Forex normal.
+# Se seleccionan solo símbolos OTC abiertos y reconocidos por el catálogo dinámico de IQ Option.
+OTC_REQUIRED_PAIRS = 9
+PARES_PREFERIDOS = []  # Se conserva el nombre por compatibilidad con módulos antiguos.
+MAX_PARES = OTC_REQUIRED_PAIRS  # No ampliar ni sustituir por pares normales.
 MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -1070,7 +1057,7 @@ def send_daily_statistics(report_date):
 
     lines = [
         f"📈 ESTADÍSTICAS DIARIAS | {report_date.strftime('%d/%m/%Y')}",
-        "Mercado normal · M1 · Cuenta PRACTICE",
+        "Mercado OTC · M1 · Cuenta PRACTICE",
         f"Señales registradas: {total_signals}",
         f"Intentos de orden: {total_attempts}",
         f"Órdenes aceptadas: {total_accepted}",
@@ -1168,6 +1155,41 @@ def connect():
             candidate.change_balance("PRACTICE")
             if not candidate.check_connect():
                 raise ConnectionError("La conexión se perdió al seleccionar PRACTICE.")
+
+            # Actualiza los códigos de activos desde IQ Option: la tabla estática
+            # de algunas versiones de iqoptionapi solo contiene unos pocos OTC.
+            refresh_opcodes = getattr(candidate, "update_ACTIVES_OPCODE", None)
+            if callable(refresh_opcodes):
+                finished = threading.Event()
+                refresh_error = {"value": None}
+                def _refresh_opcodes_worker():
+                    try:
+                        refresh_opcodes()
+                    except Exception as exc:
+                        refresh_error["value"] = exc
+                    finally:
+                        finished.set()
+                threading.Thread(
+                    target=_refresh_opcodes_worker,
+                    name="iq-active-opcodes-refresh",
+                    daemon=True,
+                ).start()
+                if finished.wait(12.0) and refresh_error["value"] is None:
+                    logging.info(
+                        "CATALOGO_ACTIVES_ACTUALIZADO | símbolos_reconocidos=%s",
+                        len(candidate.get_all_ACTIVES_OPCODE() or {})
+                    )
+                else:
+                    logging.error(
+                        "CATALOGO_ACTIVES_NO_CONFIRMADO | timeout_o_error=%s | "
+                        "se bloqueará trading si no hay nueve OTC compatibles.",
+                        refresh_error["value"] or "timeout 12s"
+                    )
+            else:
+                logging.error(
+                    "La versión de iqoptionapi no expone update_ACTIVES_OPCODE; "
+                    "no se asumirán nueve pares OTC compatibles."
+                )
 
             iq = candidate
             logging.info("Conectado a IQ Option en cuenta PRACTICE | intento=%s.", attempt)
@@ -1567,7 +1589,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Devuelve pares Forex normales TURBO abiertos y reconocidos por iqoptionapi."""
+    """Selecciona nueve pares OTC TURBO abiertos y reconocidos por iqoptionapi."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -1575,10 +1597,12 @@ def get_all_available_pairs():
         PARES = []
         return []
 
-    opened_normalized = {
+    opened_otc = {
         str(x).strip().upper().removeprefix("FRONT.")
         for x in opened
-        if str(x).strip() and not str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
+        if str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
+        and len(str(x).strip().upper().removeprefix("FRONT.")[:-4]) == 6
+        and str(x).strip().upper().removeprefix("FRONT.")[:-4].isalpha()
     }
     supported = get_supported_const_pairs()
     if supported is None:
@@ -1586,29 +1610,31 @@ def get_all_available_pairs():
         PARES = []
         return []
 
-    # Universo cerrado: solo los pares normales pedidos, sin OTC ni sustituciones.
-    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in opened_normalized and pair in supported]
-    additional_open = []
-    compatible = preferred_open + additional_open
-    unsupported = sorted(pair for pair in opened_normalized if pair not in supported)
+    compatible = sorted(opened_otc.intersection(supported))
+    unsupported = sorted(opened_otc.difference(supported))
+    logging.info(
+        "UNIVERSO OTC TURBO | abiertos=%s | compatibles_api=%s | no_reconocidos=%s",
+        len(opened_otc), len(compatible), len(unsupported)
+    )
     if unsupported:
-        logging.info(
-            "Pares normales TURBO no compatibles con iqoptionapi: %s | ejemplos=%s",
-            len(unsupported), unsupported[:12]
-        )
+        logging.info("OTC abiertos aún no reconocidos por iqoptionapi: %s", unsupported[:20])
 
-    total_turbo = len(opened_normalized)
-    total_compatibles = len(compatible)
-    pares_seleccionados = compatible[:MAX_PARES] if MAX_PARES > 0 else compatible
+    # Fail closed: no analizar/operar con una cesta parcial ni sustituir OTC por Forex normal.
+    if len(compatible) < OTC_REQUIRED_PAIRS:
+        PARES = []
+        logging.error(
+            "OTC_INSUFICIENTES | requeridos=%s | abiertos=%s | compatibles=%s | "
+            "trading_bloqueado=true | símbolos=%s",
+            OTC_REQUIRED_PAIRS, len(opened_otc), len(compatible), compatible
+        )
+        return []
+
+    pares_seleccionados = compatible[:OTC_REQUIRED_PAIRS]
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO FOREX NORMAL | TURBO_abiertos=%s | compatibles=%s | "
-        "preferidos=%s | limite_analisis=%s | seleccionados=%s | pares=%s",
-        total_turbo, total_compatibles, len(preferred_open), MAX_PARES,
-        len(pares_seleccionados), pares_seleccionados
+        "UNIVERSO OTC CONFIRMADO | requeridos=%s | seleccionados=%s | pares=%s",
+        OTC_REQUIRED_PAIRS, len(pares_seleccionados), pares_seleccionados
     )
-    if not pares_seleccionados:
-        logging.error("Ninguno de los 12 pares normales solicitados está abierto en TURBO y reconocido por iqoptionapi.")
     return pares_seleccionados
 
 
@@ -1835,7 +1861,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
 
 def run():
-    """Analiza los pares Forex normales M1 con reloj sincronizado y tareas auxiliares aisladas."""
+    """Analiza exclusivamente nueve pares OTC M1 con reloj sincronizado."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
@@ -1846,14 +1872,14 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | FOREX NORMAL TURBO | pares seleccionados=%s | máximo %s orden(es) por minuto | "
+        "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
         "motor adaptativo OHLC M1 + M5/M15 | PRACTICE | trading_habilitado=%s | "
         "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s minuto(s) | "
         "aprendizaje histórico=solo lectura no disponible sin PostgreSQL.",
-        len(PARES_PREFERIDOS), MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION
+        OTC_REQUIRED_PAIRS, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION
     )
-    tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: OTC TURBO\n"
-       "Pares permitidos: XAUUSD-OTC, EURGBP-OTC, USDCHF-OTC, AUDCAD-OTC, GOOGLE/MSFT-OTC, USDZAR-OTC y USDSGD-OTC\n"
+    tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: SOLO OTC TURBO\n"
+       "Universo: nueve OTC abiertos y compatibles; si no se confirman los nueve, no se opera.\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
@@ -2076,6 +2102,16 @@ def run():
                     except Exception:
                         logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
                         continue
+
+                # El universo solo queda habilitado si los nueve pares entregaron
+                # al menos 50 velas M1 válidas en este mismo ciclo.
+                if analyzed != len(ordered_pairs) or len(ordered_pairs) != OTC_REQUIRED_PAIRS:
+                    logging.error(
+                        "OTC_PREFLIGHT_INCOMPLETO | requeridos=%s | pares_seleccionados=%s | "
+                        "pares_con_velas_validas=%s | trading_bloqueado=true",
+                        OTC_REQUIRED_PAIRS, len(ordered_pairs), analyzed
+                    )
+                    candidates_to_trade.clear()
 
                 # Se comparan todas las señales del universo antes de elegir una sola.
                 if candidates_to_trade and int(time.time()) // 60 == current_minute:
