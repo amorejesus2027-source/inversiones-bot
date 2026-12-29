@@ -212,14 +212,38 @@ def _evaluate(candles, config):
     if len(breakout_window) >= 15:
         prior_high = max(x["high"] for x in breakout_window)
         prior_low = min(x["low"] for x in breakout_window)
-        if last["close"] > prior_high and last["direction"] > 0 and last["body_ratio"] >= 0.55:
+        # Confirmación de ruptura usando exclusivamente las dos últimas velas M1 cerradas:
+        # la vela previa no puede ser un impulso fuerte en sentido contrario y la vela
+        # de ruptura debe cerrar con cuerpo dominante y mecha contraria controlada.
+        previous_opposes_call = prev["direction"] < 0 and prev["body_ratio"] >= float(config.get("breakout_previous_opposite_body_max", 0.45))
+        previous_opposes_put = prev["direction"] > 0 and prev["body_ratio"] >= float(config.get("breakout_previous_opposite_body_max", 0.45))
+        max_opposite_wick = max(0.05, min(0.60, float(config.get("breakout_max_opposite_wick_ratio", 0.35))))
+        breakout_body_min = max(0.55, min(0.90, float(config.get("breakout_min_body_ratio", 0.55))))
+        if (last["close"] > prior_high and last["direction"] > 0
+                and last["body_ratio"] >= breakout_body_min
+                and last["upper_ratio"] <= max_opposite_wick
+                and not previous_opposes_call):
             score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] > prev["high"] else 0)
-            candidates.append(_candidate("RUPTURA_ALCISTA", "call", score,
-                                          "Cierre alcista por encima del rango de 20 velas previas."))
-        if last["close"] < prior_low and last["direction"] < 0 and last["body_ratio"] >= 0.55:
+            item = _candidate("RUPTURA_ALCISTA", "call", score,
+                              "Ruptura M1 confirmada: cierre fuera del máximo previo y revisión de las dos últimas velas M1.")
+            item["breakout_two_candle_check"] = True
+            candidates.append(item)
+        if (last["close"] < prior_low and last["direction"] < 0
+                and last["body_ratio"] >= breakout_body_min
+                and last["lower_ratio"] <= max_opposite_wick
+                and not previous_opposes_put):
             score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] < prev["low"] else 0)
-            candidates.append(_candidate("RUPTURA_BAJISTA", "put", score,
-                                          "Cierre bajista por debajo del rango de 20 velas previas."))
+            item = _candidate("RUPTURA_BAJISTA", "put", score,
+                              "Ruptura M1 confirmada: cierre fuera del mínimo previo y revisión de las dos últimas velas M1.")
+            item["breakout_two_candle_check"] = True
+            candidates.append(item)
+        details.update({
+            "breakout_m1_only": True,
+            "breakout_previous_candle_direction": "ALCISTA" if prev["direction"] > 0 else ("BAJISTA" if prev["direction"] < 0 else "DOJI"),
+            "breakout_previous_candle_body_pct": round(prev["body_ratio"] * 100, 1),
+            "breakout_last_candle_body_pct": round(last["body_ratio"] * 100, 1),
+            "breakout_confirmation_passed": any(x.get("logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"} for x in candidates),
+        })
 
     # Diagnosticos explicitos para expiracion de 1 minuto. Todos usan velas cerradas.
     prev3 = candles[-4:-1]
@@ -712,12 +736,15 @@ def _analyze(df, config=None):
             adjustment += 2.0
         elif ema_alignment in ("ALCISTA", "BAJISTA"):
             adjustment -= 2.0
-        for key in ("m5_synthetic", "m15_synthetic"):
-            trend = market.get(key, {}).get("direction")
-            if trend == expected:
-                adjustment += 1.5
-            elif trend in ("ALCISTA", "BAJISTA"):
-                adjustment -= 1.5
+        # Las rupturas se validan solo con M1; no reciben bonificación ni
+        # penalización por las temporalidades sintéticas M5/M15.
+        if candidate.get("logic") not in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
+            for key in ("m5_synthetic", "m15_synthetic"):
+                trend = market.get(key, {}).get("direction")
+                if trend == expected:
+                    adjustment += 1.5
+                elif trend in ("ALCISTA", "BAJISTA"):
+                    adjustment -= 1.5
         macd = float(market.get("macd_12_26", 0.0))
         if (side == "call" and macd > 0) or (side == "put" and macd < 0):
             adjustment += 1.0
@@ -820,9 +847,12 @@ def _analyze(df, config=None):
         zone_blocked, zone_reason = _continuation_zone_proximity_guard(
             candidate, details, config
         )
-        alignment_blocked, alignment_reason = _continuation_alignment_guard(
-            candidate, details, market, config
-        )
+        if candidate.get("logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
+            alignment_blocked, alignment_reason = False, ""
+        else:
+            alignment_blocked, alignment_reason = _continuation_alignment_guard(
+                candidate, details, market, config
+            )
         room_blocked, room_reason = _continuation_room_guard(
             candidate, details, market, config
         )
