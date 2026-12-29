@@ -654,9 +654,11 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
 
 def _analyze(df, config=None):
     config = config or {}
-    min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
-    min_margin = float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN))
-    min_body = float(config.get("adaptive_min_body_ratio", DEFAULT_MIN_BODY_RATIO))
+    # Perfil moderadamente flexible: una configuración adaptativa antigua no
+    # puede volver a imponer umbrales más estrictos que los límites revisados.
+    min_score = min(DEFAULT_MIN_SCORE, float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE)))
+    min_margin = min(DEFAULT_MIN_MARGIN, float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN)))
+    min_body = min(DEFAULT_MIN_BODY_RATIO, float(config.get("adaptive_min_body_ratio", DEFAULT_MIN_BODY_RATIO)))
     # evolution.py may propose a minimum force from settled broker trades.
     # It only takes effect after that version is explicitly made active in DB.
     min_force_pct = float(config.get("min_force_pct", 0.0) or 0.0)
