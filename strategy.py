@@ -20,9 +20,9 @@ El índice 0-100 es una puntuación heurística, NO una probabilidad de ganar.
 from statistics import median
 
 MIN_CANDLES = 30
-DEFAULT_MIN_SCORE = 65.0
-DEFAULT_MIN_MARGIN = 8.0
-DEFAULT_MIN_BODY_RATIO = 0.38
+DEFAULT_MIN_SCORE = 60.0
+DEFAULT_MIN_MARGIN = 5.0
+DEFAULT_MIN_BODY_RATIO = 0.30
 DEFAULT_ZONE_LOOKBACK = 60
 DEFAULT_CONTEXT_SHORT = 20
 DEFAULT_CONTEXT_LONG = 50
@@ -119,8 +119,8 @@ def _evaluate(candles, config):
     recent = candles[-20:]
     avg_body = sum(x["body"] for x in recent[:-1]) / max(1, len(recent) - 1)
     expansion = last["body"] / avg_body if avg_body > 0 else 0.0
-    if (last["direction"] == trend_dir and last["body_ratio"] >= 0.50
-            and alignment >= 0.55 and ctx20["efficiency"] >= 0.12
+    if (last["direction"] == trend_dir and last["body_ratio"] >= 0.44
+            and alignment >= 0.50 and ctx20["efficiency"] >= 0.08
             and (ctx50["direction"] == trend_dir or ctx50["efficiency"] < 0.10)):
         score = 48 + alignment * 24 + min(12, max(0, expansion - 1) * 8) + last["body_ratio"] * 10
         candidates.append(_candidate("IMPULSO", "call" if trend_dir > 0 else "put", score,
@@ -138,7 +138,7 @@ def _evaluate(candles, config):
     pressure_dir = 1 if bullish5 >= 4 and bullish3 >= 2 else (
         -1 if bearish5 >= 4 and bearish3 >= 2 else 0
     )
-    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.38:
+    if pressure_dir and last["direction"] == pressure_dir and last["body_ratio"] >= 0.32:
         pressure_count = bullish5 if pressure_dir > 0 else bearish5
         aligned_context = ctx20["direction"] == pressure_dir or ctx20["efficiency"] < 0.10
         opposing_strong_context = (
@@ -165,7 +165,7 @@ def _evaluate(candles, config):
     resumed = last["direction"] == prior_dir and last["body_ratio"] >= 0.38
     if (prior_dir and resumed and correction_small
             and len([x for x in candles[-20:-1] if x["direction"] == prior_dir]) >= 10
-            and ctx20["efficiency"] >= 0.10
+            and ctx20["efficiency"] >= 0.08
             and (ctx50["direction"] == prior_dir or ctx50["efficiency"] < 0.10)):
         score = 55 + last["body_ratio"] * 18 + (8 if prev["direction"] == -prior_dir else 0)
         candidates.append(_candidate("RETROCESO_Y_REANUDACION", "call" if prior_dir > 0 else "put", score,
@@ -218,7 +218,7 @@ def _evaluate(candles, config):
         previous_opposes_call = prev["direction"] < 0 and prev["body_ratio"] >= float(config.get("breakout_previous_opposite_body_max", 0.45))
         previous_opposes_put = prev["direction"] > 0 and prev["body_ratio"] >= float(config.get("breakout_previous_opposite_body_max", 0.45))
         max_opposite_wick = max(0.05, min(0.60, float(config.get("breakout_max_opposite_wick_ratio", 0.35))))
-        breakout_body_min = max(0.55, min(0.90, float(config.get("breakout_min_body_ratio", 0.55))))
+        breakout_body_min = max(0.48, min(0.90, float(config.get("breakout_min_body_ratio", 0.48))))
         if (last["close"] > prior_high and last["direction"] > 0
                 and last["body_ratio"] >= breakout_body_min
                 and last["upper_ratio"] <= max_opposite_wick
