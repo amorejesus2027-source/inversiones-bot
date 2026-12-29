@@ -610,8 +610,9 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
 
 
 
-def _directional_confirmation_diagnostics(candidate, market):
-    """Clasifica la confirmación direccional sin modificar score ni elegibilidad."""
+def _directional_confirmation_diagnostics(candidate, market, config=None):
+    """Clasifica confirmación y extensión sin modificar score ni elegibilidad."""
+    config = config or {}
     side = str(candidate.get("direction", "")).lower()
     expected = "ALCISTA" if side == "call" else "BAJISTA"
     opposite = "BAJISTA" if side == "call" else "ALCISTA"
@@ -645,6 +646,20 @@ def _directional_confirmation_diagnostics(candidate, market):
     rsi = float(market.get("rsi_14", 50.0) or 50.0)
     directional_rsi = rsi if side == "call" else 100.0 - rsi
     rsi_extended = directional_rsi >= 70.0
+    try:
+        close = float(market.get("last_candle", {}).get("close"))
+        ema21 = float(market.get("ema_21"))
+        atr = float(market.get("atr_14"))
+        extension_threshold = max(
+            0.5, min(3.0, float(config.get("price_extension_atr_threshold", 1.25)))
+        )
+        distance_atr = (
+            (close - ema21) / atr if side == "call" else (ema21 - close) / atr
+        ) if atr > 0 else 0.0
+    except (TypeError, ValueError):
+        distance_atr = 0.0
+        extension_threshold = 1.25
+    price_extended = distance_atr >= extension_threshold
     if len(confirming) >= 3 and not opposing:
         status = "CONFIRMADA"
     elif len(confirming) >= 2 and len(opposing) <= 1:
@@ -661,6 +676,11 @@ def _directional_confirmation_diagnostics(candidate, market):
         reasons.append("Neutrales: " + ", ".join(neutral))
     if rsi_extended:
         reasons.append(f"RSI direccional extendido ({directional_rsi:.1f})")
+    if price_extended:
+        reasons.append(
+            f"Precio extendido {distance_atr:.2f} ATR desde EMA21 "
+            f"(umbral diagnóstico {extension_threshold:.2f} ATR)"
+        )
 
     return {
         "directional_confirmation_status": status,
@@ -669,6 +689,8 @@ def _directional_confirmation_diagnostics(candidate, market):
         "directional_neutral_factors": neutral,
         "directional_rsi": round(directional_rsi, 2),
         "directional_rsi_extended": bool(rsi_extended),
+        "directional_price_distance_atr": round(distance_atr, 3),
+        "directional_price_extended": bool(price_extended),
         "directional_confirmation_reason": "; ".join(reasons),
     }
 
@@ -742,7 +764,7 @@ def _analyze(df, config=None):
     # como extensión, no como señal de giro por sí solo.
     market = result.get("market_report", {})
     for candidate in candidates:
-        candidate.update(_directional_confirmation_diagnostics(candidate, market))
+        candidate.update(_directional_confirmation_diagnostics(candidate, market, config))
         side = candidate["direction"]
         expected = "ALCISTA" if side == "call" else "BAJISTA"
         adjustment = 0.0
@@ -1024,6 +1046,8 @@ def _analyze(df, config=None):
         "directional_neutral_factors": best_diag.get("directional_neutral_factors", []),
         "directional_rsi": best_diag.get("directional_rsi", 50.0),
         "directional_rsi_extended": best_diag.get("directional_rsi_extended", False),
+        "directional_price_distance_atr": best_diag.get("directional_price_distance_atr", 0.0),
+        "directional_price_extended": best_diag.get("directional_price_extended", False),
         "directional_confirmation_reason": best_diag.get("directional_confirmation_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
