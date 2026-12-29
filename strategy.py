@@ -492,6 +492,46 @@ def _continuation_room_guard(candidate, details, market, config):
     return False, ""
 
 
+
+def _put_lower_wick_rebound_guard(candidate, details, market, config):
+    """Penaliza el rechazo comprador en velas PUT de continuación.
+
+    Desde 35% la penalización crece gradualmente. Desde 45% se exige
+    confirmación adicional: ruptura bajista y M5 bajista. No es una
+    probabilidad ni afecta a patrones explícitos de reversión.
+    """
+    enabled = config.get("put_lower_wick_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or candidate.get("direction") != "put" or not _is_continuation_logic(candidate):
+        return False, "", 0.0, 0.0, False
+
+    try:
+        wick_pct = max(0.0, min(100.0, float(details.get("last_lower_wick_pct", 0.0) or 0.0)))
+        start_pct = max(0.0, min(99.0, float(config.get("put_lower_wick_penalty_start_pct", 35.0))))
+        block_pct = max(start_pct + 1.0, min(100.0, float(config.get("put_lower_wick_confirmation_pct", 45.0))))
+        max_penalty = max(0.0, min(20.0, float(config.get("put_lower_wick_penalty_max", 12.0))))
+    except (TypeError, ValueError):
+        return False, "", 0.0, 0.0, False
+
+    penalty = 0.0
+    if wick_pct >= start_pct:
+        penalty = min(max_penalty, (wick_pct - start_pct) / (block_pct - start_pct) * max_penalty)
+
+    breakout_down = bool(market.get("breakout_down"))
+    m5_bearish = str(market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))).upper() == "BAJISTA"
+    confirmation = breakout_down and m5_bearish
+    blocked = wick_pct >= block_pct and not confirmation
+    reason = ""
+    if blocked:
+        reason = (
+            f"PUT de continuación bloqueada: mecha inferior {wick_pct:.1f}% "
+            f">= {block_pct:.1f}% y falta confirmación adicional "
+            "(ruptura bajista con M5 bajista)."
+        )
+    return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
+
+
 def _analyze(df, config=None):
     config = config or {}
     min_score = float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE))
@@ -657,6 +697,12 @@ def _analyze(df, config=None):
                 (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
             )
 
+        # El rechazo comprador dentro de una vela PUT se evalúa aparte:
+        # desde 35% reduce score; desde 45% exige ruptura bajista y M5 bajista.
+        lower_wick_blocked, lower_wick_reason, lower_wick_penalty, lower_wick_pct, lower_wick_confirmed = (
+            _put_lower_wick_rebound_guard(candidate, details, market, config)
+        )
+
         # No se descartan familias completas de estrategia. Rechazos,
         # barridos y rupturas se evalúan con sus propios criterios y los demás
         # guards de riesgo siguen aplicándose a las continuaciones.
@@ -676,11 +722,11 @@ def _analyze(df, config=None):
         )
         blocked_by_guard = (
             continuation_blocked or extension_blocked or alignment_blocked
-            or room_blocked or breakout_blocked
+            or room_blocked or breakout_blocked or lower_wick_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or alignment_reason
-            or room_reason or breakout_reason
+            or room_reason or breakout_reason or lower_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -695,6 +741,7 @@ def _analyze(df, config=None):
             + context_penalty
             + rebound_penalty
             + rsi_extension_penalty
+            + lower_wick_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
@@ -702,6 +749,11 @@ def _analyze(df, config=None):
         candidate["previous_counter_candle_ratio"] = round(rebound_ratio, 3)
         candidate["countertrend_penalty"] = round(context_penalty, 2)
         candidate["rsi_extension_penalty"] = round(rsi_extension_penalty, 2)
+        candidate["put_lower_wick_pct"] = lower_wick_pct
+        candidate["put_lower_wick_penalty"] = lower_wick_penalty
+        candidate["put_lower_wick_confirmation"] = bool(lower_wick_confirmed)
+        candidate["put_lower_wick_guard_blocked"] = bool(lower_wick_blocked)
+        candidate["put_lower_wick_guard_reason"] = lower_wick_reason
         candidate["blocked_by_guard"] = bool(blocked_by_guard)
         candidate["guard_reason"] = guard_reason
         candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
@@ -731,6 +783,11 @@ def _analyze(df, config=None):
         "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
         "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
         "rsi_extension_penalty": best_diag.get("rsi_extension_penalty", 0.0),
+        "put_lower_wick_pct": best_diag.get("put_lower_wick_pct", 0.0),
+        "put_lower_wick_penalty": best_diag.get("put_lower_wick_penalty", 0.0),
+        "put_lower_wick_confirmation": best_diag.get("put_lower_wick_confirmation", False),
+        "put_lower_wick_guard_blocked": best_diag.get("put_lower_wick_guard_blocked", False),
+        "put_lower_wick_guard_reason": best_diag.get("put_lower_wick_guard_reason", ""),
         "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
         "candidate_direction": best_diag.get("direction"),
         "candidate_logic": best_diag.get("logic"),
