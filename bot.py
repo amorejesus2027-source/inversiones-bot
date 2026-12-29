@@ -1415,7 +1415,7 @@ def _fallback_turbo_open_time():
     """Fallback del wrapper IQ Option; solo lee la sección turbo."""
     if iq is None or not hasattr(iq, "get_all_open_time"):
         return set()
-    data = iq.get_all_open_time()
+    data = _get_open_time_with_timeout()
     if not isinstance(data, dict):
         return set()
     turbo = data.get("turbo")
@@ -1427,6 +1427,58 @@ def _fallback_turbo_open_time():
         if name and isinstance(state, dict) and _is_enabled_flag(state.get("open"), False):
             opened.add(name)
     return opened
+
+
+_OPEN_TIME_LOCK = threading.Lock()
+_OPEN_TIME_READY = threading.Event()
+_OPEN_TIME_BUSY = False
+_OPEN_TIME_RESULT = None
+_OPEN_TIME_ERROR = None
+_OPEN_TIME_FETCHED_AT = 0.0
+_OPEN_TIME_CACHE_SECONDS = 15.0
+_OPEN_TIME_TIMEOUT_SECONDS = 4.0
+
+
+def _open_time_fetch_worker(api_instance):
+    global _OPEN_TIME_BUSY, _OPEN_TIME_RESULT, _OPEN_TIME_ERROR, _OPEN_TIME_FETCHED_AT
+    try:
+        result = api_instance.get_all_open_time()
+        error = None
+    except Exception as exc:
+        result, error = None, exc
+    with _OPEN_TIME_LOCK:
+        _OPEN_TIME_RESULT = result
+        _OPEN_TIME_ERROR = error
+        _OPEN_TIME_FETCHED_AT = time.monotonic()
+        _OPEN_TIME_BUSY = False
+        _OPEN_TIME_READY.set()
+
+
+def _get_open_time_with_timeout():
+    """Evita que get_all_open_time bloquee el ciclo M1 indefinidamente."""
+    global _OPEN_TIME_BUSY
+    if iq is None or not hasattr(iq, "get_all_open_time"):
+        return None
+    with _OPEN_TIME_LOCK:
+        fresh = (_OPEN_TIME_RESULT is not None and
+                 time.monotonic() - _OPEN_TIME_FETCHED_AT < _OPEN_TIME_CACHE_SECONDS)
+        if fresh:
+            return _OPEN_TIME_RESULT
+        if not _OPEN_TIME_BUSY:
+            _OPEN_TIME_BUSY = True
+            _OPEN_TIME_READY.clear()
+            threading.Thread(
+                target=_open_time_fetch_worker, args=(iq,),
+                name="iq-open-time", daemon=True
+            ).start()
+    if not _OPEN_TIME_READY.wait(_OPEN_TIME_TIMEOUT_SECONDS):
+        logging.warning("TIMEOUT get_all_open_time | segundos=%s | ciclo M1 continúa sin asumir disponibilidad.", _OPEN_TIME_TIMEOUT_SECONDS)
+        return None
+    with _OPEN_TIME_LOCK:
+        if _OPEN_TIME_ERROR is not None:
+            logging.warning("ERROR get_all_open_time | %s", _OPEN_TIME_ERROR)
+            return None
+        return _OPEN_TIME_RESULT
 
 
 def get_open_turbo_assets(server_minute=None):
