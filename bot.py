@@ -1341,10 +1341,16 @@ def _get_init_v2_with_timeout():
 
 
 def _normalise_active_name(value):
+    """Normaliza símbolos Forex normales y OTC sin aceptar IDs numéricos."""
     if not isinstance(value, str):
         return None
     name = value.strip().upper().removeprefix("FRONT.")
-    return name if name.endswith("-OTC") else None
+    # Los doce instrumentos autorizados son pares de seis letras sin sufijo OTC.
+    # Se conserva el formato OTC para diagnóstico, pero no se confunde con Forex normal.
+    if name.endswith("-OTC"):
+        base = name[:-4]
+        return name if len(base) == 6 and base.isalpha() else None
+    return name if len(name) == 6 and name.isalpha() else None
 
 
 def _is_enabled_flag(value, default=False):
@@ -1424,35 +1430,57 @@ def _fallback_turbo_open_time():
 
 
 def get_open_turbo_assets(server_minute=None):
-    """Devuelve activos TURBO abiertos; None indica que no pudieron verificarse."""
+    """Combina las fuentes Turbo; un catálogo parcial OTC no oculta pares normales."""
     errors = []
+    discovered = set()
+    init_available = False
     try:
         if hasattr(iq, "get_all_init_v2"):
             logging.info("Consultando catálogo TURBO mediante init_v2...")
             payload = _get_init_v2_with_timeout()
-            parsed = _parse_turbo_init_payload(payload) if payload is not None else set()
-            if parsed:
-                logging.info("Activos TURBO init_v2 identificados: %s", sorted(parsed))
-                return parsed
-            errors.append("init_v2 sin símbolos TURBO reconocibles")
+            if payload is not None:
+                init_available = True
+                parsed = _parse_turbo_init_payload(payload)
+                discovered.update(parsed)
+                logging.info(
+                    "CATALOGO_TURBO_INIT_V2 | simbolos=%s | pares=%s",
+                    len(parsed), sorted(parsed)
+                )
+            else:
+                errors.append("init_v2 no respondió dentro del tiempo límite")
         else:
             errors.append("iqoptionapi no ofrece get_all_init_v2()")
     except Exception as exc:
-        errors.append(f"init_v2: {exc}")
+        errors.append(f"init_v2: {type(exc).__name__}: {exc}")
         logging.warning("Fallo al consultar init_v2: %s", exc)
 
+    # Consultar siempre el wrapper: init_v2 puede devolver un subconjunto OTC.
     try:
-        logging.warning("Fallback de disponibilidad: get_all_open_time()['turbo'].")
-        parsed = _fallback_turbo_open_time()
-        if parsed:
-            logging.info("Activos TURBO confirmados por fallback: %s", sorted(parsed))
-            return parsed
-        errors.append("fallback turbo sin pares normales abiertos")
+        fallback = _fallback_turbo_open_time()
+        discovered.update(fallback)
+        logging.info(
+            "CATALOGO_TURBO_OPEN_TIME | simbolos=%s | pares=%s",
+            len(fallback), sorted(fallback)
+        )
+        if not fallback:
+            errors.append("get_all_open_time()['turbo'] no devolvió símbolos reconocibles y abiertos")
     except Exception as exc:
-        errors.append(f"fallback: {exc}")
-        logging.exception("Falló el fallback de disponibilidad TURBO.")
+        errors.append(f"open_time: {type(exc).__name__}: {exc}")
+        logging.exception("Falló get_all_open_time()['turbo'].")
 
-    logging.error("DISPONIBILIDAD NO CONFIRMADA; compras bloqueadas. %s", " | ".join(errors))
+    if discovered:
+        logging.info(
+            "ACTIVOS_TURBO_UNIFICADOS | total=%s | normales=%s | otc=%s",
+            len(discovered),
+            sorted(x for x in discovered if not x.endswith("-OTC")),
+            sorted(x for x in discovered if x.endswith("-OTC"))
+        )
+        return discovered
+
+    logging.error(
+        "DISPONIBILIDAD TURBO NO CONFIRMADA; compras bloqueadas | init_v2_respondio=%s | detalles=%s",
+        init_available, " | ".join(errors)
+    )
     return None
 
 
@@ -1487,7 +1515,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Devuelve pares normales TURBO abiertos y reconocidos por iqoptionapi."""
+    """Devuelve pares Forex normales TURBO abiertos y reconocidos por iqoptionapi."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -1755,7 +1783,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
 
 def run():
-    """Analiza OTC M1 con reloj local sincronizado y tareas auxiliares aisladas."""
+    """Analiza los pares Forex normales M1 con reloj sincronizado y tareas auxiliares aisladas."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
@@ -1766,7 +1794,7 @@ def run():
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
-        "Bot listo | OTC TURBO | pares seleccionados=%s | máximo %s orden(es) por minuto | "
+        "Bot listo | FOREX NORMAL TURBO | pares seleccionados=%s | máximo %s orden(es) por minuto | "
         "motor adaptativo OHLC M1 + M5/M15 | PRACTICE | trading_habilitado=%s | "
         "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s minuto(s) | "
         "aprendizaje histórico=solo lectura no disponible sin PostgreSQL.",
@@ -1814,12 +1842,12 @@ def run():
                 ULTIMA_VELA_ANALIZADA = current_minute
                 schedule_settlement_check()
 
-                logging.info("ETAPA 1/4 | consultando catálogo OTC TURBO.")
+                logging.info("ETAPA 1/4 | consultando catálogo Forex normal TURBO.")
                 pairs = get_all_available_pairs()
                 logging.info("ETAPA 1/4 COMPLETADA | pares_confirmados=%s", len(pairs))
                 if not pairs:
                     logging.warning(
-                        "CICLO M1 SIN PARES | no se confirmó ningún OTC compatible; "
+                        "CICLO M1 SIN PARES | no se confirmó ningún par normal compatible; "
                         "se reintentará en el siguiente minuto."
                     )
                     time.sleep(0.25)
