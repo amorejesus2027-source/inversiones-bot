@@ -2011,7 +2011,7 @@ def run():
                     )
                     opened_now = get_open_turbo_assets(current_minute)
                     pending_count = count_pending_trades()
-                    if pair not in set(PARES_PREFERIDOS):
+                    if pair not in set(PARES):
                         logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
                     elif int(time.time()) // 60 != current_minute:
                         logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
