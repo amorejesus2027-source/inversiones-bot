@@ -355,6 +355,41 @@ def _is_continuation_logic(candidate):
     }
 
 
+def _continuation_zone_proximity_guard(candidate, details, config):
+    """Bloquea toda continuación demasiado cerca de soporte o resistencia."""
+    enabled = config.get("continuation_zone_guard_enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in {"1", "true", "yes", "on"}
+    if not enabled or not _is_continuation_logic(candidate):
+        return False, ""
+    typical = float(details.get("typical_recent_range") or 0.0)
+    if typical <= 0:
+        return False, ""
+    threshold = max(0.20, min(2.0, float(
+        config.get("continuation_zone_distance_ranges", 0.65)
+    )))
+    distances = (
+        ("soporte", details.get("support_distance")),
+        ("resistencia", details.get("resistance_distance")),
+    )
+    close_levels = []
+    for name, raw_distance in distances:
+        if raw_distance is None:
+            continue
+        try:
+            distance = abs(float(raw_distance)) / typical
+        except (TypeError, ValueError):
+            continue
+        if distance <= threshold:
+            close_levels.append(f"{name} ({distance:.2f} rangos)")
+    if close_levels:
+        return True, (
+            f"Continuación bloqueada: precio demasiado cerca de "
+            f"{' y '.join(close_levels)}; mínimo {threshold:.2f} rangos M1."
+        )
+    return False, ""
+
+
 def _continuation_extension_guard(candidate, details, market, config):
     """Bloquea continuaciones extendidas contra el contexto largo.
 
@@ -624,6 +659,13 @@ def _analyze(df, config=None):
         return result
 
     candidates, details = _evaluate(candles, config)
+    # El Worker opera exclusivamente continuidad: impulso, presión sostenida,
+    # retroceso con reanudación y ruptura confirmada. Se excluyen rechazos y barridos.
+    continuation_names = {
+        "IMPULSO", "PRESION_5_VELAS", "RETROCESO_Y_REANUDACION",
+        "RUPTURA_ALCISTA", "RUPTURA_BAJISTA",
+    }
+    candidates = [item for item in candidates if item.get("logic") in continuation_names]
     result.update(details)
     market = result.get("market_report", {})
     result["rsi_14"] = market.get("rsi_14")
@@ -748,6 +790,9 @@ def _analyze(df, config=None):
         extension_blocked, extension_reason = _continuation_extension_guard(
             candidate, details, market, config
         )
+        zone_blocked, zone_reason = _continuation_zone_proximity_guard(
+            candidate, details, config
+        )
         alignment_blocked, alignment_reason = _continuation_alignment_guard(
             candidate, details, market, config
         )
@@ -758,11 +803,11 @@ def _analyze(df, config=None):
             candidate, details, market, config
         )
         blocked_by_guard = (
-            continuation_blocked or extension_blocked or alignment_blocked
+            continuation_blocked or extension_blocked or zone_blocked or alignment_blocked
             or room_blocked or breakout_blocked or lower_wick_blocked or upper_wick_blocked
         )
         guard_reason = (
-            continuation_reason or extension_reason or alignment_reason
+            continuation_reason or extension_reason or zone_reason or alignment_reason
             or room_reason or breakout_reason or lower_wick_reason or upper_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
