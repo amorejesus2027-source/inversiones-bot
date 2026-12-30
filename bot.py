@@ -319,6 +319,11 @@ def init_database():
                 ("result_profit", "REAL"),
                 ("closed_at", "REAL"),
                 ("entry_reference_price", "REAL"),
+                ("actual_entry_price", "REAL"),
+                ("settlement_price", "REAL"),
+                ("entry_price_source", "TEXT"),
+                ("settlement_price_source", "TEXT"),
+                ("broker_price_fields", "TEXT"),
                 ("features_json", "TEXT"),
             ):
                 if column not in trade_columns:
@@ -415,6 +420,99 @@ def local_adaptive_score_adjustment(pair, direction):
         return 0.0, 0, 0.0
 
 
+
+def _socket_option_record(store_name, order_id):
+    """Return the broker event associated with one exact binary-option ID."""
+    api = getattr(iq, "api", None)
+    store = getattr(api, store_name, None)
+    if not isinstance(store, dict):
+        return None
+    item = store.get(int(order_id))
+    if item is None:
+        item = store.get(str(order_id))
+    if not isinstance(item, dict):
+        return None
+    message = item.get("msg")
+    return message if isinstance(message, dict) else item
+
+
+def _matching_betinfo_record(response, order_id):
+    """Select only the betinfo object whose ID matches the requested order."""
+    payload = response
+    if isinstance(payload, (tuple, list)):
+        if len(payload) < 2 or payload[0] is not True:
+            return None
+        payload = payload[1]
+    if not isinstance(payload, dict):
+        return None
+    order_key = str(order_id)
+    candidates = [payload]
+    for key in ("result", "data", "msg"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+            nested = value.get("data")
+            if isinstance(nested, dict):
+                candidates.append(nested)
+    for candidate in candidates:
+        item = candidate.get(order_key)
+        if item is None:
+            item = candidate.get(int(order_id))
+        if isinstance(item, dict):
+            return item
+        if str(candidate.get("id", "")) == order_key:
+            return candidate
+    return None
+
+
+def _extract_named_broker_price(records, field_names):
+    """Extract a finite positive price only from explicit broker price fields."""
+    wanted = {name.lower() for name in field_names}
+    visited = set()
+
+    def walk(value, path="", depth=0):
+        if depth > 5 or id(value) in visited:
+            return None
+        if isinstance(value, dict):
+            visited.add(id(value))
+            for key, item in value.items():
+                if str(key).lower() in wanted:
+                    try:
+                        number = float(item)
+                    except (TypeError, ValueError, OverflowError):
+                        number = None
+                    if number is not None and math.isfinite(number) and number > 0:
+                        return number, (path + "." if path else "") + str(key)
+            for key, item in value.items():
+                if isinstance(item, (dict, list, tuple)):
+                    found = walk(item, (path + "." if path else "") + str(key), depth + 1)
+                    if found is not None:
+                        return found
+        elif isinstance(value, (list, tuple)):
+            visited.add(id(value))
+            for index, item in enumerate(value):
+                if isinstance(item, (dict, list, tuple)):
+                    found = walk(item, f"{path}[{index}]", depth + 1)
+                    if found is not None:
+                        return found
+        return None
+
+    for record in records:
+        found = walk(record)
+        if found is not None:
+            return found
+    return None
+
+
+BROKER_ENTRY_PRICE_FIELDS = (
+    "entry_price", "open_price", "open_rate", "price_open",
+    "start_price", "strike_price", "underlying_open_price",
+)
+BROKER_SETTLEMENT_PRICE_FIELDS = (
+    "settlement_price", "close_price", "close_rate", "price_close",
+    "end_price", "expiration_price", "underlying_close_price", "final_price",
+)
+
 def candle_epoch(row):
     value = row.get("from")
     if pd.isna(value):
@@ -494,7 +592,8 @@ def save_signal(pair, df, direction, force, strategy_name):
 def save_trade(
     order_id, pair, signal_direction, execution_direction,
     force, strategy_name, accepted, reject_reason=None,
-    entry_reference_price=None, features=None
+    entry_reference_price=None, features=None,
+    actual_entry_price=None, entry_price_source=None
 ):
     """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
     global LOCAL_PENDING_UNTIL, LAST_ORDER_AT
@@ -515,15 +614,18 @@ def save_trade(
                 """INSERT INTO worker_trades
                    (order_id, pair, direction, signal_direction, amount,
                     expiry_seconds, score, strategy, status, created_at,
-                    expires_at, reject_reason, entry_reference_price, features_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    expires_at, reject_reason, entry_reference_price, features_json,
+                    actual_entry_price, entry_price_source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (str(order_id) if order_id is not None else None, pair,
                  execution_direction, signal_direction, BASE_AMOUNT,
                  EXPIRATION * 60, float(force), strategy_name,
                  "accepted" if accepted else "rejected", now, expiry,
                  str(reject_reason)[:500] if reject_reason else None,
                  float(entry_reference_price) if entry_reference_price is not None else None,
-                 json.dumps(features or {}, ensure_ascii=False, default=str, separators=(",", ":"))),
+                 json.dumps(features or {}, ensure_ascii=False, default=str, separators=(",", ":")),
+                 float(actual_entry_price) if actual_entry_price is not None else None,
+                 str(entry_price_source)[:120] if entry_price_source else None),
             )
             local_conn.commit()
         return True
@@ -798,7 +900,8 @@ def settle_pending_trades():
         with LOCAL_DB_LOCK:
             pending = local_conn.execute(
                 """SELECT id, order_id, pair, direction, amount, created_at,
-                          expires_at, entry_reference_price, score, strategy, features_json
+                          expires_at, entry_reference_price, score, strategy, features_json,
+                          actual_entry_price, entry_price_source
                    FROM worker_trades
                    WHERE status='accepted'
                      AND outcome IS NULL
@@ -816,20 +919,25 @@ def settle_pending_trades():
         return
 
     for trade in pending:
-        row_id, order_id, pair, direction, amount, created_at, expires_at, entry_price, score, strategy_name, features_json = trade
+        row_id, order_id, pair, direction, amount, created_at, expires_at, entry_price, score, strategy_name, features_json, saved_entry_price, saved_entry_source = trade
         try:
             logging.info(
                 "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s | dirección=%s",
                 row_id, order_id, pair, str(direction).upper()
             )
             raw_result = None
+            response = None
             api = getattr(iq, "api", None)
+            opened_record = _socket_option_record("socket_option_opened", order_id)
+            closed_record = None
+            betinfo_record = None
             socket_closed = getattr(api, "socket_option_closed", None)
             cached = None
             if isinstance(socket_closed, dict):
                 cached = socket_closed.get(int(order_id))
             if isinstance(cached, dict) and isinstance(cached.get("msg"), dict):
                 msg = cached["msg"]
+                closed_record = msg
                 state = str(msg.get("win", "")).strip().lower()
                 try:
                     deposit = abs(float(msg.get("sum", amount) or amount))
@@ -857,7 +965,10 @@ def settle_pending_trades():
                     )
                     continue
                 profit = _extract_betinfo_profit(response, order_id)
+                betinfo_record = _matching_betinfo_record(response, order_id)
 
+            if closed_record is None:
+                closed_record = _socket_option_record("socket_option_closed", order_id)
             if profit is None or not math.isfinite(float(profit)):
                 logging.warning(
                     "LIQUIDACION_RESULTADO_NO_INTERPRETABLE | id=%s | se conserva pendiente",
@@ -868,12 +979,35 @@ def settle_pending_trades():
             profit = float(profit)
             outcome = "win" if profit > 0 else ("loss" if profit < 0 else "draw")
             closed_at = time.time()
+            entry_found = _extract_named_broker_price(
+                [opened_record, betinfo_record, closed_record],
+                BROKER_ENTRY_PRICE_FIELDS,
+            )
+            settlement_found = _extract_named_broker_price(
+                [closed_record, betinfo_record],
+                BROKER_SETTLEMENT_PRICE_FIELDS,
+            )
+            actual_entry_price = entry_found[0] if entry_found else saved_entry_price
+            entry_price_source = entry_found[1] if entry_found else saved_entry_source
+            settlement_price = settlement_found[0] if settlement_found else None
+            settlement_price_source = settlement_found[1] if settlement_found else None
+            broker_price_fields = json.dumps({
+                "entry_field": entry_found[1] if entry_found else None,
+                "settlement_field": settlement_found[1] if settlement_found else None,
+                "entry_available": actual_entry_price is not None,
+                "settlement_available": settlement_price is not None,
+            }, ensure_ascii=False, separators=(",", ":"))
             with LOCAL_DB_LOCK:
                 cursor = local_conn.execute(
                     """UPDATE worker_trades
-                       SET outcome=?, result_profit=?, closed_at=?
+                       SET outcome=?, result_profit=?, closed_at=?,
+                           actual_entry_price=?, settlement_price=?,
+                           entry_price_source=?, settlement_price_source=?,
+                           broker_price_fields=?
                        WHERE id=? AND status='accepted' AND outcome IS NULL""",
-                    (outcome, profit, closed_at, int(row_id)),
+                    (outcome, profit, closed_at, actual_entry_price, settlement_price,
+                     entry_price_source, settlement_price_source, broker_price_fields,
+                     int(row_id)),
                 )
                 local_conn.commit()
             if cursor.rowcount != 1:
@@ -887,6 +1021,22 @@ def settle_pending_trades():
                 order_id, pair, str(direction).upper(), outcome, profit,
                 float(score or 0.0), strategy_name or "N/D"
             )
+            logging.info(
+                "PRECIO_ENTRADA_BROKER | id=%s | precio=%s | fuente=%s | estado=%s | referencia_vela=%s",
+                order_id,
+                actual_entry_price if actual_entry_price is not None else "no_disponible",
+                entry_price_source or "no_disponible",
+                "confirmado" if actual_entry_price is not None else "no_disponible",
+                entry_price,
+            )
+            logging.info(
+                "PRECIO_LIQUIDACION_BROKER | id=%s | precio=%s | fuente=%s | estado=%s",
+                order_id,
+                settlement_price if settlement_price is not None else "no_disponible",
+                settlement_price_source or "no_disponible",
+                "confirmado" if settlement_price is not None else "no_disponible",
+            )
+            logging.info("BROKER_PRICE_FIELDS | id=%s | datos=%s", order_id, broker_price_fields)
             try:
                 saved_features = json.loads(features_json or "{}")
                 market = saved_features.get("market_report") or {}
@@ -2294,13 +2444,28 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     if estado:
+        opened_record = _socket_option_record("socket_option_opened", id_op)
+        entry_found = _extract_named_broker_price(
+            [opened_record], BROKER_ENTRY_PRICE_FIELDS
+        )
+        actual_entry_price = entry_found[0] if entry_found else None
+        entry_price_source = entry_found[1] if entry_found else None
         logging.info(
             "OPERACIÓN ACEPTADA | %s | %s | ID=%s | importe=%.2f | expiración=%ss | cuenta=PRACTICE",
             direccion.upper(), par, id_op, BASE_AMOUNT, EXPIRATION * 60
         )
+        logging.info(
+            "PRECIO_ENTRADA_BROKER | id=%s | precio=%s | fuente=%s | estado=%s | referencia_vela=%s",
+            id_op,
+            actual_entry_price if actual_entry_price is not None else "no_disponible",
+            entry_price_source or "no_disponible",
+            "confirmado" if actual_entry_price is not None else "pendiente_de_confirmacion_en_liquidacion",
+            entry_reference_price if entry_reference_price is not None else "no_disponible",
+        )
         save_trade(
             id_op, par, signal_direction, direccion, fuerza, tipo, True,
-            entry_reference_price=entry_reference_price, features=features
+            entry_reference_price=entry_reference_price, features=features,
+            actual_entry_price=actual_entry_price, entry_price_source=entry_price_source
         )
         tg(
             "✅ ENTRADA EJECUTADA\n"
