@@ -951,417 +951,153 @@ def _intrabar_guard(candidate, observation, config):
 
 
 def _analyze(df, config=None, intrabar_observation=None):
+    """Detecta pérdida dinámica de impulso y confirma únicamente reversiones M1."""
     config = config or {}
-    # Perfil moderadamente flexible: una configuración adaptativa antigua no
-    # puede volver a imponer umbrales más estrictos que los límites revisados.
-    min_score = min(DEFAULT_MIN_SCORE, float(config.get("adaptive_min_score", DEFAULT_MIN_SCORE)))
-    min_margin = min(DEFAULT_MIN_MARGIN, float(config.get("adaptive_min_margin", DEFAULT_MIN_MARGIN)))
-    min_body = min(DEFAULT_MIN_BODY_RATIO, float(config.get("adaptive_min_body_ratio", DEFAULT_MIN_BODY_RATIO)))
-    # evolution.py may propose a minimum force from settled broker trades.
-    # It only takes effect after that version is explicitly made active in DB.
-    min_force_pct = float(config.get("min_force_pct", 0.0) or 0.0)
     result = {
-        "signal": None, "force_pct": 0.0, "confidence": 0.0,
-        "strategy": "ADAPTATIVA OHLC M1", "selected_logic": None,
-        "candidates": [], "reasons": [], "exhaustion": False,
-        "bullish_count": 0, "bearish_count": 0, "doji_count": 0,
-        "last_force_pct": 0.0, "last_opposite_wick_pct": 0.0,
-        "score": 0.0, "net_progress": 0.0,
-        "intrabar_observation": intrabar_observation or {"status": "unavailable"},
-        "intrabar_guard_blocked": False,
+        "signal": None, "reasons": [], "candidates": [],
+        "strategy_mode": "DEBILIDAD_PRECIO_Y_REVERSIÓN",
+        "weakness_detected": False, "reversal_confirmed": False,
+        "intrabar_observation": intrabar_observation or {},
+        "intrabar_confirmed": False,
+        "intrabar_metrics": {"direction_confirmed": False, "confirmation_status": "awaiting_live_open"},
     }
-    if df is None or len(df) < max(MIN_CANDLES, DEFAULT_CONTEXT_LONG):
-        required = max(MIN_CANDLES, DEFAULT_CONTEXT_LONG)
-        result["reasons"].append(f"Se requieren al menos {required} velas M1 cerradas para evaluar estructura de 20/50 velas; recibidas: {0 if df is None else len(df)}.")
-        return result
-    try:
-        candles = [_candle(row) for _, row in df.iterrows()]
-    except Exception as exc:
-        result["reasons"].append(f"No se pudieron leer las velas OHLC: {exc}")
-        return result
-    result.update(_full_market_diagnostics(candles))
-    result["entry_structure"] = _entry_structure(candles)
-    result["historical_candles"] = _historical_candle_snapshot(df, candles, 60)
-    if any(x["range"] <= 0 for x in candles[-11:]):
-        result["reasons"].append("Hay velas recientes sin rango válido; no se genera señal.")
+    if df is None or len(df) < MIN_CANDLES:
+        result["reasons"].append(
+            f"Se requieren al menos {MIN_CANDLES} velas M1 cerradas; recibidas: {0 if df is None else len(df)}."
+        )
         return result
 
-    recent5 = candles[-5:]
-    result["bullish_count"] = sum(x["direction"] > 0 for x in recent5)
-    result["bearish_count"] = sum(x["direction"] < 0 for x in recent5)
-    result["doji_count"] = sum(x["direction"] == 0 for x in recent5)
-    pressure5 = _five_candle_pressure(candles, config)
-    result["five_candle_pressure"] = pressure5
+    candles = [_candle(row) for _, row in df.iterrows()]
+    if any(item["range"] <= 0 for item in candles[-10:]):
+        result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
+        return result
+
     last = candles[-1]
-    ctx20 = _context_stats(candles, DEFAULT_CONTEXT_SHORT)
-    ctx50 = _context_stats(candles, DEFAULT_CONTEXT_LONG)
-    if ctx20 and ctx50:
-        result.update({
-            "context_ready": True,
-            "context_20_direction": "ALCISTA" if ctx20["direction"] > 0 else ("BAJISTA" if ctx20["direction"] < 0 else "NEUTRAL"),
-            "context_50_direction": "ALCISTA" if ctx50["direction"] > 0 else ("BAJISTA" if ctx50["direction"] < 0 else "NEUTRAL"),
-            "context_20_efficiency": round(ctx20["efficiency"], 4),
-            "context_50_efficiency": round(ctx50["efficiency"], 4),
-            "context_20_bull_bear": f"{ctx20['bull']}/{ctx20['bear']}",
-            "context_50_bull_bear": f"{ctx50['bull']}/{ctx50['bear']}",
-        })
-    result["last_force_pct"] = round(last["body_ratio"] * 100, 1)
-    result["last_color"] = "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI")
-
-    if last["direction"] == 0:
-        result["reasons"].append("La última vela cerró en doji; se espera otra vela cerrada.")
-        return result
-    if last["body_ratio"] < min_body:
-        result["reasons"].append(f"Cuerpo de la última vela {last['body_ratio']:.2f}; mínimo {min_body:.2f}.")
+    previous = candles[-2]
+    prior = candles[-9:-1]
+    if len(prior) < 6:
+        result["reasons"].append("No hay contexto suficiente para evaluar debilidad.")
         return result
 
-    candidates, details = _evaluate(candles, config)
-    # El Worker opera exclusivamente continuidad: impulso, presión sostenida,
-    # retroceso con reanudación y ruptura confirmada. Se excluyen rechazos y barridos.
-    continuation_names = {
-        "IMPULSO", "PRESION_5_VELAS", "RETROCESO_Y_REANUDACION",
-        "RUPTURA_ALCISTA", "RUPTURA_BAJISTA", "REVERSIÓN_CONFIRMADA",
-    }
-    candidates = [item for item in candidates if item.get("logic") in continuation_names]
-    result.update(details)
-    market = result.get("market_report", {})
-    result["rsi_14"] = market.get("rsi_14")
-    result["ema_alignment"] = market.get("ema_alignment")
+    # La dirección previa se estima con el avance neto y los cuerpos ponderados;
+    # no se exige una secuencia fija de velas del mismo color.
+    weighted = sum(x["direction"] * x["body"] for x in prior)
+    net = prior[-1]["close"] - prior[0]["open"]
+    trend_direction = 1 if weighted > 0 and net > 0 else (-1 if weighted < 0 and net < 0 else 0)
+    if not trend_direction:
+        result["reasons"].append("No existe un impulso previo suficientemente definido.")
+        return result
 
-    # Indicadores y contextos aportan ajustes graduales. RSI alto/bajo se trata
-    # como extensión, no como señal de giro por sí solo.
-    market = result.get("market_report", {})
-    for candidate in candidates:
-        side = candidate["direction"]
-        expected = "ALCISTA" if side == "call" else "BAJISTA"
-        adjustment = 0.0
-        ema_alignment = market.get("ema_alignment")
-        if ema_alignment == expected:
-            adjustment += 2.0
-        elif ema_alignment in ("ALCISTA", "BAJISTA"):
-            adjustment -= 2.0
-        macd = float(market.get("macd_12_26", 0.0))
-        if (side == "call" and macd > 0) or (side == "put" and macd < 0):
-            adjustment += 1.0
-        elif (side == "call" and macd < 0) or (side == "put" and macd > 0):
-            adjustment -= 1.0
-        adjustment = max(-8.0, min(8.0, adjustment))
-        candidate["pre_technical_score"] = candidate["score"]
-        candidate["technical_adjustment"] = round(adjustment, 2)
-        candidate["score"] = round(max(0.0, min(100.0, candidate["score"] + adjustment)), 1)
+    recent = prior[-3:]
+    earlier = prior[:-3]
+    recent_body = median([x["body"] for x in recent]) if recent else 0.0
+    earlier_body = median([x["body"] for x in earlier]) if earlier else 0.0
+    body_contraction = (
+        max(0.0, min(1.0, 1.0 - recent_body / earlier_body))
+        if earlier_body > 0 else 0.0
+    )
+    trend_wick = (
+        median([x["upper_ratio"] for x in recent])
+        if trend_direction > 0 else median([x["lower_ratio"] for x in recent])
+    )
+    prior_total_range = sum(x["range"] for x in prior)
+    prior_efficiency = abs(net) / max(prior_total_range, 1e-12)
+    progress_stall = max(0.0, min(1.0, 1.0 - prior_efficiency / 0.55))
+    opposite_count = sum(x["direction"] == -trend_direction for x in recent)
+    weakness_score = (
+        body_contraction * 38.0
+        + min(1.0, trend_wick / 0.55) * 32.0
+        + progress_stall * 20.0
+        + min(1.0, opposite_count / 2.0) * 10.0
+    )
+    weakness_min = max(25.0, min(85.0, float(config.get("weakness_min_score", 38.0))))
+    weakness_detected = weakness_score >= weakness_min
+    prior_direction = "ALCISTA" if trend_direction > 0 else "BAJISTA"
+    result.update({
+        "prior_pressure_direction": prior_direction,
+        "weakness_score": round(weakness_score, 1),
+        "weakness_detected": bool(weakness_detected),
+        "body_contraction": round(body_contraction, 3),
+        "trend_rejection_wick_ratio": round(trend_wick, 3),
+        "prior_progress_efficiency": round(prior_efficiency, 3),
+        "opposite_candles_in_recent_context": opposite_count,
+        "last_force_pct": round(last["body_ratio"] * 100, 1),
+        "bullish_count": sum(x["direction"] > 0 for x in candles[-10:]),
+        "bearish_count": sum(x["direction"] < 0 for x in candles[-10:]),
+        "doji_count": sum(x["direction"] == 0 for x in candles[-10:]),
+        "net_progress": round(net / max(prior_total_range, 1e-12), 3),
+        "market_report": {},
+        "entry_structure": {
+            "prior_pressure": prior_direction,
+            "weakness_score": round(weakness_score, 1),
+            "body_contraction": round(body_contraction, 3),
+            "rejection_wick_ratio": round(trend_wick, 3),
+            "prior_progress_efficiency": round(prior_efficiency, 3),
+            "reversal_candle_direction": "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI"),
+            "reversal_body_ratio": round(last["body_ratio"], 3),
+        },
+    })
 
-    # Ajuste suave por recorrido disponible hasta la zona contraria.
-    # No bloquea señales: reduce gradualmente la puntuación cuando el precio
-    # está demasiado cerca de la resistencia (CALL) o del soporte (PUT).
-    # La escala usa el rango mediano reciente para adaptarse a la volatilidad.
-    typical = float(details.get("typical_recent_range") or 0.0)
-    support_distance = details.get("support_distance")
-    resistance_distance = details.get("resistance_distance")
-    room_factor = float(config.get("zone_room_penalty_factor", 1.0))
-    room_factor = max(0.0, min(1.5, room_factor))
-    trend_penalty = float(config.get("countertrend_penalty", 3.0))
-    trend_penalty = max(0.0, min(8.0, trend_penalty))
-    for candidate in candidates:
-        direction = candidate["direction"]
-        # Un nivel ya superado no se considera obstáculo delante del precio.
-        room = resistance_distance if direction == "call" else support_distance
-        zone_penalty = 0.0
-        room_in_ranges = None
-        if typical > 0 and room is not None and float(room) >= 0:
-            room_in_ranges = float(room) / typical
-            if room_in_ranges < 0.25:
-                zone_penalty = 8.0
-            elif room_in_ranges < 0.50:
-                zone_penalty = 5.5
-            elif room_in_ranges < 0.75:
-                zone_penalty = 3.0
-            elif room_in_ranges < 1.00:
-                zone_penalty = 1.0
+    if not weakness_detected:
+        result["reasons"].append(
+            f"Sin debilidad suficiente: puntuación {weakness_score:.1f}, mínimo {weakness_min:.1f}."
+        )
+        return result
 
-        # Riesgo de rebote tras una vela contraria relativamente amplia.
-        # Es una penalización gradual, nunca un bloqueo: conserva señales
-        # de continuación cuando el impulso posterior es suficientemente fuerte.
-        previous = candles[-2]
-        opposite_previous = (direction == "put" and previous["direction"] > 0) or (
-            direction == "call" and previous["direction"] < 0
-        )
-        rebound_ratio = (previous["body"] / typical) if typical > 0 and opposite_previous else 0.0
-        rebound_penalty = 0.0
-        if rebound_ratio >= 0.70:
-            rebound_penalty = min(4.0, (rebound_ratio - 0.70) * 5.0 + 1.0)
-        rebound_factor = max(0.0, min(1.5, float(config.get("rebound_risk_penalty_factor", 1.0))))
-        rebound_penalty *= rebound_factor
-
-        # Recuperacion tras vela contraria fuerte: evidencia observada en USDARS
-        # (M1 ganadora), aplicada con prudencia y solo como bonus, nunca como
-        # señal independiente ni como anulacion de los guards de zona/riesgo.
-        expected = "ALCISTA" if direction == "call" else "BAJISTA"
-        previous_counter_strong = (
-            opposite_previous and previous["body_ratio"] >= float(
-                config.get("recovery_previous_opposite_body_min", 0.65)
-            )
-        )
-        recovery_context_aligned = (
-            details.get("context_20_direction") == expected
-            and details.get("context_50_direction") == expected
-        )
-        recovery_confirmed = (
-            candidate.get("logic") in {"IMPULSO", "RETROCESO_Y_REANUDACION"}
-            and previous_counter_strong
-            and last["direction"] == (1 if direction == "call" else -1)
-            and last["body_ratio"] >= float(config.get("recovery_last_body_min", 0.48))
-            and recovery_context_aligned
-        )
-        recovery_bonus = (
-            max(0.0, min(3.0, float(config.get("counter_candle_recovery_bonus", 2.0))))
-            if recovery_confirmed else 0.0
-        )
-        opposite = "BAJISTA" if direction == "call" else "ALCISTA"
-        context20 = details.get("context_20_direction")
-        context50 = details.get("context_50_direction")
-        context20_opposes = context20 == opposite
-        context50_opposes = context50 == opposite
-        # El contexto largo ya no desaparece cuando el corto intenta girar:
-        # se aplica una penalización parcial si solo 50 velas contradicen la señal.
-        if context20_opposes and context50_opposes:
-            context_penalty = trend_penalty
-        elif context50_opposes:
-            efficiency50 = float(details.get("context_50_efficiency") or 0.0)
-            context_penalty = trend_penalty * (0.75 if efficiency50 >= 0.02 else 0.35)
-        elif context20_opposes:
-            context_penalty = trend_penalty * 0.50
-        else:
-            context_penalty = 0.0
-
-        rsi = float(market.get("rsi_14", 50.0) or 50.0)
-        rsi_start = float(config.get("rsi_extension_start", 70.0))
-        rsi_full = max(rsi_start + 1.0, float(config.get("rsi_extension_full", 80.0)))
-        rsi_max_penalty = max(0.0, min(12.0, float(config.get("rsi_extension_penalty_max", 8.0))))
-        directional_rsi = rsi if direction == "call" else (100.0 - rsi)
-        rsi_extension_penalty = 0.0
-        if directional_rsi > rsi_start:
-            rsi_extension_penalty = min(
-                rsi_max_penalty,
-                (directional_rsi - rsi_start) / (rsi_full - rsi_start) * rsi_max_penalty,
-            )
-
-        # El rechazo comprador dentro de una vela PUT se evalúa aparte:
-        # desde 35% reduce score; desde 45% exige ruptura bajista y M1 bajista.
-        lower_wick_blocked, lower_wick_reason, lower_wick_penalty, lower_wick_pct, lower_wick_confirmed = (
-            _put_lower_wick_rebound_guard(candidate, details, market, config)
-        )
-        upper_wick_blocked, upper_wick_reason, upper_wick_penalty, upper_wick_pct, upper_wick_confirmed = (
-            _call_upper_wick_rejection_guard(candidate, details, market, config)
-        )
-
-        # No se descartan familias completas de estrategia. Rechazos,
-        # barridos y rupturas se evalúan con sus propios criterios y los demás
-        # guards de riesgo siguen aplicándose a las continuaciones.
-        continuation_blocked = False
-        continuation_reason = ""
-        extension_blocked, extension_reason = _continuation_extension_guard(
-            candidate, details, market, config
-        )
-        zone_blocked, zone_reason = _continuation_zone_proximity_guard(
-            candidate, details, config
-        )
-        if candidate.get("logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
-            alignment_blocked, alignment_reason = False, ""
-        else:
-            alignment_blocked, alignment_reason = _continuation_alignment_guard(
-                candidate, details, market, config
-            )
-        room_blocked, room_reason = _continuation_room_guard(
-            candidate, details, market, config
-        )
-        breakout_blocked, breakout_reason = _breakout_exhaustion_guard(
-            candidate, details, market, config
-        )
-        late_impulse_blocked, late_impulse_reason = _continuation_late_impulse_guard(
-            candidate, details, market, config
-        )
-        intrabar_penalty, intrabar_blocked, intrabar_reason, intrabar_metrics = _intrabar_guard(
-            candidate, intrabar_observation, config
-        )
-        pressure_blocked = False
-        pressure_reason = ""
-        pressure_sign = int(pressure5.get("direction_sign", 0) or 0)
-        candidate_sign = 1 if direction == "call" else -1
-        if pressure5.get("active") and pressure_sign == -candidate_sign:
-            pressure_blocked = True
-            pressure_reason = (
-                f"Presión contraria en últimas cinco velas: "
-                f"{pressure5.get('pressure_count')}/5 {pressure5.get('direction')}; "
-                "se bloquea la entrada contra el flujo dominante."
-            )
-        elif pressure5.get("exhausted") and pressure_sign == candidate_sign:
-            pressure_blocked = True
-            pressure_reason = (
-                f"Presión {pressure5.get('direction')} extendida: 5/5 velas, "
-                f"neto={pressure5.get('net_ranges')} rangos y expansión final="
-                f"{pressure5.get('last_body_expansion')}; se evita perseguir el movimiento."
-            )
-        candidate["five_candle_pressure_blocked"] = bool(pressure_blocked)
-        candidate["five_candle_pressure_reason"] = pressure_reason
-        candidate["five_candle_pressure"] = pressure5
-        candidate["intrabar_penalty"] = intrabar_penalty
-        candidate["intrabar_guard_blocked"] = bool(intrabar_blocked)
-        candidate["intrabar_guard_reason"] = intrabar_reason
-        candidate["intrabar_metrics"] = intrabar_metrics
-        blocked_by_guard = (
-            continuation_blocked or extension_blocked or zone_blocked or alignment_blocked
-            or room_blocked or breakout_blocked or late_impulse_blocked or intrabar_blocked
-            or pressure_blocked or lower_wick_blocked or upper_wick_blocked
-        )
-        guard_reason = (
-            continuation_reason or extension_reason or zone_reason or alignment_reason
-            or room_reason or breakout_reason or late_impulse_reason or intrabar_reason
-            or pressure_reason or lower_wick_reason or upper_wick_reason
-        )
-        candidate["continuation_only_blocked"] = bool(continuation_blocked)
-        candidate["continuation_only_reason"] = continuation_reason
-        candidate["room_guard_blocked"] = bool(room_blocked)
-        candidate["room_guard_reason"] = room_reason
-        candidate["alignment_guard_blocked"] = bool(alignment_blocked)
-        candidate["alignment_guard_reason"] = alignment_reason
-        candidate["breakout_exhaustion_guard_blocked"] = bool(breakout_blocked)
-        candidate["breakout_exhaustion_guard_reason"] = breakout_reason
-        candidate["breakout_exhaustion_risk_score"] = candidate.get("breakout_exhaustion_risk_score", 0)
-        candidate["breakout_exhaustion_flags"] = candidate.get("breakout_exhaustion_flags", {})
-        candidate["breakout_exhaustion_room_ranges"] = candidate.get("breakout_exhaustion_room_ranges")
-        candidate["late_impulse_guard_blocked"] = bool(late_impulse_blocked)
-        candidate["late_impulse_guard_reason"] = late_impulse_reason
-        candidate["intrabar_guard_blocked"] = bool(intrabar_blocked)
-        candidate["intrabar_guard_reason"] = intrabar_reason
-        candidate["intrabar_penalty"] = intrabar_penalty
-        candidate["intrabar_metrics"] = intrabar_metrics
-        total_penalty = (
-            (zone_penalty * room_factor)
-            + context_penalty
-            + rebound_penalty
-            + rsi_extension_penalty
-            - recovery_bonus
-            + lower_wick_penalty
-            + upper_wick_penalty
-            + intrabar_penalty
-        )
-        candidate["raw_score"] = candidate["score"]
-        candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
-        candidate["rebound_risk_penalty"] = round(rebound_penalty, 2)
-        candidate["counter_candle_recovery_confirmed"] = bool(recovery_confirmed)
-        candidate["counter_candle_recovery_bonus"] = round(recovery_bonus, 2)
-        candidate["previous_counter_candle_ratio"] = round(rebound_ratio, 3)
-        candidate["countertrend_penalty"] = round(context_penalty, 2)
-        candidate["rsi_extension_penalty"] = round(rsi_extension_penalty, 2)
-        candidate["put_lower_wick_pct"] = lower_wick_pct
-        candidate["put_lower_wick_penalty"] = lower_wick_penalty
-        candidate["put_lower_wick_confirmation"] = bool(lower_wick_confirmed)
-        candidate["put_lower_wick_guard_blocked"] = bool(lower_wick_blocked)
-        candidate["put_lower_wick_guard_reason"] = lower_wick_reason
-        candidate["call_upper_wick_pct"] = upper_wick_pct
-        candidate["call_upper_wick_penalty"] = upper_wick_penalty
-        candidate["call_upper_wick_confirmation"] = bool(upper_wick_confirmed)
-        candidate["call_upper_wick_guard_blocked"] = bool(upper_wick_blocked)
-        candidate["call_upper_wick_guard_reason"] = upper_wick_reason
-        candidate["blocked_by_guard"] = bool(blocked_by_guard)
-        candidate["guard_reason"] = guard_reason
-        candidate["score"] = round(max(0.0, candidate["score"] - total_penalty), 1)
-
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-    result["candidates"] = candidates
-    if candidates:
-        top_direction = candidates[0]["direction"]
-        result["candidate_count_same_direction"] = sum(
-            1 for item in candidates if item["direction"] == top_direction
-        )
-        result["guarded_candidates"] = sum(
-            1 for item in candidates if item.get("blocked_by_guard", False)
+    # Confirmación temprana: la vela cerrada debe girar contra el impulso,
+    # superar al menos el punto medio de la vela previa y mostrar cuerpo real.
+    body_min = max(0.25, min(0.75, float(config.get("reversal_body_min_ratio", 0.32))))
+    if trend_direction > 0:
+        direction = "put"
+        midpoint = (previous["open"] + previous["close"]) / 2.0
+        reversal_confirmed = (
+            last["direction"] < 0
+            and last["body_ratio"] >= body_min
+            and last["close"] < midpoint
+            and (last["close"] < previous["low"] or last["upper_ratio"] >= 0.22)
         )
     else:
-        result["candidate_count_same_direction"] = 0
-        result["guarded_candidates"] = 0
-    if not candidates:
-        result["reasons"].append("Ninguna lógica adaptativa encontró una configuración confirmada.")
-        return result
+        direction = "call"
+        midpoint = (previous["open"] + previous["close"]) / 2.0
+        reversal_confirmed = (
+            last["direction"] > 0
+            and last["body_ratio"] >= body_min
+            and last["close"] > midpoint
+            and (last["close"] > previous["high"] or last["lower_ratio"] >= 0.22)
+        )
 
-    eligible = [x for x in candidates if not x.get("blocked_by_guard", False)]
-    best_diag = eligible[0] if eligible else candidates[0]
-    result.update({
-        "zone_room_penalty": best_diag.get("zone_room_penalty", 0.0),
-        "rebound_risk_penalty": best_diag.get("rebound_risk_penalty", 0.0),
-        "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
-        "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
-        "rsi_extension_penalty": best_diag.get("rsi_extension_penalty", 0.0),
-        "breakout_exhaustion_risk_score": best_diag.get("breakout_exhaustion_risk_score", 0),
-        "breakout_exhaustion_flags": best_diag.get("breakout_exhaustion_flags", {}),
-        "breakout_exhaustion_room_ranges": best_diag.get("breakout_exhaustion_room_ranges"),
-        "breakout_exhaustion_guard_blocked": best_diag.get("breakout_exhaustion_guard_blocked", False),
-        "breakout_exhaustion_guard_reason": best_diag.get("breakout_exhaustion_guard_reason", ""),
-        "put_lower_wick_pct": best_diag.get("put_lower_wick_pct", 0.0),
-        "put_lower_wick_penalty": best_diag.get("put_lower_wick_penalty", 0.0),
-        "put_lower_wick_confirmation": best_diag.get("put_lower_wick_confirmation", False),
-        "put_lower_wick_guard_blocked": best_diag.get("put_lower_wick_guard_blocked", False),
-        "put_lower_wick_guard_reason": best_diag.get("put_lower_wick_guard_reason", ""),
-        "call_upper_wick_pct": best_diag.get("call_upper_wick_pct", 0.0),
-        "call_upper_wick_penalty": best_diag.get("call_upper_wick_penalty", 0.0),
-        "call_upper_wick_confirmation": best_diag.get("call_upper_wick_confirmation", False),
-        "call_upper_wick_guard_blocked": best_diag.get("call_upper_wick_guard_blocked", False),
-        "call_upper_wick_guard_reason": best_diag.get("call_upper_wick_guard_reason", ""),
-        "score_before_context_adjustment": best_diag.get("raw_score", best_diag["score"]),
-        "candidate_direction": best_diag.get("direction"),
-        "candidate_logic": best_diag.get("logic"),
-        "continuation_guard": bool(not eligible and any(x.get("blocked_by_guard") for x in candidates)),
-        "continuation_guard_reason": (
-            next((x.get("guard_reason") for x in candidates if x.get("blocked_by_guard")), "")
-            if not eligible else ""
-        ),
-        "intrabar_guard_blocked": bool(best_diag.get("intrabar_guard_blocked", False)),
-        "five_candle_pressure": best_diag.get("five_candle_pressure", pressure5),
-        "five_candle_pressure_blocked": bool(best_diag.get("five_candle_pressure_blocked", False)),
-        "five_candle_pressure_reason": best_diag.get("five_candle_pressure_reason", ""),
-        "intrabar_confirmed": bool((best_diag.get("intrabar_metrics") or {}).get("direction_confirmed", False)),
-        "intrabar_guard_reason": best_diag.get("intrabar_guard_reason", ""),
-        "intrabar_penalty": best_diag.get("intrabar_penalty", 0.0),
-        "intrabar_metrics": best_diag.get("intrabar_metrics", {}),
-        "available_room_ranges": round(
-            max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
-            3
-        ) if typical > 0 else None,
-    })
-    if not eligible:
-        result["reasons"].append(result["continuation_guard_reason"] or "Todas las candidatas quedaron bloqueadas por filtros experimentales.")
-        result["score"] = 0.0
-        result["force_pct"] = 0.0
-        result["confidence"] = 0.0
-        return result
-
-    best = eligible[0]
-    opposite = next((x for x in eligible[1:] if x["direction"] != best["direction"]), None)
-    margin = best["score"] - opposite["score"] if opposite else 100.0
-    result["score"] = best["score"]
-    result["force_pct"] = best["score"]
-    result["confidence"] = best["score"]
-    result["selected_logic"] = best["logic"]
-    result["strategy"] = best["logic"]
-    result["last_opposite_wick_pct"] = round((last["upper_ratio"] if best["direction"] == "call" else last["lower_ratio"]) * 100, 1)
-    result["net_progress"] = (last["close"] - candles[-5]["open"]) / max(sum(x["range"] for x in candles[-5:]), 1e-12)
-
-    if best["score"] < min_score:
-        result["reasons"].append(f"Mejor lógica {best['logic']} obtuvo {best['score']:.1f}; mínimo {min_score:.1f}.")
-        return result
-    if min_force_pct > 0 and best["score"] < min_force_pct:
+    result["reversal_confirmed"] = bool(reversal_confirmed)
+    if not reversal_confirmed:
         result["reasons"].append(
-            f"Fuerza {best['score']:.1f} inferior al mínimo evolutivo aprobado {min_force_pct:.1f}."
+            "Hay debilidad del impulso, pero todavía no existe una vela contraria con confirmación de reversión."
         )
         return result
-    if opposite and margin < min_margin:
-        result["reasons"].append(f"Hay conflicto entre lógicas CALL/PUT; diferencia {margin:.1f}, mínimo {min_margin:.1f}.")
-        return result
 
-    result["signal"] = (best["direction"], best["score"], f"ADAPTATIVA | {best['logic']}")
-    result["reasons"].append(best["reason"])
+    score = min(96.0, 48.0 + weakness_score * 0.32 + last["body_ratio"] * 18.0)
+    reason = (
+        f"Debilidad {prior_direction.lower()} detectada ({weakness_score:.1f}/100) "
+        f"y reversión {'bajista' if direction == 'put' else 'alcista'} confirmada en M1."
+    )
+    candidate = _candidate("DEBILIDAD_Y_REVERSIÓN", direction, score, reason)
+    candidate.update({
+        "weakness_score": round(weakness_score, 1),
+        "prior_pressure_direction": prior_direction,
+        "reversal_body_ratio": round(last["body_ratio"], 3),
+        "reversal_wick_ratio": round(last["upper_ratio"] if direction == "put" else last["lower_ratio"], 3),
+    })
+    result["candidates"] = [candidate]
+    result.update({
+        "candidate_direction": direction,
+        "candidate_logic": "DEBILIDAD_Y_REVERSIÓN",
+        "selected_logic": "DEBILIDAD_Y_REVERSIÓN",
+        "strategy": "DEBILIDAD_Y_REVERSIÓN",
+        "score": round(score, 1),
+        "force_pct": round(score, 1),
+        "confidence": round(score, 1),
+        "signal": (direction, round(score, 1), "DEBILIDAD_Y_REVERSIÓN"),
+        "reasons": [reason],
+    })
     return result
-
 
 def get_reversal_analysis(df, min_force_pct=None, config=None, intrabar_observation=None):
     """Calcula una sola vez el diagnóstico completo y la señal M1."""
