@@ -16,7 +16,7 @@ import requests
 from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_signal, get_reversal_diagnostics, history_guard_decision
+from strategy import get_reversal_analysis, history_guard_decision
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -1225,31 +1225,28 @@ def connect():
             # de algunas versiones de iqoptionapi solo contiene unos pocos OTC.
             refresh_opcodes = getattr(candidate, "update_ACTIVES_OPCODE", None)
             if callable(refresh_opcodes):
-                finished = threading.Event()
-                refresh_error = {"value": None}
                 def _refresh_opcodes_worker():
                     try:
                         refresh_opcodes()
+                        logging.info(
+                            "CATALOGO_ACTIVES_ACTUALIZADO | símbolos_reconocidos=%s",
+                            len(candidate.get_all_ACTIVES_OPCODE() or {})
+                        )
                     except Exception as exc:
-                        refresh_error["value"] = exc
-                    finally:
-                        finished.set()
+                        logging.warning(
+                            "CATALOGO_ACTIVES_REFRESH_INCOMPLETO | error=%s | "
+                            "el ciclo M1 no espera esta actualización.",
+                            str(exc)[:220]
+                        )
                 threading.Thread(
                     target=_refresh_opcodes_worker,
                     name="iq-active-opcodes-refresh",
                     daemon=True,
                 ).start()
-                if finished.wait(12.0) and refresh_error["value"] is None:
-                    logging.info(
-                        "CATALOGO_ACTIVES_ACTUALIZADO | símbolos_reconocidos=%s",
-                        len(candidate.get_all_ACTIVES_OPCODE() or {})
-                    )
-                else:
-                    logging.warning(
-                        "CATALOGO_ACTIVES_REFRESH_INCOMPLETO | timeout_o_error=%s | "
-                        "la compatibilidad se verificará con ACTIVES antes de habilitar el universo OTC.",
-                        refresh_error["value"] or "timeout 12s"
-                    )
+                logging.info(
+                    "CATALOGO_ACTIVES_REFRESH_ASYNC | no_bloquea_conexion=true | "
+                    "compatibilidad=validada_antes_de_operar"
+                )
             else:
                 logging.warning(
                     "CATALOGO_ACTIVES_REFRESH_NO_DISPONIBLE | iqoptionapi no expone "
@@ -2455,6 +2452,7 @@ def run():
                 )
 
                 candidates_to_trade = []
+                analysis_started_at = time.monotonic()
                 for index, pair in enumerate(ordered_pairs, start=1):
                     now = int(time.time())
                     if now // 60 != current_minute:
@@ -2480,12 +2478,13 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         candle_from = candle_epoch(df.iloc[-1])
                         intrabar_observation = get_intrabar_observation(pair, candle_from)
-                        diag = get_reversal_diagnostics(
+                        # Diagnóstico y señal salen de una sola evaluación M1.
+                        # Antes se ejecutaba _analyze dos veces por cada par.
+                        analysis_result = get_reversal_analysis(
                             df, config=evo_cfg, intrabar_observation=intrabar_observation
                         ) or {}
-                        signal = get_reversal_signal(
-                            df, config=evo_cfg, intrabar_observation=intrabar_observation
-                        )
+                        signal = analysis_result.pop("signal", None)
+                        diag = analysis_result
                         if diag.get("candidate_logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
                             logging.info(
                                 "BREAKOUT_EXHAUSTION_FILTER | par=%s | dirección=%s | bloqueada=%s | "
@@ -2671,6 +2670,13 @@ def run():
                     except Exception:
                         logging.exception("Error analizando el par %s; se continúa con el siguiente.", pair)
                         continue
+
+                logging.info(
+                    "M1_ANALYSIS_BATCH | pares_validos=%s/%s | duracion_ms=%.1f | fuente=%s",
+                    analyzed, len(ordered_pairs),
+                    (time.monotonic() - analysis_started_at) * 1000.0,
+                    "STREAM" if stream_mode_this_cycle else "GET_CANDLES"
+                )
 
                 # El universo solo queda habilitado si los nueve pares entregaron
                 # al menos 50 velas M1 válidas en este mismo ciclo.
