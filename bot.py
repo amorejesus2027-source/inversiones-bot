@@ -72,7 +72,7 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 45  # Comienza al abrir el minuto para preparar la señal antes de la ventana de entrada.
+ANALYSIS_START = 0  # El análisis M1 comienza al abrir el minuto; no se inicia tarde.
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
@@ -2152,7 +2152,7 @@ def run():
                 logging.info("DIAGNÓSTICO | intentando reconectar Redis sin detener M1.")
                 redis_connect()
 
-            if seconds >= ANALYSIS_START and current_minute != ULTIMA_VELA_ANALIZADA:
+            if (ANALYSIS_START <= seconds < ENTRY_END) and current_minute != ULTIMA_VELA_ANALIZADA:
                 logging.info(
                     "INICIO CICLO M1 | minuto_epoch=%s | segundo=%s | fuente_reloj=UTC_RAILWAY",
                     current_minute, seconds
