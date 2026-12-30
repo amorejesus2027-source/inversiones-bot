@@ -328,27 +328,6 @@ def _full_market_diagnostics(candles):
     atr14 = sum(trs[-14:]) / max(1, len(trs[-14:]))
     last = candles[-1]
 
-    def aggregate_context(size):
-        # Agrega bloques completos M1 en velas sintéticas; no consulta feeds externos.
-        source = candles[-(size * 12):]
-        groups = []
-        usable = len(source) - (len(source) % size)
-        source = source[-usable:] if usable else []
-        for start in range(0, len(source), size):
-            block = source[start:start + size]
-            if len(block) != size:
-                continue
-            groups.append({"open": block[0]["open"], "close": block[-1]["close"],
-                           "high": max(x["high"] for x in block),
-                           "low": min(x["low"] for x in block)})
-        recent = groups[-6:]
-        up = sum(x["close"] > x["open"] for x in recent)
-        down = sum(x["close"] < x["open"] for x in recent)
-        direction = "ALCISTA" if up > down else ("BAJISTA" if down > up else "NEUTRAL")
-        return {"direction": direction, "bullish": up, "bearish": down,
-                "bars": len(recent), "high": max((x["high"] for x in recent), default=0.0),
-                "low": min((x["low"] for x in recent), default=0.0)}
-
     recent10 = candles[-10:]
     recent20 = candles[-20:]
     last3 = candles[-3:]
@@ -360,14 +339,13 @@ def _full_market_diagnostics(candles):
     return {
         "market_report": {
             "last_body_to_median_range": round(last_body_to_median_range, 4),
-            "data_source": "OHLC IQ OPTION M1; velas cerradas; M5/M15 sintéticas agregadas desde M1",
+            "data_source": "OHLC IQ OPTION M1 exclusivamente; solo velas M1 cerradas",
             "last_3_directions": ["ALCISTA" if x["direction"] > 0 else ("BAJISTA" if x["direction"] < 0 else "DOJI") for x in last3],
             "last_10_counts": {"bullish": sum(x["direction"] > 0 for x in recent10), "bearish": sum(x["direction"] < 0 for x in recent10), "doji": sum(x["direction"] == 0 for x in recent10)},
             "last_20_counts": {"bullish": sum(x["direction"] > 0 for x in recent20), "bearish": sum(x["direction"] < 0 for x in recent20), "doji": sum(x["direction"] == 0 for x in recent20)},
             "ema_9": round(ema9, 8), "ema_21": round(ema21, 8), "ema_50": round(ema50, 8),
             "ema_alignment": "ALCISTA" if ema9 > ema21 > ema50 else ("BAJISTA" if ema9 < ema21 < ema50 else "MIXTA"),
             "rsi_14": round(rsi, 2), "macd_12_26": round(macd, 8), "atr_14": round(atr14, 8),
-            "m5_synthetic": aggregate_context(5), "m15_synthetic": aggregate_context(15),
             "recent_20_high": recent_high, "recent_20_low": recent_low,
             "breakout_up": bool(last["close"] > recent_high), "breakout_down": bool(last["close"] < recent_low),
             "last_candle": {"open": last["open"], "high": last["high"], "low": last["low"], "close": last["close"],
@@ -507,7 +485,7 @@ def _continuation_late_impulse_guard(candidate, details, market, config):
 
 
 def _continuation_alignment_guard(candidate, details, market, config):
-    """Bloquea continuaciones con contexto M5/largo contrario o vela muy débil.
+    """Bloquea continuaciones con contexto M1/largo contrario o vela muy débil.
     Los patrones de reversión y rechazo quedan fuera de este filtro.
     """
     enabled = config.get("continuation_alignment_guard_enabled", True)
@@ -517,11 +495,10 @@ def _continuation_alignment_guard(candidate, details, market, config):
         return False, ""
     side = str(candidate.get("direction", "")).lower()
     opposite = "BAJISTA" if side == "call" else "ALCISTA"
-    m5 = str(details.get("m5_direction", market.get("m5_direction", "NEUTRAL"))).upper()
     long_context = str(details.get("context_50_direction", "NEUTRAL")).upper()
     breakout = bool(market.get("breakout_up" if side == "call" else "breakout_down"))
-    if m5 == opposite and long_context == opposite and not breakout:
-        return True, f"Continuación {side.upper()} bloqueada: M5 y contexto de 50 velas contradicen la señal, sin ruptura."
+    if long_context == opposite and not breakout:
+        return True, f"Continuación {side.upper()} bloqueada: el contexto de 50 velas M1 contradice la señal, sin ruptura."
     body_pct = float(details.get("last_body_ratio_pct", market.get("last_body_ratio_pct", 100.0)) or 0.0)
     min_body = float(config.get("continuation_min_body_pct", 30.0))
     if body_pct < min_body and not breakout:
@@ -583,7 +560,7 @@ def _put_lower_wick_rebound_guard(candidate, details, market, config):
     """Penaliza el rechazo comprador en velas PUT de continuación.
 
     Desde 35% la penalización crece gradualmente. Desde 45% se exige
-    confirmación adicional: ruptura bajista y M5 bajista. No es una
+    confirmación adicional: ruptura bajista y M1 bajista. No es una
     probabilidad ni afecta a patrones explícitos de reversión.
     """
     enabled = config.get("put_lower_wick_guard_enabled", True)
@@ -605,15 +582,14 @@ def _put_lower_wick_rebound_guard(candidate, details, market, config):
         penalty = min(max_penalty, (wick_pct - start_pct) / (block_pct - start_pct) * max_penalty)
 
     breakout_down = bool(market.get("breakout_down"))
-    m5_bearish = str(market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))).upper() == "BAJISTA"
-    confirmation = breakout_down and m5_bearish
+    confirmation = breakout_down
     blocked = wick_pct >= block_pct and not confirmation
     reason = ""
     if blocked:
         reason = (
             f"PUT de continuación bloqueada: mecha inferior {wick_pct:.1f}% "
             f">= {block_pct:.1f}% y falta confirmación adicional "
-            "(ruptura bajista con M5 bajista)."
+            "(ruptura bajista con M1 bajista)."
         )
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
@@ -639,15 +615,14 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
         penalty = min(max_penalty, (wick_pct - start_pct) / (confirm_pct - start_pct) * max_penalty)
 
     breakout_up = bool(market.get("breakout_up"))
-    m5_bullish = str(market.get("m5_direction", market.get("m5_synthetic", {}).get("direction", "NEUTRAL"))).upper() == "ALCISTA"
-    confirmation = breakout_up and m5_bullish
+    confirmation = breakout_up
     blocked = wick_pct >= confirm_pct and not confirmation
     reason = ""
     if blocked:
         reason = (
             f"CALL de continuación bloqueada: mecha superior {wick_pct:.1f}% "
             f">= {confirm_pct:.1f}% y falta confirmación adicional "
-            "(ruptura alcista con M5 alcista)."
+            "(ruptura alcista con M1 alcista)."
         )
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
@@ -760,8 +735,6 @@ def _analyze(df, config=None):
     market = result.get("market_report", {})
     result["rsi_14"] = market.get("rsi_14")
     result["ema_alignment"] = market.get("ema_alignment")
-    result["m5_direction"] = market.get("m5_synthetic", {}).get("direction")
-    result["m15_direction"] = market.get("m15_synthetic", {}).get("direction")
 
     # Indicadores y contextos aportan ajustes graduales. RSI alto/bajo se trata
     # como extensión, no como señal de giro por sí solo.
@@ -775,15 +748,6 @@ def _analyze(df, config=None):
             adjustment += 2.0
         elif ema_alignment in ("ALCISTA", "BAJISTA"):
             adjustment -= 2.0
-        # Las rupturas se validan solo con M1; no reciben bonificación ni
-        # penalización por las temporalidades sintéticas M5/M15.
-        if candidate.get("logic") not in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
-            for key in ("m5_synthetic", "m15_synthetic"):
-                trend = market.get(key, {}).get("direction")
-                if trend == expected:
-                    adjustment += 1.5
-                elif trend in ("ALCISTA", "BAJISTA"):
-                    adjustment -= 1.5
         macd = float(market.get("macd_12_26", 0.0))
         if (side == "call" and macd > 0) or (side == "put" and macd < 0):
             adjustment += 1.0
@@ -867,7 +831,7 @@ def _analyze(df, config=None):
             )
 
         # El rechazo comprador dentro de una vela PUT se evalúa aparte:
-        # desde 35% reduce score; desde 45% exige ruptura bajista y M5 bajista.
+        # desde 35% reduce score; desde 45% exige ruptura bajista y M1 bajista.
         lower_wick_blocked, lower_wick_reason, lower_wick_penalty, lower_wick_pct, lower_wick_confirmed = (
             _put_lower_wick_rebound_guard(candidate, details, market, config)
         )
