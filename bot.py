@@ -184,6 +184,15 @@ CANDLE_STREAM_API_ID = None
 CANDLE_STREAM_ATTEMPTED_API_ID = None
 CANDLE_STREAM_MODE = False
 
+# Observación intravela M1: muestrea el OHLC vivo desde el socket, sin enviar
+# órdenes ni alterar la señal. El resumen de la vela cerrada se adjunta al
+# diagnóstico del minuto siguiente para evaluación y aprendizaje en sombra.
+INTRABAR_SAMPLE_INTERVAL = max(0.5, float(os.getenv("INTRABAR_SAMPLE_INTERVAL", "0.8")))
+INTRABAR_LAST_POLL = 0.0
+INTRABAR_CURRENT = {}
+INTRABAR_COMPLETED = {}
+INTRABAR_LOCK = threading.RLock()
+
 
 def redis_connect():
     """Connect to Railway Redis. If REDIS_URL is configured, fail closed on errors."""
@@ -1475,6 +1484,149 @@ def get_stream_df(pair, server_time):
         return pd.DataFrame()
 
 
+def _intrabar_candle_summary(state):
+    """Resume muestras de precio tomadas durante una vela M1 ya terminada."""
+    samples = list(state.get("samples") or [])
+    closes = [float(item[1]) for item in samples]
+    if not closes:
+        return {"status": "insufficient", "samples": 0}
+    deltas = [b - a for a, b in zip(closes, closes[1:])]
+    signs = [1 if value > 0 else -1 if value < 0 else 0 for value in deltas]
+    nonzero = [value for value in signs if value]
+    direction_changes = sum(
+        1 for previous, current in zip(nonzero, nonzero[1:])
+        if previous != current
+    )
+    path = sum(abs(value) for value in deltas)
+    net = closes[-1] - closes[0]
+    reference = float(state.get("open") or closes[0] or 0.0)
+    highs = [float(item[2]) for item in samples]
+    lows = [float(item[3]) for item in samples]
+    high = max(highs) if highs else max(closes)
+    low = min(lows) if lows else min(closes)
+    scale = abs(reference) if reference else 0.0
+    range_pct = ((high - low) / scale * 100.0) if scale else 0.0
+    pullback_pct = ((high - closes[-1]) / scale * 100.0) if scale else 0.0
+    rebound_pct = ((closes[-1] - low) / scale * 100.0) if scale else 0.0
+    coverage_pct = min(100.0, len(samples) / 50.0 * 100.0)
+    return {
+        "status": "sampled" if len(samples) >= 20 else "insufficient",
+        "samples": len(samples),
+        "coverage_pct": round(coverage_pct, 1),
+        "duration_seconds": round(max(0.0, samples[-1][0] - samples[0][0]), 2),
+        "open": round(reference, 8),
+        "last_sample_close": round(closes[-1], 8),
+        "high_seen": round(high, 8),
+        "low_seen": round(low, 8),
+        "net_change_pct": round((net / scale) * 100.0, 5) if scale else 0.0,
+        "range_pct": round(range_pct, 5),
+        "path_efficiency": round(abs(net) / path, 4) if path else 0.0,
+        "direction_changes": direction_changes,
+        "pullback_from_high_pct": round(pullback_pct, 5),
+        "rebound_from_low_pct": round(rebound_pct, 5),
+        "use": "shadow_observation_only",
+    }
+
+
+def poll_intrabar_candles():
+    """Muestrea el OHLC vivo de cada par; nunca ejecuta órdenes."""
+    global INTRABAR_LAST_POLL
+    now = time.time()
+    if now - INTRABAR_LAST_POLL < INTRABAR_SAMPLE_INTERVAL:
+        return
+    INTRABAR_LAST_POLL = now
+    if (
+        not CANDLE_STREAM_ENABLED or not CANDLE_STREAM_MODE or iq is None
+        or id(iq) != CANDLE_STREAM_API_ID
+    ):
+        return
+    with CANDLE_STREAM_LOCK:
+        active_pairs = list(CANDLE_STREAM_ACTIVE)
+    for pair in active_pairs:
+        try:
+            live = iq.get_realtime_candles(pair, TIMEFRAME)
+            if not isinstance(live, dict) or not live:
+                continue
+            parsed = []
+            for timestamp, candle in live.items():
+                if not isinstance(candle, dict):
+                    continue
+                raw_start = candle.get("from", timestamp)
+                start = int(float(raw_start))
+                if start > 10**12:
+                    start //= 1000
+                high = candle.get("max", candle.get("high"))
+                low = candle.get("min", candle.get("low"))
+                parsed.append((
+                    start,
+                    float(candle["open"]),
+                    float(high),
+                    float(low),
+                    float(candle["close"]),
+                ))
+            if not parsed:
+                continue
+            start, open_price, high, low, close = max(parsed, key=lambda item: item[0])
+            sample = (now, close, high, low)
+            with INTRABAR_LOCK:
+                previous = INTRABAR_CURRENT.get(pair)
+                if previous and int(previous.get("candle_from", -1)) != start:
+                    summary = _intrabar_candle_summary(previous)
+                    INTRABAR_COMPLETED[pair] = {
+                        "candle_from": int(previous["candle_from"]),
+                        **summary,
+                    }
+                    logging.info(
+                        "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | muestras=%s | "
+                        "cambios_direccion=%s | eficiencia=%s | estado=%s",
+                        pair, previous["candle_from"], summary.get("samples", 0),
+                        summary.get("direction_changes", 0),
+                        summary.get("path_efficiency", 0),
+                        summary.get("status")
+                    )
+                    if len(INTRABAR_COMPLETED) > OTC_REQUIRED_PAIRS * 3:
+                        oldest = sorted(
+                            INTRABAR_COMPLETED.items(),
+                            key=lambda item: item[1].get("candle_from", 0)
+                        )[:OTC_REQUIRED_PAIRS]
+                        for old_pair, _ in oldest:
+                            INTRABAR_COMPLETED.pop(old_pair, None)
+                    previous = None
+                if previous is None:
+                    previous = {
+                        "candle_from": start,
+                        "open": open_price,
+                        "samples": [],
+                    }
+                    INTRABAR_CURRENT[pair] = previous
+                # Evita duplicar la misma lectura si el socket aún no se actualizó.
+                if not previous["samples"] or previous["samples"][-1][1] != close:
+                    previous["samples"].append(sample)
+                    if len(previous["samples"]) > 90:
+                        previous["samples"] = previous["samples"][-90:]
+                previous["high"] = max(float(previous.get("high", high)), high)
+                previous["low"] = min(float(previous.get("low", low)), low)
+        except Exception as exc:
+            logging.debug("INTRABAR_SAMPLE_SKIPPED | par=%s | motivo=%s", pair, str(exc)[:160])
+
+
+def get_intrabar_observation(pair, candle_from):
+    """Devuelve el resumen de la vela intravela cerrada correspondiente."""
+    try:
+        target = int(candle_from)
+    except (TypeError, ValueError):
+        return {"status": "unavailable", "reason": "candle_timestamp_missing"}
+    with INTRABAR_LOCK:
+        item = INTRABAR_COMPLETED.get(pair)
+        if item and int(item.get("candle_from", -1)) == target:
+            return dict(item)
+    return {
+        "status": "unavailable",
+        "candle_from": target,
+        "reason": "stream_sample_not_available",
+        "use": "shadow_observation_only",
+    }
+
 def _init_v2_fetch_worker():
     """Obtiene catálogo IQ Option en segundo plano y publica el resultado."""
     global _INIT_V2_BUSY, _INIT_V2_RESULT, _INIT_V2_ERROR, _INIT_V2_FETCHED_AT
@@ -2146,6 +2298,7 @@ def run():
             local_epoch = time.time()
             current_minute = int(local_epoch // 60)
             seconds = int(local_epoch % 60)
+            poll_intrabar_candles()
             schedule_daily_stats_check()
 
             if REDIS_URL and redis_client is None:
@@ -2242,6 +2395,17 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         candle_from = candle_epoch(df.iloc[-1])
+                        intrabar_observation = get_intrabar_observation(pair, candle_from)
+                        diag["intrabar_observation"] = intrabar_observation
+                        logging.info(
+                            "INTRABAR_CONTEXT | par=%s | vela=%s | estado=%s | muestras=%s | "
+                            "cambios_direccion=%s | rango_pct=%s | eficiencia=%s | uso=sombra",
+                            pair, candle_from, intrabar_observation.get("status"),
+                            intrabar_observation.get("samples", 0),
+                            intrabar_observation.get("direction_changes", 0),
+                            intrabar_observation.get("range_pct", "N/D"),
+                            intrabar_observation.get("path_efficiency", "N/D")
+                        )
                         # Registrar también las candidatas que el nuevo guard deja
                         # en observación. Así se podrá medir qué habría ocurrido
                         # sin convertirlas en órdenes ni contaminar el P&L real.
