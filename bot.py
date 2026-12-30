@@ -2200,6 +2200,22 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
+    intrabar = features.get("intrabar_observation")
+    intrabar_metrics = features.get("intrabar_metrics") or {}
+    if (
+        not isinstance(intrabar, dict)
+        or intrabar.get("status") != "sampled"
+        or features.get("intrabar_confirmed") is not True
+        or intrabar_metrics.get("direction_confirmed") is not True
+    ):
+        reason = "BLOQUEO_FINAL_INTRAVELA: falta confirmación intravela direccional válida antes de iq.buy()."
+        logging.warning(
+            "%s | par=%s | dirección=%s | estado=%s | confirmada=%s",
+            reason, par, str(direccion).upper(),
+            intrabar.get("status") if isinstance(intrabar, dict) else "unavailable",
+            features.get("intrabar_confirmed", False)
+        )
+        return False
     entry_epoch = time.time()
     entry_second = round(entry_epoch % 60, 3)
     features["entry_timing"] = {
