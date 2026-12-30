@@ -664,6 +664,34 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
     }
 
 
+def _entry_structure(candles):
+    """Ficha reproducible de la estructura M1 usada para evaluar la entrada."""
+    recent = candles[-5:]
+    last = recent[-1]
+    prior_ranges = [x["range"] for x in recent[:-1] if x["range"] > 0]
+    typical_range = median(prior_ranges) if prior_ranges else 0.0
+    directions = ["ALCISTA" if x["direction"] > 0 else ("BAJISTA" if x["direction"] < 0 else "DOJI") for x in recent]
+    return {
+        "timeframe": "M1",
+        "candles_used": len(recent),
+        "last_5_directions": directions,
+        "last_5_body_ratio_pct": [round(x["body_ratio"] * 100, 1) for x in recent],
+        "last_5_upper_wick_pct": [round(x["upper_ratio"] * 100, 1) for x in recent],
+        "last_5_lower_wick_pct": [round(x["lower_ratio"] * 100, 1) for x in recent],
+        "last_candle": {
+            "direction": directions[-1],
+            "open": last["open"], "high": last["high"],
+            "low": last["low"], "close": last["close"],
+            "body_ratio_pct": round(last["body_ratio"] * 100, 1),
+            "upper_wick_pct": round(last["upper_ratio"] * 100, 1),
+            "lower_wick_pct": round(last["lower_ratio"] * 100, 1),
+            "range_vs_previous_4_median": round(last["range"] / typical_range, 3) if typical_range > 0 else None,
+        },
+        "typical_range_previous_4": typical_range,
+        "structure_note": "Descriptivo; usa exclusivamente velas M1 cerradas y no representa probabilidad.",
+    }
+
+
 def _analyze(df, config=None):
     config = config or {}
     # Perfil moderadamente flexible: una configuración adaptativa antigua no
@@ -692,6 +720,7 @@ def _analyze(df, config=None):
         result["reasons"].append(f"No se pudieron leer las velas OHLC: {exc}")
         return result
     result.update(_full_market_diagnostics(candles))
+    result["entry_structure"] = _entry_structure(candles)
     if any(x["range"] <= 0 for x in candles[-11:]):
         result["reasons"].append("Hay velas recientes sin rango válido; no se genera señal.")
         return result
