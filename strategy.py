@@ -219,23 +219,48 @@ def _evaluate(candles, config):
         previous_opposes_put = prev["direction"] > 0 and prev["body_ratio"] >= float(config.get("breakout_previous_opposite_body_max", 0.45))
         max_opposite_wick = max(0.05, min(0.60, float(config.get("breakout_max_opposite_wick_ratio", 0.35))))
         breakout_body_min = max(0.48, min(0.90, float(config.get("breakout_min_body_ratio", 0.48))))
+        # Bonus estructural moderado: la ruptura gana respaldo cuando el contexto
+        # corto/largo coincide, hay presión reciente y la mecha contraria muestra
+        # rechazo del retroceso. No convierte el patrón en probabilidad de ganar.
+        bullish_pressure = sum(x["direction"] > 0 for x in candles[-5:]) >= 4
+        bearish_pressure = sum(x["direction"] < 0 for x in candles[-5:]) >= 4
+        bullish_context = ctx20["direction"] > 0 and ctx50["direction"] > 0
+        bearish_context = ctx20["direction"] < 0 and ctx50["direction"] < 0
+        call_rejection = last["lower_ratio"] >= float(config.get("breakout_rejection_wick_min", 0.30))
+        put_rejection = last["upper_ratio"] >= float(config.get("breakout_rejection_wick_min", 0.30))
+        call_structure_bonus = (
+            (2.0 if bullish_context else 0.0)
+            + (1.5 if bullish_pressure else 0.0)
+            + (1.5 if call_rejection else 0.0)
+        )
+        put_structure_bonus = (
+            (2.0 if bearish_context else 0.0)
+            + (1.5 if bearish_pressure else 0.0)
+            + (1.5 if put_rejection else 0.0)
+        )
         if (last["close"] > prior_high and last["direction"] > 0
                 and last["body_ratio"] >= breakout_body_min
                 and last["upper_ratio"] <= max_opposite_wick
                 and not previous_opposes_call):
-            score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] > prev["high"] else 0)
+            score = (60 + min(15, last["body_ratio"] * 15)
+                     + (5 if last["close"] > prev["high"] else 0)
+                     + call_structure_bonus)
             item = _candidate("RUPTURA_ALCISTA", "call", score,
-                              "Ruptura M1 confirmada: cierre fuera del máximo previo y revisión de las dos últimas velas M1.")
+                              "Ruptura M1 confirmada con evaluación de contexto, presión de cinco velas y rechazo inferior.")
             item["breakout_two_candle_check"] = True
+            item["breakout_structure_bonus"] = round(call_structure_bonus, 1)
             candidates.append(item)
         if (last["close"] < prior_low and last["direction"] < 0
                 and last["body_ratio"] >= breakout_body_min
                 and last["lower_ratio"] <= max_opposite_wick
                 and not previous_opposes_put):
-            score = 60 + min(15, last["body_ratio"] * 15) + (5 if last["close"] < prev["low"] else 0)
+            score = (60 + min(15, last["body_ratio"] * 15)
+                     + (5 if last["close"] < prev["low"] else 0)
+                     + put_structure_bonus)
             item = _candidate("RUPTURA_BAJISTA", "put", score,
-                              "Ruptura M1 confirmada: cierre fuera del mínimo previo y revisión de las dos últimas velas M1.")
+                              "Ruptura M1 confirmada con evaluación de contexto, presión de cinco velas y rechazo superior.")
             item["breakout_two_candle_check"] = True
+            item["breakout_structure_bonus"] = round(put_structure_bonus, 1)
             candidates.append(item)
         details.update({
             "breakout_m1_only": True,
@@ -243,6 +268,12 @@ def _evaluate(candles, config):
             "breakout_previous_candle_body_pct": round(prev["body_ratio"] * 100, 1),
             "breakout_last_candle_body_pct": round(last["body_ratio"] * 100, 1),
             "breakout_confirmation_passed": any(x.get("logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"} for x in candidates),
+            "breakout_bullish_context_aligned": bool(ctx20["direction"] > 0 and ctx50["direction"] > 0),
+            "breakout_bearish_context_aligned": bool(ctx20["direction"] < 0 and ctx50["direction"] < 0),
+            "breakout_bullish_pressure_4_of_5": sum(x["direction"] > 0 for x in candles[-5:]) >= 4,
+            "breakout_bearish_pressure_4_of_5": sum(x["direction"] < 0 for x in candles[-5:]) >= 4,
+            "breakout_lower_rejection_pct": round(last["lower_ratio"] * 100, 1),
+            "breakout_upper_rejection_pct": round(last["upper_ratio"] * 100, 1),
         })
 
     # Diagnosticos explicitos para expiracion de 1 minuto. Todos usan velas cerradas.
