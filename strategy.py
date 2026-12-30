@@ -840,7 +840,9 @@ def _historical_candle_snapshot(df, candles, limit=60):
 def _intrabar_guard(candidate, observation, config):
     """Ajusta/bloquea continuidad solo con una observación intravela completa."""
     if not isinstance(observation, dict) or observation.get("status") != "sampled":
-        return 0.0, False, "observacion_intravela_no_disponible_o_insuficiente", {}
+        return 0.0, True, "BLOQUEO_OBLIGATORIO: observacion_intravela_no_disponible_o_insuficiente", {
+            "direction_confirmed": False, "confirmation_status": "unavailable"
+        }
     try:
         samples = int(observation.get("samples", 0) or 0)
         coverage = float(observation.get("coverage_pct", 0.0) or 0.0)
@@ -853,9 +855,21 @@ def _intrabar_guard(candidate, observation, config):
     except (TypeError, ValueError):
         return 0.0, False, "observacion_intravela_invalida", {}
     if samples < int(config.get("intrabar_min_samples", 20)) or coverage < float(config.get("intrabar_min_coverage_pct", 35.0)) or range_pct <= 0:
-        return 0.0, False, "cobertura_intravela_insuficiente", {"samples": samples, "coverage_pct": coverage}
+        return 0.0, True, "BLOQUEO_OBLIGATORIO: cobertura_intravela_insuficiente", {
+            "samples": samples, "coverage_pct": coverage,
+            "direction_confirmed": False, "confirmation_status": "insufficient"
+        }
 
     side = candidate.get("direction")
+    direction_confirmed = (side == "call" and net > 0) or (side == "put" and net < 0)
+    if not direction_confirmed:
+        return 0.0, True, (
+            f"BLOQUEO_OBLIGATORIO: intravela_no_confirma_direccion_{side}; net={net:.5f}%"
+        ), {
+            "samples": samples, "coverage_pct": coverage,
+            "net_change_pct": net, "direction_confirmed": False,
+            "confirmation_status": "opposite_or_neutral"
+        }
     adverse = pullback if side == "call" else rebound
     adverse_ratio = min(1.0, adverse / range_pct) if range_pct else 0.0
     net_opposes = (side == "call" and net < 0) or (side == "put" and net > 0)
@@ -881,6 +895,7 @@ def _intrabar_guard(candidate, observation, config):
         "samples": samples, "coverage_pct": coverage,
         "direction_changes": changes, "path_efficiency": efficiency,
         "net_change_pct": net, "adverse_excursion_ratio": round(adverse_ratio, 3),
+        "direction_confirmed": True, "confirmation_status": "confirmed",
     }
 
 
@@ -1227,6 +1242,7 @@ def _analyze(df, config=None, intrabar_observation=None):
             if not eligible else ""
         ),
         "intrabar_guard_blocked": bool(best_diag.get("intrabar_guard_blocked", False)),
+        "intrabar_confirmed": bool((best_diag.get("intrabar_metrics") or {}).get("direction_confirmed", False)),
         "intrabar_guard_reason": best_diag.get("intrabar_guard_reason", ""),
         "intrabar_penalty": best_diag.get("intrabar_penalty", 0.0),
         "intrabar_metrics": best_diag.get("intrabar_metrics", {}),
