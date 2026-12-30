@@ -2548,6 +2548,50 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         )
         return False
 
+    # Segunda barrera independiente: vuelve a validar la presión de las cinco
+    # velas M1 cerradas justo antes de enviar la orden al broker.
+    pressure5 = features.get("five_candle_pressure")
+    if not isinstance(pressure5, dict) or pressure5.get("available") is not True:
+        logging.warning(
+            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | motivo=datos_OHLC_5_velas_no_disponibles",
+            par, str(direccion).upper()
+        )
+        return False
+    pressure_sign = int(pressure5.get("direction_sign", 0) or 0)
+    order_sign = 1 if str(direccion).lower() == "call" else -1
+    if pressure5.get("active") and pressure_sign == -order_sign:
+        logging.warning(
+            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | presión=%s | conteo=%s/5 | "
+            "net_ranges=%s | motivo=orden_contra_presion_dominante",
+            par, str(direccion).upper(), pressure5.get("direction"),
+            pressure5.get("pressure_count"), pressure5.get("net_ranges")
+        )
+        return False
+    if pressure5.get("exhausted") and pressure_sign == order_sign:
+        logging.warning(
+            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | presión=%s | conteo=5/5 | "
+            "net_ranges=%s | expansion_final=%s | motivo=movimiento_extendido",
+            par, str(direccion).upper(), pressure5.get("direction"),
+            pressure5.get("net_ranges"), pressure5.get("last_body_expansion")
+        )
+        return False
+    features["entry_pressure_validation"] = {
+        "checked": True,
+        "direction": pressure5.get("direction"),
+        "pressure_count": pressure5.get("pressure_count"),
+        "net_ranges": pressure5.get("net_ranges"),
+        "last_body_expansion": pressure5.get("last_body_expansion"),
+        "exhausted": bool(pressure5.get("exhausted", False)),
+        "order_direction": str(direccion).lower(),
+    }
+    logging.info(
+        "ENTRY_PRESSURE_5_CANDLES | par=%s | orden=%s | presión=%s | conteo=%s/5 | "
+        "net_ranges=%s | expansion_final=%s | extendida=%s | validada=true",
+        par, str(direccion).upper(), pressure5.get("direction"),
+        pressure5.get("pressure_count"), pressure5.get("net_ranges"),
+        pressure5.get("last_body_expansion"), pressure5.get("exhausted", False)
+    )
+
     # Evita perseguir una señal de la vela cerrada si la vela nueva abre
     # con movimiento contrario, neutro o sin muestras actuales suficientes.
     rsi_value = features.get("rsi_14")
