@@ -466,9 +466,13 @@ def _continuation_extension_guard(candidate, details, market, config):
 
 
 def _breakout_exhaustion_guard(candidate, details, market, config):
-    """Evita perseguir una ruptura ya extendida; solo afecta a continuaciones/rupturas."""
+    """Filtro compuesto de extensión/ag agotamiento para rupturas M1.
+
+    Bloquea solo cuando coinciden varias advertencias independientes; RSI alto
+    por sí solo nunca invalida una ruptura. Usa exclusivamente velas cerradas.
+    """
     logic = str(candidate.get("logic", "")).upper()
-    if not (_is_continuation_logic(candidate) or logic.startswith("RUPTURA")):
+    if not logic.startswith("RUPTURA"):
         return False, ""
 
     side = str(candidate.get("direction", "")).lower()
@@ -478,16 +482,58 @@ def _breakout_exhaustion_guard(candidate, details, market, config):
 
     rsi = float(market.get("rsi_14", 50.0) or 50.0)
     directional_rsi = rsi if side == "call" else 100.0 - rsi
-    threshold = float(config.get("breakout_exhaustion_rsi", 72.0))
+    rsi_threshold = float(config.get("breakout_exhaustion_rsi", 68.0))
+    previous_body_pct = float(details.get("breakout_previous_candle_body_pct", 0.0) or 0.0)
+    previous_body_threshold = float(config.get("breakout_exhaustion_previous_body_pct", 80.0))
+    last_candle = market.get("last_candle") or {}
+    opposing_wick_pct = float(
+        last_candle.get("upper_wick_pct" if side == "call" else "lower_wick_pct", 0.0) or 0.0
+    )
+    opposing_wick_threshold = float(config.get("breakout_exhaustion_opposing_wick_pct", 15.0))
     last_three = market.get("last_3_directions") or []
     expected = "ALCISTA" if side == "call" else "BAJISTA"
     aligned_three = len(last_three) == 3 and all(str(x).upper() == expected for x in last_three)
 
-    if directional_rsi >= threshold and aligned_three:
+    # Espacio hasta la zona opuesta, normalizado por el rango M1 típico reciente.
+    room_distance = details.get("resistance_distance" if side == "call" else "support_distance")
+    typical_range = float(details.get("typical_recent_range", 0.0) or 0.0)
+    room_ranges = None
+    if room_distance is not None and typical_range > 0:
+        room_ranges = max(0.0, float(room_distance)) / typical_range
+    room_threshold = float(config.get("breakout_exhaustion_room_ranges", 0.75))
+
+    flags = {
+        "rsi_extended": directional_rsi >= rsi_threshold,
+        "previous_impulse": previous_body_pct >= previous_body_threshold,
+        "opposing_wick": opposing_wick_pct >= opposing_wick_threshold,
+        "limited_room": room_ranges is not None and room_ranges <= room_threshold,
+        "three_candles_aligned": aligned_three,
+    }
+    # RSI elevado debe acompañarse de al menos dos señales estructurales.
+    # Sin RSI extremo, se bloquea únicamente si coinciden tres advertencias
+    # estructurales, evitando que una sola mecha o vela grande descarte la señal.
+    structural_count = sum(
+        flags[name] for name in ("previous_impulse", "opposing_wick", "limited_room", "three_candles_aligned")
+    )
+    blocked = (
+        (flags["rsi_extended"] and structural_count >= 2)
+        or (not flags["rsi_extended"] and structural_count >= 3)
+    )
+    risk_score = int(flags["rsi_extended"]) + structural_count
+    candidate["breakout_exhaustion_risk_score"] = risk_score
+    candidate["breakout_exhaustion_flags"] = flags
+    candidate["breakout_exhaustion_room_ranges"] = round(room_ranges, 3) if room_ranges is not None else None
+    if blocked:
+        active = ", ".join(name for name, active in flags.items() if active)
         reason = (
-            f"Ruptura {side.upper()} en observación: RSI direccional "
-            f"{directional_rsi:.1f} >= {threshold:.1f} y las últimas 3 velas "
-            "ya avanzaron en la misma dirección; riesgo de entrada tardía."
+            f"Ruptura {side.upper()} bloqueada por agotamiento compuesto "
+            f"({risk_score}/5): {active}. RSI direccional={directional_rsi:.1f}; "
+            f"cuerpo previo={previous_body_pct:.1f}%; mecha contraria={opposing_wick_pct:.1f}%; "
+            f"espacio={room_ranges:.2f} rangos M1." if room_ranges is not None else
+            f"Ruptura {side.upper()} bloqueada por agotamiento compuesto "
+            f"({risk_score}/5): {active}. RSI direccional={directional_rsi:.1f}; "
+            f"cuerpo previo={previous_body_pct:.1f}%; mecha contraria={opposing_wick_pct:.1f}%; "
+            "espacio no disponible."
         )
         return True, reason
     return False, ""
@@ -966,6 +1012,9 @@ def _analyze(df, config=None):
         candidate["alignment_guard_reason"] = alignment_reason
         candidate["breakout_exhaustion_guard_blocked"] = bool(breakout_blocked)
         candidate["breakout_exhaustion_guard_reason"] = breakout_reason
+        candidate["breakout_exhaustion_risk_score"] = candidate.get("breakout_exhaustion_risk_score", 0)
+        candidate["breakout_exhaustion_flags"] = candidate.get("breakout_exhaustion_flags", {})
+        candidate["breakout_exhaustion_room_ranges"] = candidate.get("breakout_exhaustion_room_ranges")
         candidate["late_impulse_guard_blocked"] = bool(late_impulse_blocked)
         candidate["late_impulse_guard_reason"] = late_impulse_reason
         total_penalty = (
@@ -1024,6 +1073,11 @@ def _analyze(df, config=None):
         "previous_counter_candle_ratio": best_diag.get("previous_counter_candle_ratio", 0.0),
         "countertrend_penalty": best_diag.get("countertrend_penalty", 0.0),
         "rsi_extension_penalty": best_diag.get("rsi_extension_penalty", 0.0),
+        "breakout_exhaustion_risk_score": best_diag.get("breakout_exhaustion_risk_score", 0),
+        "breakout_exhaustion_flags": best_diag.get("breakout_exhaustion_flags", {}),
+        "breakout_exhaustion_room_ranges": best_diag.get("breakout_exhaustion_room_ranges"),
+        "breakout_exhaustion_guard_blocked": best_diag.get("breakout_exhaustion_guard_blocked", False),
+        "breakout_exhaustion_guard_reason": best_diag.get("breakout_exhaustion_guard_reason", ""),
         "put_lower_wick_pct": best_diag.get("put_lower_wick_pct", 0.0),
         "put_lower_wick_penalty": best_diag.get("put_lower_wick_penalty", 0.0),
         "put_lower_wick_confirmation": best_diag.get("put_lower_wick_confirmation", False),
