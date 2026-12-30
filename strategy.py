@@ -1288,11 +1288,16 @@ def _analyze(df, config=None, intrabar_observation=None):
     return result
 
 
+def get_reversal_analysis(df, min_force_pct=None, config=None, intrabar_observation=None):
+    """Calcula una sola vez el diagnóstico completo y la señal M1."""
+    return _analyze(df, config, intrabar_observation)
+
+
 def get_reversal_diagnostics(df, min_force_pct=None, config=None, intrabar_observation=None):
-    result = _analyze(df, config, intrabar_observation)
+    result = get_reversal_analysis(df, min_force_pct, config, intrabar_observation)
     result.pop("signal", None)
     return result
 
 
 def get_reversal_signal(df, min_force_pct=None, config=None, intrabar_observation=None):
-    return _analyze(df, config, intrabar_observation).get("signal")
+    return get_reversal_analysis(df, min_force_pct, config, intrabar_observation).get("signal")
