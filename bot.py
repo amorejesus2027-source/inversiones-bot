@@ -2382,11 +2382,12 @@ def risk_guard():
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M1 disponible."
 
 def live_entry_intrabar_confirmation(pair, direction, now=None):
-    """Exige confirmación direccional en los primeros ticks de la vela M1 de entrada.
+    """Confirma la dirección con la vela M1 viva del socket al intentar la entrada.
 
-    Usa únicamente muestras ya recibidas por el socket. No espera ni amplía
-    la ventana de entrada: si faltan datos, están atrasados o no confirman,
-    la orden se bloquea.
+    La consulta directa evita depender de que el muestreador periódico haya
+    observado ya dos ticks después del cambio de minuto. Solo acepta la vela
+    cuyo timestamp coincide con el minuto actual y un precio distinto de su
+    apertura en la dirección solicitada. No espera ni amplía ENTRY_END.
     """
     now = time.time() if now is None else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
@@ -2397,40 +2398,87 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
             "second_from_minute_open": round(second, 3),
         }
 
+    live_error = None
+    if iq is not None and callable(getattr(iq, "get_realtime_candles", None)):
+        try:
+            live = iq.get_realtime_candles(pair, TIMEFRAME)
+            records = []
+            if isinstance(live, dict):
+                for timestamp, candle in live.items():
+                    if not isinstance(candle, dict):
+                        continue
+                    raw_start = candle.get("from", timestamp)
+                    start = int(float(raw_start))
+                    if start > 10**12:
+                        start //= 1000
+                    if start != candle_from:
+                        continue
+                    opening = float(candle.get("open"))
+                    close = float(candle.get("close"))
+                    if not all(math.isfinite(value) and value > 0 for value in (opening, close)):
+                        continue
+                    records.append((start, opening, close))
+            if records:
+                start, opening, latest_close = max(records, key=lambda item: item[0])
+                movement = latest_close - opening
+                side = str(direction).lower()
+                confirmed = (side == "call" and movement > 0) or (side == "put" and movement < 0)
+                with INTRABAR_LOCK:
+                    state = INTRABAR_CURRENT.get(pair)
+                    sample = (now, latest_close, latest_close, latest_close)
+                    if not isinstance(state, dict) or int(state.get("candle_from", -1)) != start:
+                        state = {"candle_from": start, "open": opening, "samples": []}
+                        INTRABAR_CURRENT[pair] = state
+                    if not state["samples"] or state["samples"][-1][1] != latest_close:
+                        state["samples"].append(sample)
+                        state["samples"] = state["samples"][-90:]
+                return bool(confirmed), {
+                    "status": "confirmed" if confirmed else "direction_not_confirmed",
+                    "source": "direct_realtime_candle",
+                    "samples": len(state["samples"]),
+                    "candle_from": start,
+                    "second_from_minute_open": round(second, 3),
+                    "open": round(opening, 8),
+                    "latest_close": round(latest_close, 8),
+                    "movement_from_open": round(movement, 8),
+                    "direction": side,
+                }
+            live_error = "current_candle_not_in_socket"
+        except Exception as exc:
+            live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    # Fallback solo con muestras ya recibidas para la vela exacta; nunca usa
+    # precios de la vela anterior ni interpreta ausencia de datos como señal.
     with INTRABAR_LOCK:
         state = INTRABAR_CURRENT.get(pair)
         if not isinstance(state, dict) or int(state.get("candle_from", -1)) != candle_from:
             return False, {
                 "status": "current_candle_unavailable",
+                "source": "direct_socket_and_sample_cache",
+                "socket_detail": live_error,
                 "candle_from": candle_from,
                 "second_from_minute_open": round(second, 3),
             }
         samples = list(state.get("samples") or [])
         opening = state.get("open")
 
-    if len(samples) < 2:
+    if not samples:
         return False, {
             "status": "insufficient_live_samples",
-            "samples": len(samples),
+            "samples": 0,
+            "socket_detail": live_error,
             "candle_from": candle_from,
             "second_from_minute_open": round(second, 3),
         }
-
     try:
         opening = float(opening)
-        previous_close = float(samples[-2][1])
         latest_close = float(samples[-1][1])
         latest_sample_at = float(samples[-1][0])
     except (TypeError, ValueError, IndexError, OverflowError):
-        return False, {
-            "status": "invalid_live_sample",
-            "samples": len(samples),
-            "candle_from": candle_from,
-        }
-
+        return False, {"status": "invalid_live_sample", "samples": len(samples)}
     sample_age = max(0.0, now - latest_sample_at)
     max_sample_age = max(1.5, INTRABAR_SAMPLE_INTERVAL * 2.5)
-    if not all(math.isfinite(value) for value in (opening, previous_close, latest_close, latest_sample_at)):
+    if not all(math.isfinite(value) for value in (opening, latest_close, latest_sample_at)):
         return False, {"status": "non_finite_live_sample", "samples": len(samples)}
     if opening <= 0 or sample_age > max_sample_age:
         return False, {
@@ -2439,30 +2487,21 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
             "sample_age_seconds": round(sample_age, 3),
             "max_sample_age_seconds": round(max_sample_age, 3),
         }
-
-    movement_from_open = latest_close - opening
-    latest_tick_movement = latest_close - previous_close
+    movement = latest_close - opening
     side = str(direction).lower()
-    confirmed = (
-        side == "call" and movement_from_open > 0 and latest_tick_movement > 0
-    ) or (
-        side == "put" and movement_from_open < 0 and latest_tick_movement < 0
-    )
-    details = {
+    confirmed = (side == "call" and movement > 0) or (side == "put" and movement < 0)
+    return bool(confirmed), {
         "status": "confirmed" if confirmed else "direction_not_confirmed",
+        "source": "sample_cache_fallback",
         "samples": len(samples),
         "candle_from": candle_from,
         "second_from_minute_open": round(second, 3),
         "sample_age_seconds": round(sample_age, 3),
         "open": round(opening, 8),
-        "previous_close": round(previous_close, 8),
         "latest_close": round(latest_close, 8),
-        "movement_from_open": round(movement_from_open, 8),
-        "latest_tick_movement": round(latest_tick_movement, 8),
+        "movement_from_open": round(movement, 8),
         "direction": side,
     }
-    return bool(confirmed), details
-
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
     if not TRADING_ENABLED:
