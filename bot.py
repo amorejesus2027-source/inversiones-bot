@@ -798,7 +798,7 @@ def settle_pending_trades():
         with LOCAL_DB_LOCK:
             pending = local_conn.execute(
                 """SELECT id, order_id, pair, direction, amount, created_at,
-                          expires_at, entry_reference_price, score, strategy
+                          expires_at, entry_reference_price, score, strategy, features_json
                    FROM worker_trades
                    WHERE status='accepted'
                      AND outcome IS NULL
@@ -816,7 +816,7 @@ def settle_pending_trades():
         return
 
     for trade in pending:
-        row_id, order_id, pair, direction, amount, created_at, expires_at, entry_price, score, strategy_name = trade
+        row_id, order_id, pair, direction, amount, created_at, expires_at, entry_price, score, strategy_name, features_json = trade
         try:
             logging.info(
                 "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s | dirección=%s",
@@ -887,6 +887,33 @@ def settle_pending_trades():
                 order_id, pair, str(direction).upper(), outcome, profit,
                 float(score or 0.0), strategy_name or "N/D"
             )
+            try:
+                saved_features = json.loads(features_json or "{}")
+                market = saved_features.get("market_report") or {}
+                structure = saved_features.get("entry_structure") or {}
+                intrabar = saved_features.get("intrabar_observation") or {}
+                history = saved_features.get("historical_candles") or {}
+                logging.info(
+                    "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m1_previas=%s | "
+                    "contexto20=%s | contexto50=%s | soporte=%s | resistencia=%s | "
+                    "dist_soporte=%s | dist_resistencia=%s | rsi=%s | ema=%s | "
+                    "cuerpo_entrada_pct=%s | mecha_sup_pct=%s | mecha_inf_pct=%s | "
+                    "intravela_estado=%s | intravela_muestras=%s | intravela_cambios=%s | "
+                    "intravela_eficiencia=%s | evidencia=descriptiva_no_causal",
+                    order_id, outcome, history.get("count", 0),
+                    saved_features.get("context_20_direction"),
+                    saved_features.get("context_50_direction"),
+                    saved_features.get("support_level"), saved_features.get("resistance_level"),
+                    saved_features.get("support_distance"), saved_features.get("resistance_distance"),
+                    market.get("rsi_14"), market.get("ema_alignment"),
+                    (structure.get("last_candle") or {}).get("body_ratio_pct"),
+                    (structure.get("last_candle") or {}).get("upper_wick_pct"),
+                    (structure.get("last_candle") or {}).get("lower_wick_pct"),
+                    intrabar.get("status"), intrabar.get("samples"),
+                    intrabar.get("direction_changes"), intrabar.get("path_efficiency")
+                )
+            except Exception:
+                logging.exception("No se pudo generar diagnóstico post-operación para id=%s.", order_id)
         except Exception:
             logging.exception("No se pudo liquidar la operación local id=%s.", order_id)
 
@@ -1524,6 +1551,15 @@ def _intrabar_candle_summary(state):
         "direction_changes": direction_changes,
         "pullback_from_high_pct": round(pullback_pct, 5),
         "rebound_from_low_pct": round(rebound_pct, 5),
+        "sample_path": [
+            {
+                "elapsed_seconds": round(max(0.0, float(item[0]) - float(samples[0][0])), 2),
+                "close": round(float(item[1]), 8),
+                "high": round(float(item[2]), 8),
+                "low": round(float(item[3]), 8),
+            }
+            for item in samples
+        ],
         "use": "shadow_observation_only",
     }
 
