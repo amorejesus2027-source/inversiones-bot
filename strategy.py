@@ -860,7 +860,30 @@ def _analyze(df, config=None):
         rebound_factor = max(0.0, min(1.5, float(config.get("rebound_risk_penalty_factor", 1.0))))
         rebound_penalty *= rebound_factor
 
+        # Recuperacion tras vela contraria fuerte: evidencia observada en USDARS
+        # (M1 ganadora), aplicada con prudencia y solo como bonus, nunca como
+        # señal independiente ni como anulacion de los guards de zona/riesgo.
         expected = "ALCISTA" if direction == "call" else "BAJISTA"
+        previous_counter_strong = (
+            opposite_previous and previous["body_ratio"] >= float(
+                config.get("recovery_previous_opposite_body_min", 0.65)
+            )
+        )
+        recovery_context_aligned = (
+            details.get("context_20_direction") == expected
+            and details.get("context_50_direction") == expected
+        )
+        recovery_confirmed = (
+            candidate.get("logic") in {"IMPULSO", "RETROCESO_Y_REANUDACION"}
+            and previous_counter_strong
+            and last["direction"] == direction_sign
+            and last["body_ratio"] >= float(config.get("recovery_last_body_min", 0.48))
+            and recovery_context_aligned
+        )
+        recovery_bonus = (
+            max(0.0, min(3.0, float(config.get("counter_candle_recovery_bonus", 2.0))))
+            if recovery_confirmed else 0.0
+        )
         opposite = "BAJISTA" if direction == "call" else "ALCISTA"
         context20 = details.get("context_20_direction")
         context50 = details.get("context_50_direction")
@@ -950,12 +973,15 @@ def _analyze(df, config=None):
             + context_penalty
             + rebound_penalty
             + rsi_extension_penalty
+            - recovery_bonus
             + lower_wick_penalty
             + upper_wick_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
         candidate["rebound_risk_penalty"] = round(rebound_penalty, 2)
+        candidate["counter_candle_recovery_confirmed"] = bool(recovery_confirmed)
+        candidate["counter_candle_recovery_bonus"] = round(recovery_bonus, 2)
         candidate["previous_counter_candle_ratio"] = round(rebound_ratio, 3)
         candidate["countertrend_penalty"] = round(context_penalty, 2)
         candidate["rsi_extension_penalty"] = round(rsi_extension_penalty, 2)
