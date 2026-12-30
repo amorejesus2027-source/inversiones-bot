@@ -2215,6 +2215,17 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
                         signal = get_reversal_signal(df, config=evo_cfg)
+                        if diag.get("candidate_logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
+                            logging.info(
+                                "BREAKOUT_EXHAUSTION_FILTER | par=%s | dirección=%s | bloqueada=%s | "
+                                "riesgo=%s/5 | banderas=%s | espacio_rangos=%s | motivo=%s",
+                                pair, diag.get("candidate_direction"),
+                                diag.get("breakout_exhaustion_guard_blocked", False),
+                                diag.get("breakout_exhaustion_risk_score", 0),
+                                diag.get("breakout_exhaustion_flags", {}),
+                                diag.get("breakout_exhaustion_room_ranges"),
+                                diag.get("breakout_exhaustion_guard_reason", "")
+                            )
 
                         try:
                             if db_conn is not None:
