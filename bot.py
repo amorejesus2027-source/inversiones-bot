@@ -2374,8 +2374,14 @@ def run():
                         analyzed += 1
                         ai_features = extract_features(df)
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
-                        diag = get_reversal_diagnostics(df, config=evo_cfg) or {}
-                        signal = get_reversal_signal(df, config=evo_cfg)
+                        candle_from = candle_epoch(df.iloc[-1])
+                        intrabar_observation = get_intrabar_observation(pair, candle_from)
+                        diag = get_reversal_diagnostics(
+                            df, config=evo_cfg, intrabar_observation=intrabar_observation
+                        ) or {}
+                        signal = get_reversal_signal(
+                            df, config=evo_cfg, intrabar_observation=intrabar_observation
+                        )
                         if diag.get("candidate_logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
                             logging.info(
                                 "BREAKOUT_EXHAUSTION_FILTER | par=%s | dirección=%s | bloqueada=%s | "
@@ -2394,17 +2400,19 @@ def run():
                         except Exception:
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
-                        candle_from = candle_epoch(df.iloc[-1])
-                        intrabar_observation = get_intrabar_observation(pair, candle_from)
                         diag["intrabar_observation"] = intrabar_observation
                         logging.info(
                             "INTRABAR_CONTEXT | par=%s | vela=%s | estado=%s | muestras=%s | "
-                            "cambios_direccion=%s | rango_pct=%s | eficiencia=%s | uso=sombra",
+                            "cambios_direccion=%s | rango_pct=%s | eficiencia=%s | "
+                            "bloqueada=%s | penalizacion=%s | motivo=%s",
                             pair, candle_from, intrabar_observation.get("status"),
                             intrabar_observation.get("samples", 0),
                             intrabar_observation.get("direction_changes", 0),
                             intrabar_observation.get("range_pct", "N/D"),
-                            intrabar_observation.get("path_efficiency", "N/D")
+                            intrabar_observation.get("path_efficiency", "N/D"),
+                            diag.get("intrabar_guard_blocked", False),
+                            diag.get("intrabar_penalty", 0.0),
+                            diag.get("intrabar_guard_reason", "")
                         )
                         # Registrar también las candidatas que el nuevo guard deja
                         # en observación. Así se podrá medir qué habría ocurrido
