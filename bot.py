@@ -1794,6 +1794,21 @@ def poll_intrabar_candles():
 
 
 
+def intrabar_worker():
+    """Mantiene la observación de velas M1 viva mientras el hilo principal analiza señales."""
+    logging.info(
+        "INTRABAR_WORKER_STARTED | intervalo=%.2fs | independiente_del_analisis=true",
+        INTRABAR_SAMPLE_INTERVAL
+    )
+    while not TG_STOP.is_set():
+        try:
+            poll_intrabar_candles()
+        except Exception:
+            logging.exception("INTRABAR_WORKER_ERROR | el muestreo continuará en el siguiente ciclo.")
+        time.sleep(0.10)
+
+
+
 def finalize_intrabar_boundary(pairs, candle_from):
     """Cierra la observación M1 con las muestras ya capturadas al abrir el minuto siguiente.
 
@@ -2682,6 +2697,7 @@ def run():
     logging.info("CANDLE_STREAM_PREWARM | activo=%s", stream_ready)
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
+    threading.Thread(target=intrabar_worker, name="intrabar-sampler", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
         "motor adaptativo OHLC M1 exclusivamente | PRACTICE | trading_habilitado=%s | "
@@ -2717,7 +2733,6 @@ def run():
             local_epoch = time.time()
             current_minute = int(local_epoch // 60)
             seconds = int(local_epoch % 60)
-            poll_intrabar_candles()
             schedule_daily_stats_check()
 
             if REDIS_URL and redis_client is None:
