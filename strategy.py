@@ -652,6 +652,43 @@ def _call_upper_wick_rejection_guard(candidate, details, market, config):
     return blocked, reason, round(penalty, 2), round(wick_pct, 1), confirmation
 
 
+
+def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecutive_losses=4):
+    """Pausa una combinación par/dirección cuando su historial reciente es claramente adverso.
+
+    outcomes debe venir del ledger real, del más reciente al más antiguo.
+    La muestra mínima evita bloquear por una o dos operaciones aisladas.
+    """
+    normalized = [str(value).strip().lower() for value in (outcomes or [])
+                  if str(value).strip().lower() in {"win", "loss"}]
+    samples = len(normalized)
+    wins = sum(value == "win" for value in normalized)
+    losses = samples - wins
+    win_rate = (wins / samples) if samples else 0.0
+    streak = 0
+    for value in normalized:
+        if value == "loss":
+            streak += 1
+        else:
+            break
+    enough_data = samples >= max(1, int(min_samples))
+    blocked_by_rate = enough_data and win_rate <= float(max_win_rate)
+    blocked_by_streak = enough_data and streak >= max(1, int(consecutive_losses))
+    return {
+        "blocked": bool(blocked_by_rate or blocked_by_streak),
+        "samples": samples,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": round(win_rate * 100.0, 1),
+        "consecutive_losses": streak,
+        "reason": (
+            "tasa de acierto reciente insuficiente"
+            if blocked_by_rate else
+            ("racha de pérdidas consecutivas" if blocked_by_streak else "")
+        ),
+    }
+
+
 def _analyze(df, config=None):
     config = config or {}
     # Perfil moderadamente flexible: una configuración adaptativa antigua no
