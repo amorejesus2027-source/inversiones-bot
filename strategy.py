@@ -276,6 +276,56 @@ def _evaluate(candles, config):
             "breakout_upper_rejection_pct": round(last["upper_ratio"] * 100, 1),
         })
 
+    # 7) REVERSIÓN_CONFIRMADA: tras una secuencia extendida, exige una vela
+    # contraria cerrada, con cuerpo dominante, mecha de rechazo y cierre más
+    # allá del extremo de la vela previa. Nunca entra contra la tendencia por
+    # una mecha aislada ni usa la vela M1 en formación.
+    reversal_run_min = max(5, min(12, int(config.get("reversal_run_min_candles", 5))))
+    reversal_body_min = max(0.40, min(0.85, float(config.get("reversal_body_min_ratio", 0.45))))
+    reversal_wick_min = max(0.20, min(0.70, float(config.get("reversal_rejection_wick_min", 0.25))))
+    prior_run_dir = prev["direction"]
+    prior_run = 0
+    if prior_run_dir:
+        for candle in reversed(candles[:-1]):
+            if candle["direction"] != prior_run_dir:
+                break
+            prior_run += 1
+    bearish_reversal_confirmed = (
+        prior_run_dir > 0 and prior_run >= reversal_run_min
+        and last["direction"] < 0
+        and last["body_ratio"] >= reversal_body_min
+        and last["upper_ratio"] >= reversal_wick_min
+        and last["close"] < prev["low"]
+    )
+    bullish_reversal_confirmed = (
+        prior_run_dir < 0 and prior_run >= reversal_run_min
+        and last["direction"] > 0
+        and last["body_ratio"] >= reversal_body_min
+        and last["lower_ratio"] >= reversal_wick_min
+        and last["close"] > prev["high"]
+    )
+    if bearish_reversal_confirmed:
+        score = 68.0 + min(8.0, (prior_run - reversal_run_min) * 1.5)
+        score += last["body_ratio"] * 8.0 + last["upper_ratio"] * 10.0
+        candidates.append(_candidate(
+            "REVERSIÓN_CONFIRMADA", "put", score,
+            "Reversión bajista confirmada tras secuencia alcista extendida, rechazo superior y cierre por debajo de la vela previa."
+        ))
+    elif bullish_reversal_confirmed:
+        score = 68.0 + min(8.0, (prior_run - reversal_run_min) * 1.5)
+        score += last["body_ratio"] * 8.0 + last["lower_ratio"] * 10.0
+        candidates.append(_candidate(
+            "REVERSIÓN_CONFIRMADA", "call", score,
+            "Reversión alcista confirmada tras secuencia bajista extendida, rechazo inferior y cierre por encima de la vela previa."
+        ))
+    details.update({
+        "reversal_prior_run_direction": "ALCISTA" if prior_run_dir > 0 else ("BAJISTA" if prior_run_dir < 0 else "DOJI"),
+        "reversal_prior_run_candles": prior_run,
+        "reversal_bearish_confirmed": bool(bearish_reversal_confirmed),
+        "reversal_bullish_confirmed": bool(bullish_reversal_confirmed),
+        "reversal_confirmation_rule": "secuencia >= umbral + vela contraria con cuerpo y mecha mínimos + cierre más allá del extremo previo",
+    })
+
     # Diagnosticos explicitos para expiracion de 1 minuto. Todos usan velas cerradas.
     prev3 = candles[-4:-1]
     prior5_ranges = [x["range"] for x in candles[-6:-1] if x["range"] > 0]
