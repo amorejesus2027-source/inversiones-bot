@@ -809,6 +809,34 @@ def _entry_structure(candles):
     }
 
 
+def _historical_candle_snapshot(df, candles, limit=60):
+    """Conserva OHLC y métricas por vela para auditoría posterior de cada entrada."""
+    rows = list(df.tail(limit).iterrows())
+    snapshot = []
+    offset = max(0, len(candles) - len(rows))
+    for index, (_, row) in enumerate(rows):
+        candle = candles[offset + index]
+        snapshot.append({
+            "sequence": index - len(rows) + 1,
+            "open": round(candle["open"], 8),
+            "high": round(candle["high"], 8),
+            "low": round(candle["low"], 8),
+            "close": round(candle["close"], 8),
+            "range": round(candle["range"], 8),
+            "body_ratio_pct": round(candle["body_ratio"] * 100, 2),
+            "upper_wick_pct": round(candle["upper_ratio"] * 100, 2),
+            "lower_wick_pct": round(candle["lower_ratio"] * 100, 2),
+            "direction": "ALCISTA" if candle["direction"] > 0 else ("BAJISTA" if candle["direction"] < 0 else "DOJI"),
+        })
+    return {
+        "timeframe": "M1",
+        "count": len(snapshot),
+        "limit": int(limit),
+        "data_source": "OHLC M1 cerradas recibidas del broker",
+        "candles": snapshot,
+    }
+
+
 def _intrabar_guard(candidate, observation, config):
     """Ajusta/bloquea continuidad solo con una observación intravela completa."""
     if not isinstance(observation, dict) or observation.get("status") != "sampled":
@@ -887,6 +915,7 @@ def _analyze(df, config=None, intrabar_observation=None):
         return result
     result.update(_full_market_diagnostics(candles))
     result["entry_structure"] = _entry_structure(candles)
+    result["historical_candles"] = _historical_candle_snapshot(df, candles, 60)
     if any(x["range"] <= 0 for x in candles[-11:]):
         result["reasons"].append("Hay velas recientes sin rango válido; no se genera señal.")
         return result
