@@ -2381,6 +2381,89 @@ def risk_guard():
         return False, "Límite protegido: ya se envió una operación durante el último minuto."
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M1 disponible."
 
+def live_entry_intrabar_confirmation(pair, direction, now=None):
+    """Exige confirmación direccional en los primeros ticks de la vela M1 de entrada.
+
+    Usa únicamente muestras ya recibidas por el socket. No espera ni amplía
+    la ventana de entrada: si faltan datos, están atrasados o no confirman,
+    la orden se bloquea.
+    """
+    now = time.time() if now is None else float(now)
+    candle_from = int(now // TIMEFRAME) * TIMEFRAME
+    second = now - candle_from
+    if not (ENTRY_START <= second < ENTRY_END):
+        return False, {
+            "status": "outside_entry_window",
+            "second_from_minute_open": round(second, 3),
+        }
+
+    with INTRABAR_LOCK:
+        state = INTRABAR_CURRENT.get(pair)
+        if not isinstance(state, dict) or int(state.get("candle_from", -1)) != candle_from:
+            return False, {
+                "status": "current_candle_unavailable",
+                "candle_from": candle_from,
+                "second_from_minute_open": round(second, 3),
+            }
+        samples = list(state.get("samples") or [])
+        opening = state.get("open")
+
+    if len(samples) < 2:
+        return False, {
+            "status": "insufficient_live_samples",
+            "samples": len(samples),
+            "candle_from": candle_from,
+            "second_from_minute_open": round(second, 3),
+        }
+
+    try:
+        opening = float(opening)
+        previous_close = float(samples[-2][1])
+        latest_close = float(samples[-1][1])
+        latest_sample_at = float(samples[-1][0])
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return False, {
+            "status": "invalid_live_sample",
+            "samples": len(samples),
+            "candle_from": candle_from,
+        }
+
+    sample_age = max(0.0, now - latest_sample_at)
+    max_sample_age = max(1.5, INTRABAR_SAMPLE_INTERVAL * 2.5)
+    if not all(math.isfinite(value) for value in (opening, previous_close, latest_close, latest_sample_at)):
+        return False, {"status": "non_finite_live_sample", "samples": len(samples)}
+    if opening <= 0 or sample_age > max_sample_age:
+        return False, {
+            "status": "stale_or_invalid_live_sample",
+            "samples": len(samples),
+            "sample_age_seconds": round(sample_age, 3),
+            "max_sample_age_seconds": round(max_sample_age, 3),
+        }
+
+    movement_from_open = latest_close - opening
+    latest_tick_movement = latest_close - previous_close
+    side = str(direction).lower()
+    confirmed = (
+        side == "call" and movement_from_open > 0 and latest_tick_movement > 0
+    ) or (
+        side == "put" and movement_from_open < 0 and latest_tick_movement < 0
+    )
+    details = {
+        "status": "confirmed" if confirmed else "direction_not_confirmed",
+        "samples": len(samples),
+        "candle_from": candle_from,
+        "second_from_minute_open": round(second, 3),
+        "sample_age_seconds": round(sample_age, 3),
+        "open": round(opening, 8),
+        "previous_close": round(previous_close, 8),
+        "latest_close": round(latest_close, 8),
+        "movement_from_open": round(movement_from_open, 8),
+        "latest_tick_movement": round(latest_tick_movement, 8),
+        "direction": side,
+    }
+    return bool(confirmed), details
+
+
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
@@ -2410,8 +2493,44 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
             features.get("intrabar_confirmed", False)
         )
         return False
+
+    # Evita perseguir una señal de la vela cerrada si la vela nueva abre
+    # con movimiento contrario, neutro o sin muestras actuales suficientes.
+    rsi_value = features.get("rsi_14")
+    try:
+        rsi_value = float(rsi_value) if rsi_value is not None else None
+    except (TypeError, ValueError, OverflowError):
+        rsi_value = None
+    if rsi_value is not None and math.isfinite(rsi_value):
+        side = str(direccion).lower()
+        if (side == "call" and rsi_value >= 75.0) or (side == "put" and rsi_value <= 25.0):
+            logging.warning(
+                "BLOQUEO_RSI_EXTREMO | par=%s | dirección=%s | rsi=%.2f | umbral_call=75 | umbral_put=25",
+                par, side.upper(), rsi_value
+            )
+            return False
+
+    live_confirmed, live_details = live_entry_intrabar_confirmation(par, direccion)
+    logging.info(
+        "ENTRY_LIVE_INTRABAR_CONFIRMATION | par=%s | dirección=%s | confirmado=%s | detalle=%s",
+        par, str(direccion).upper(), live_confirmed,
+        json.dumps(live_details, ensure_ascii=False, default=str, separators=(",", ":"))
+    )
+    if not live_confirmed:
+        logging.warning(
+            "BLOQUEO_FINAL_SIN_CONFIRMACION_APERTURA | par=%s | dirección=%s | motivo=%s",
+            par, str(direccion).upper(), live_details.get("status", "unavailable")
+        )
+        return False
+
     entry_epoch = time.time()
     entry_second = round(entry_epoch % 60, 3)
+    if not (ENTRY_START <= entry_second < ENTRY_END):
+        logging.warning(
+            "BLOQUEO_VENTANA_ENTRADA | par=%s | segundo=%.3f | ventana=%.3f-<%.3f",
+            par, entry_second, ENTRY_START, ENTRY_END
+        )
+        return False
     features["entry_timing"] = {
         "timeframe": "M1",
         "attempt_epoch": round(entry_epoch, 3),
