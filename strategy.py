@@ -75,6 +75,55 @@ def _zone_levels(candles, lookback):
 def _candidate(name, direction, score, reason):
     return {"logic": name, "direction": direction, "score": round(max(0.0, min(100.0, score)), 1), "reason": reason}
 
+def _five_candle_pressure(candles, config):
+    """Mide presión direccional con OHLC completo de las últimas cinco velas M1 cerradas."""
+    rows = candles[-5:]
+    if len(rows) < 5:
+        return {"available": False, "active": False, "reason": "insufficient_closed_candles"}
+    bullish = sum(row["direction"] > 0 for row in rows)
+    bearish = sum(row["direction"] < 0 for row in rows)
+    direction = 1 if bullish >= 4 else (-1 if bearish >= 4 else 0)
+    total_range = sum(row["range"] for row in rows)
+    net_move = rows[-1]["close"] - rows[0]["open"]
+    typical = median([row["range"] for row in rows if row["range"] > 0]) or 0.0
+    bodies = [row["body"] for row in rows]
+    body_median = median([value for value in bodies if value > 0]) or 0.0
+    last_body_expansion = rows[-1]["body"] / max(body_median, 1e-12)
+    directional_net = (net_move * direction) if direction else 0.0
+    pressure_count = bullish if direction > 0 else (bearish if direction < 0 else max(bullish, bearish))
+    net_ranges = abs(net_move) / max(typical, 1e-12)
+    min_net_ranges = max(2.0, float(config.get("pressure5_exhaustion_net_ranges", 3.5)))
+    min_last_expansion = max(1.0, float(config.get("pressure5_exhaustion_last_body_expansion", 1.35)))
+    exhausted = bool(
+        direction
+        and pressure_count == 5
+        and directional_net > 0
+        and net_ranges >= min_net_ranges
+        and last_body_expansion >= min_last_expansion
+    )
+    return {
+        "available": True,
+        "active": bool(direction),
+        "direction": "ALCISTA" if direction > 0 else ("BAJISTA" if direction < 0 else "NEUTRAL"),
+        "direction_sign": direction,
+        "bullish_count": bullish,
+        "bearish_count": bearish,
+        "doji_count": 5 - bullish - bearish,
+        "pressure_count": pressure_count,
+        "net_move": round(net_move, 10),
+        "net_ranges": round(net_ranges, 3),
+        "total_range": round(total_range, 10),
+        "last_body_expansion": round(last_body_expansion, 3),
+        "body_ratios": [round(row["body_ratio"], 3) for row in rows],
+        "directions": [
+            "ALCISTA" if row["direction"] > 0 else ("BAJISTA" if row["direction"] < 0 else "DOJI")
+            for row in rows
+        ],
+        "exhausted": exhausted,
+        "reason": "five_candle_pressure",
+    }
+
+
 
 def _context_stats(candles, window):
     """Resumen de estructura multi-vela; solo usa velas cerradas disponibles."""
@@ -941,6 +990,8 @@ def _analyze(df, config=None, intrabar_observation=None):
     result["bullish_count"] = sum(x["direction"] > 0 for x in recent5)
     result["bearish_count"] = sum(x["direction"] < 0 for x in recent5)
     result["doji_count"] = sum(x["direction"] == 0 for x in recent5)
+    pressure5 = _five_candle_pressure(candles, config)
+    result["five_candle_pressure"] = pressure5
     last = candles[-1]
     ctx20 = _context_stats(candles, DEFAULT_CONTEXT_SHORT)
     ctx50 = _context_stats(candles, DEFAULT_CONTEXT_LONG)
@@ -1132,6 +1183,27 @@ def _analyze(df, config=None, intrabar_observation=None):
         intrabar_penalty, intrabar_blocked, intrabar_reason, intrabar_metrics = _intrabar_guard(
             candidate, intrabar_observation, config
         )
+        pressure_blocked = False
+        pressure_reason = ""
+        pressure_sign = int(pressure5.get("direction_sign", 0) or 0)
+        candidate_sign = 1 if direction == "call" else -1
+        if pressure5.get("active") and pressure_sign == -candidate_sign:
+            pressure_blocked = True
+            pressure_reason = (
+                f"Presión contraria en últimas cinco velas: "
+                f"{pressure5.get('pressure_count')}/5 {pressure5.get('direction')}; "
+                "se bloquea la entrada contra el flujo dominante."
+            )
+        elif pressure5.get("exhausted") and pressure_sign == candidate_sign:
+            pressure_blocked = True
+            pressure_reason = (
+                f"Presión {pressure5.get('direction')} extendida: 5/5 velas, "
+                f"neto={pressure5.get('net_ranges')} rangos y expansión final="
+                f"{pressure5.get('last_body_expansion')}; se evita perseguir el movimiento."
+            )
+        candidate["five_candle_pressure_blocked"] = bool(pressure_blocked)
+        candidate["five_candle_pressure_reason"] = pressure_reason
+        candidate["five_candle_pressure"] = pressure5
         candidate["intrabar_penalty"] = intrabar_penalty
         candidate["intrabar_guard_blocked"] = bool(intrabar_blocked)
         candidate["intrabar_guard_reason"] = intrabar_reason
@@ -1139,12 +1211,12 @@ def _analyze(df, config=None, intrabar_observation=None):
         blocked_by_guard = (
             continuation_blocked or extension_blocked or zone_blocked or alignment_blocked
             or room_blocked or breakout_blocked or late_impulse_blocked or intrabar_blocked
-            or lower_wick_blocked or upper_wick_blocked
+            or pressure_blocked or lower_wick_blocked or upper_wick_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or zone_reason or alignment_reason
             or room_reason or breakout_reason or late_impulse_reason or intrabar_reason
-            or lower_wick_reason or upper_wick_reason
+            or pressure_reason or lower_wick_reason or upper_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
         candidate["continuation_only_reason"] = continuation_reason
@@ -1244,6 +1316,9 @@ def _analyze(df, config=None, intrabar_observation=None):
             if not eligible else ""
         ),
         "intrabar_guard_blocked": bool(best_diag.get("intrabar_guard_blocked", False)),
+        "five_candle_pressure": best_diag.get("five_candle_pressure", pressure5),
+        "five_candle_pressure_blocked": bool(best_diag.get("five_candle_pressure_blocked", False)),
+        "five_candle_pressure_reason": best_diag.get("five_candle_pressure_reason", ""),
         "intrabar_confirmed": bool((best_diag.get("intrabar_metrics") or {}).get("direction_confirmed", False)),
         "intrabar_guard_reason": best_diag.get("intrabar_guard_reason", ""),
         "intrabar_penalty": best_diag.get("intrabar_penalty", 0.0),
