@@ -1882,6 +1882,20 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
             f"L:{cm['low']:.6f} C:{cm['close']:.6f}"
         )
 
+    structure = (diagnostico or {}).get("entry_structure") or {}
+    if structure:
+        last_structure = structure.get("last_candle") or {}
+        structure_text = (
+            "\\n🧩 ESTRUCTURA DE ENTRADA M1"
+            f"\\nSecuencia 5 velas: {' → '.join(structure.get('last_5_directions', []))}"
+            f"\\nCuerpos %: {structure.get('last_5_body_ratio_pct', [])}"
+            f"\\nMechas superiores %: {structure.get('last_5_upper_wick_pct', [])}"
+            f"\\nMechas inferiores %: {structure.get('last_5_lower_wick_pct', [])}"
+            f"\\nÚltima vela: {last_structure.get('direction', 'N/D')} | cuerpo {last_structure.get('body_ratio_pct', 0)}%"
+            f"\\nRango vs mediana anterior: {last_structure.get('range_vs_previous_4_median', 'N/D')}"
+        )
+    else:
+        structure_text = ""
     if resultado:
         direction, force, strategy_name = resultado
         signal_text = (
@@ -1942,7 +1956,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         + f"Cuerpo: {m['body']:.8f}\n"
         + f"Mecha superior: {m['upper']:.8f}\n"
         + f"Mecha inferior: {m['lower']:.8f}\n"
-        + market_text + "\n"
+        + market_text + structure_text + "\n"
         + signal_text
     )
 
@@ -1989,6 +2003,25 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         tg(f"🛑 ORDEN BLOQUEADA POR PROTECCIÓN DE RIESGO\nPar: {par}\nDirección analizada: {direccion.upper()}\nMotivo: {risk_reason}")
         return False
 
+    features = dict(features or {})
+    entry_epoch = time.time()
+    entry_second = round(entry_epoch % 60, 3)
+    features["entry_timing"] = {
+        "timeframe": "M1",
+        "attempt_epoch": round(entry_epoch, 3),
+        "second_from_minute_open": entry_second,
+        "entry_window_start": ENTRY_START,
+        "entry_window_end_exclusive": ENTRY_END,
+        "within_configured_open_window": bool(ENTRY_START <= entry_second < ENTRY_END),
+        "note": "Marca temporal del intento de envío; no garantiza el precio exacto de ejecución del broker.",
+    }
+    logging.info(
+        "ENTRY_STRUCTURE_EXECUTION | par=%s | direccion=%s | segundo_apertura=%.3f | "
+        "ventana_ok=%s | estructura=%s",
+        par, direccion.upper(), entry_second,
+        features["entry_timing"]["within_configured_open_window"],
+        json.dumps(features.get("entry_structure", {}), ensure_ascii=False, default=str, separators=(",", ":"))
+    )
     try:
         estado, id_op = iq.buy(BASE_AMOUNT, par, direccion, EXPIRATION)
     except Exception as exc:
