@@ -853,7 +853,9 @@ def _intrabar_guard(candidate, observation, config):
         pullback = max(0.0, float(observation.get("pullback_from_high_pct", 0.0) or 0.0))
         rebound = max(0.0, float(observation.get("rebound_from_low_pct", 0.0) or 0.0))
     except (TypeError, ValueError):
-        return 0.0, False, "observacion_intravela_invalida", {}
+        return 0.0, True, "BLOQUEO_OBLIGATORIO: observacion_intravela_invalida", {
+            "direction_confirmed": False, "confirmation_status": "invalid"
+        }
     if samples < int(config.get("intrabar_min_samples", 20)) or coverage < float(config.get("intrabar_min_coverage_pct", 35.0)) or range_pct <= 0:
         return 0.0, True, "BLOQUEO_OBLIGATORIO: cobertura_intravela_insuficiente", {
             "samples": samples, "coverage_pct": coverage,
