@@ -1646,6 +1646,53 @@ def poll_intrabar_candles():
             logging.debug("INTRABAR_SAMPLE_SKIPPED | par=%s | motivo=%s", pair, str(exc)[:160])
 
 
+
+def finalize_intrabar_boundary(pairs, candle_from):
+    """Cierra la observación M1 con las muestras ya capturadas al abrir el minuto siguiente.
+
+    IQ Option puede tardar unos segundos en publicar la nueva vela en el socket.
+    No esperamos esa publicación: congelamos una copia de las muestras de la vela
+    que acaba de cerrar, para que el guard intravela esté disponible dentro de la
+    ventana de entrada de los primeros dos segundos.
+    """
+    try:
+        target = int(candle_from)
+    except (TypeError, ValueError):
+        logging.warning("INTRABAR_BOUNDARY_SYNC_SKIPPED | motivo=timestamp_invalido")
+        return 0, 0
+
+    finalized = 0
+    available = 0
+    missing = []
+    with INTRABAR_LOCK:
+        for pair in pairs:
+            completed = INTRABAR_COMPLETED.get(pair)
+            if completed and int(completed.get("candle_from", -1)) == target:
+                available += 1
+                continue
+
+            state = INTRABAR_CURRENT.get(pair)
+            if not state or int(state.get("candle_from", -1)) != target:
+                missing.append(pair)
+                continue
+
+            summary = _intrabar_candle_summary(state)
+            INTRABAR_COMPLETED[pair] = {
+                "candle_from": target,
+                **summary,
+            }
+            finalized += 1
+            if summary.get("status") == "sampled":
+                available += 1
+            else:
+                missing.append(pair)
+
+    logging.info(
+        "INTRABAR_BOUNDARY_SYNC | vela=%s | finalizadas=%s | disponibles=%s/%s | faltantes=%s",
+        target, finalized, available, len(pairs), ",".join(missing) if missing else "ninguno"
+    )
+    return finalized, available
+
 def get_intrabar_observation(pair, candle_from):
     """Devuelve el resumen de la vela intravela cerrada correspondiente."""
     try:
@@ -2394,6 +2441,11 @@ def run():
                     and set(ordered_pairs).issubset(CANDLE_STREAM_ACTIVE)
                 )
                 logging.info("CANDLE_SOURCE_M1 | modo=%s", "STREAM" if stream_mode_this_cycle else "GET_CANDLES")
+                # Sincroniza el resumen de la vela que acaba de cerrar antes de leer
+                # señales; no espera al siguiente tick del socket ni amplía ENTRY_END.
+                closed_candle_from = current_minute * TIMEFRAME - TIMEFRAME
+                if stream_mode_this_cycle:
+                    finalize_intrabar_boundary(ordered_pairs, closed_candle_from)
                 trades_this_minute = 0
                 analyzed = 0
                 signals = 0
