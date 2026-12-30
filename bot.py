@@ -1915,14 +1915,10 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
                 )
 
     market = (diagnostico or {}).get("market_report", {})
-    m5 = market.get("m5_synthetic", {})
-    m15 = market.get("m15_synthetic", {})
     market_text = (
         "\n📐 CONTEXTO TÉCNICO\n"
         f"EMA 9/21/50: {market.get('ema_9', 0):.6f} / {market.get('ema_21', 0):.6f} / {market.get('ema_50', 0):.6f} ({market.get('ema_alignment', 'N/D')})\n"
         f"RSI 14: {market.get('rsi_14', 0):.1f} | MACD 12/26: {market.get('macd_12_26', 0):.8f} | ATR 14: {market.get('atr_14', 0):.8f}\n"
-        f"M5 sintético: {m5.get('direction', 'N/D')} ({m5.get('bullish', 0)} alcistas/{m5.get('bearish', 0)} bajistas)\n"
-        f"M15 sintético: {m15.get('direction', 'N/D')} ({m15.get('bullish', 0)} alcistas/{m15.get('bearish', 0)} bajistas)\n"
     ) if market else ""
 
     message = (
@@ -2076,7 +2072,7 @@ def run():
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
-        "motor adaptativo OHLC M1 + M5/M15 | PRACTICE | trading_habilitado=%s | "
+        "motor adaptativo OHLC M1 exclusivamente | PRACTICE | trading_habilitado=%s | "
         "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s minuto(s) | "
         "aprendizaje histórico=solo lectura no disponible sin PostgreSQL.",
         OTC_REQUIRED_PAIRS, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION
@@ -2175,7 +2171,7 @@ def run():
                         df = get_stream_df(pair, now) if stream_mode_this_cycle else get_df(pair, now)
                         if df is None or len(df) < 50:
                             received = 0 if df is None else len(df)
-                            reason = f"Se requieren 50 velas M1 cerradas para contexto multiescala; recibidas: {received}."
+                            reason = f"Se requieren 50 velas M1 cerradas para contexto estructural M1; recibidas: {received}."
                             logging.warning("%s: %s", pair, reason)
                             send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 50})
                             continue
