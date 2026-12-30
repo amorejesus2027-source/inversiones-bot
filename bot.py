@@ -15,7 +15,7 @@ import requests
 from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_signal, get_reversal_diagnostics
+from strategy import get_reversal_signal, get_reversal_diagnostics, history_guard_decision
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -50,10 +50,9 @@ TELEGRAM_API = (
     if TELEGRAM_TOKEN else None
 )
 
-# Preserve the trading configuration received from the user.
-# Importe fijo solicitado: 1200 USD en PRACTICE. No existe progresión ni martingala.
-# Se ignora cualquier BASE_AMOUNT diferente definido accidentalmente en Railway.
-BASE_AMOUNT = 1200.0
+# Importe fijo solicitado por el usuario: 5 USD por operación en PRACTICE.
+# No existe progresión ni martingala; se ignora una variable BASE_AMOUNT externa.
+BASE_AMOUNT = 5.0
 
 # Ejecución habilitada por defecto en PRACTICE; Railway puede detenerla con TRADING_ENABLED=false.
 # La cuenta se fija explícitamente a PRACTICE en connect(); nunca se usa REAL.
@@ -65,9 +64,9 @@ _env_amount = os.getenv("BASE_AMOUNT")
 if _env_amount is not None:
     try:
         if float(_env_amount) != BASE_AMOUNT:
-            logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 1200 USD.", _env_amount)
+            logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 5 USD.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 1200 USD.")
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 5 USD.")
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
@@ -2259,6 +2258,34 @@ def run():
                         history_adjustment, history_samples, history_rate = local_adaptive_score_adjustment(
                             pair, direction
                         )
+                        # Pausa combinaciones con evidencia adversa reciente; la muestra
+                        # mínima evita descartar estrategias por una racha corta aislada.
+                        history_guard = {"blocked": False, "samples": history_samples}
+                        if local_conn is not None:
+                            with LOCAL_DB_LOCK:
+                                recent_rows = local_conn.execute(
+                                    """SELECT outcome FROM worker_trades
+                                       WHERE status='accepted' AND outcome IN ('win', 'loss')
+                                         AND pair=? AND direction=?
+                                       ORDER BY closed_at DESC LIMIT 12""",
+                                    (str(pair), str(direction).lower()),
+                                ).fetchall()
+                            history_guard = history_guard_decision(
+                                [row[0] for row in recent_rows],
+                                min_samples=6, max_win_rate=0.35, consecutive_losses=4
+                            )
+                        diag["history_guard"] = history_guard
+                        if history_guard.get("blocked"):
+                            logging.warning(
+                                "HISTORIAL_BLOQUEA_ENTRADA | par=%s | dirección=%s | "
+                                "muestras=%s | acierto=%.1f%% | racha_perdidas=%s | motivo=%s",
+                                pair, direction.upper(), history_guard.get("samples", 0),
+                                history_guard.get("win_rate_pct", 0.0),
+                                history_guard.get("consecutive_losses", 0),
+                                history_guard.get("reason", "")
+                            )
+                            send_pair_analysis(pair, df, None, diag)
+                            continue
                         force = max(0.0, min(100.0, force + history_adjustment))
                         diag["local_history_adjustment"] = history_adjustment
                         diag["local_history_samples"] = history_samples
