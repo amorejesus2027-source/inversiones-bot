@@ -6,6 +6,7 @@ import json
 import sqlite3
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -71,7 +72,7 @@ EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
 ENTRY_END = 2
-ANALYSIS_START = 0  # Comienza al abrir el minuto para preparar la señal antes de la ventana de entrada.
+ANALYSIS_START = 45  # Comienza al abrir el minuto para preparar la señal antes de la ventana de entrada.
 ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
@@ -95,7 +96,7 @@ OTC_CURRENCY_CODES = {
     "GEL", "KZT", "UZS", "LKR",
 }
 MAX_PARES = OTC_REQUIRED_PAIRS  # No ampliar ni sustituir por pares normales.
-MAX_TRADES_PER_MINUTE = 1  # Límite de seguridad: máximo una orden real por minuto.
+MAX_TRADES_PER_MINUTE = 9  # Hasta nueve órdenes durante una apertura M1.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
@@ -113,6 +114,8 @@ local_conn = None
 LOCAL_DB_LOCK = threading.RLock()
 LOCAL_PENDING_UNTIL = 0.0
 LAST_ORDER_AT = 0.0
+BATCH_EXECUTION_ACTIVE = False
+BATCH_EXECUTION_MINUTE = None
 PROCESS_STARTED_AT = time.monotonic()
 LAST_AI_FEATURES = {}
 LAST_AI_CANDLE = None
@@ -1972,15 +1975,21 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Protección local: ledger verificable, una operación activa y una por minuto."""
+    """Protección local: ledger verificable y máximo nueve operaciones en el lote M1."""
     if local_conn is None:
         return False, "El ledger SQLite del Worker no está disponible."
-    # Tras reinicio se deja completar la expiración máxima antes de habilitar entradas.
     if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60:
         return False, "Periodo de seguridad tras arranque: esperando completar una expiración M1."
     pending = _local_pending_count()
     if pending is None:
         return False, "No se pudo verificar la cola local de operaciones."
+    if BATCH_EXECUTION_ACTIVE:
+        if pending >= MAX_TRADES_PER_MINUTE:
+            return False, f"Límite simultáneo alcanzado ({pending}/{MAX_TRADES_PER_MINUTE})."
+        now = time.time()
+        if int(now // 60) != BATCH_EXECUTION_MINUTE or not (ENTRY_START <= now % 60 < ENTRY_END):
+            return False, "La ventana estricta de apertura M1 ya venció."
+        return True, "Ledger verificado; lote M1 disponible."
     if pending > 0:
         return False, f"Ya existe una operación pendiente en Worker ({pending})."
     last_order = _local_last_order_at()
@@ -1989,7 +1998,6 @@ def risk_guard():
     if last_order and time.time() - last_order < 60:
         return False, "Límite protegido: ya se envió una operación durante el último minuto."
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M1 disponible."
-
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
     if not TRADING_ENABLED:
