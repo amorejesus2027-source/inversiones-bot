@@ -2531,65 +2531,19 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    intrabar = features.get("intrabar_observation")
-    intrabar_metrics = features.get("intrabar_metrics") or {}
-    if (
-        not isinstance(intrabar, dict)
-        or intrabar.get("status") != "sampled"
-        or features.get("intrabar_confirmed") is not True
-        or intrabar_metrics.get("direction_confirmed") is not True
-    ):
-        reason = "BLOQUEO_FINAL_INTRAVELA: falta confirmación intravela direccional válida antes de iq.buy()."
+    # La señal solo llega aquí tras detectar debilidad y una reversión M1 cerrada.
+    # La confirmación decisiva se toma de nuevo con precios vivos de la vela actual
+    # en live_entry_intrabar_confirmation(), justo antes de iq.buy().
+    if features.get("weakness_detected") is not True or features.get("reversal_confirmed") is not True:
         logging.warning(
-            "%s | par=%s | dirección=%s | estado=%s | confirmada=%s",
-            reason, par, str(direccion).upper(),
-            intrabar.get("status") if isinstance(intrabar, dict) else "unavailable",
-            features.get("intrabar_confirmed", False)
+            "BLOQUEO_FINAL_REVERSIÓN | par=%s | dirección=%s | debilidad=%s | reversión=%s",
+            par, str(direccion).upper(), features.get("weakness_detected"), features.get("reversal_confirmed")
         )
         return False
-
-    # Segunda barrera independiente: vuelve a validar la presión de las cinco
-    # velas M1 cerradas justo antes de enviar la orden al broker.
-    pressure5 = features.get("five_candle_pressure")
-    if not isinstance(pressure5, dict) or pressure5.get("available") is not True:
-        logging.warning(
-            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | motivo=datos_OHLC_5_velas_no_disponibles",
-            par, str(direccion).upper()
-        )
-        return False
-    pressure_sign = int(pressure5.get("direction_sign", 0) or 0)
-    order_sign = 1 if str(direccion).lower() == "call" else -1
-    if pressure5.get("active") and pressure_sign == -order_sign:
-        logging.warning(
-            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | presión=%s | conteo=%s/5 | "
-            "net_ranges=%s | motivo=orden_contra_presion_dominante",
-            par, str(direccion).upper(), pressure5.get("direction"),
-            pressure5.get("pressure_count"), pressure5.get("net_ranges")
-        )
-        return False
-    if pressure5.get("exhausted") and pressure_sign == order_sign:
-        logging.warning(
-            "BLOQUEO_FINAL_PRESION_5_VELAS | par=%s | dirección=%s | presión=%s | conteo=5/5 | "
-            "net_ranges=%s | expansion_final=%s | motivo=movimiento_extendido",
-            par, str(direccion).upper(), pressure5.get("direction"),
-            pressure5.get("net_ranges"), pressure5.get("last_body_expansion")
-        )
-        return False
-    features["entry_pressure_validation"] = {
-        "checked": True,
-        "direction": pressure5.get("direction"),
-        "pressure_count": pressure5.get("pressure_count"),
-        "net_ranges": pressure5.get("net_ranges"),
-        "last_body_expansion": pressure5.get("last_body_expansion"),
-        "exhausted": bool(pressure5.get("exhausted", False)),
-        "order_direction": str(direccion).lower(),
-    }
     logging.info(
-        "ENTRY_PRESSURE_5_CANDLES | par=%s | orden=%s | presión=%s | conteo=%s/5 | "
-        "net_ranges=%s | expansion_final=%s | extendida=%s | validada=true",
-        par, str(direccion).upper(), pressure5.get("direction"),
-        pressure5.get("pressure_count"), pressure5.get("net_ranges"),
-        pressure5.get("last_body_expansion"), pressure5.get("exhausted", False)
+        "ENTRY_WEAKNESS_REVERSAL | par=%s | dirección=%s | debilidad=%.1f | presión_previa=%s | validada=true",
+        par, str(direccion).upper(), float(features.get("weakness_score", 0.0) or 0.0),
+        features.get("prior_pressure_direction", "N/D")
     )
 
     # Evita perseguir una señal de la vela cerrada si la vela nueva abre
