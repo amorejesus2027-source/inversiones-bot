@@ -876,7 +876,7 @@ def _analyze(df, config=None):
         recovery_confirmed = (
             candidate.get("logic") in {"IMPULSO", "RETROCESO_Y_REANUDACION"}
             and previous_counter_strong
-            and last["direction"] == direction_sign
+            and last["direction"] == (1 if direction == "call" else -1)
             and last["body_ratio"] >= float(config.get("recovery_last_body_min", 0.48))
             and recovery_context_aligned
         )
