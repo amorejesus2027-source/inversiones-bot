@@ -809,7 +809,54 @@ def _entry_structure(candles):
     }
 
 
-def _analyze(df, config=None):
+def _intrabar_guard(candidate, observation, config):
+    """Ajusta/bloquea continuidad solo con una observación intravela completa."""
+    if not isinstance(observation, dict) or observation.get("status") != "sampled":
+        return 0.0, False, "observacion_intravela_no_disponible_o_insuficiente", {}
+    try:
+        samples = int(observation.get("samples", 0) or 0)
+        coverage = float(observation.get("coverage_pct", 0.0) or 0.0)
+        changes = int(observation.get("direction_changes", 0) or 0)
+        efficiency = float(observation.get("path_efficiency", 0.0) or 0.0)
+        net = float(observation.get("net_change_pct", 0.0) or 0.0)
+        range_pct = max(0.0, float(observation.get("range_pct", 0.0) or 0.0))
+        pullback = max(0.0, float(observation.get("pullback_from_high_pct", 0.0) or 0.0))
+        rebound = max(0.0, float(observation.get("rebound_from_low_pct", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0, False, "observacion_intravela_invalida", {}
+    if samples < int(config.get("intrabar_min_samples", 20)) or coverage < float(config.get("intrabar_min_coverage_pct", 35.0)) or range_pct <= 0:
+        return 0.0, False, "cobertura_intravela_insuficiente", {"samples": samples, "coverage_pct": coverage}
+
+    side = candidate.get("direction")
+    adverse = pullback if side == "call" else rebound
+    adverse_ratio = min(1.0, adverse / range_pct) if range_pct else 0.0
+    net_opposes = (side == "call" and net < 0) or (side == "put" and net > 0)
+    penalty = 0.0
+    if changes >= 3 and efficiency < 0.45:
+        penalty += min(5.0, (changes - 2) * 0.8 + (0.45 - efficiency) * 5.0)
+    if adverse_ratio >= 0.45:
+        penalty += min(5.0, (adverse_ratio - 0.40) * 10.0)
+    if net_opposes:
+        penalty += min(4.0, abs(net) * 80.0)
+
+    block = bool(
+        (net_opposes and adverse_ratio >= float(config.get("intrabar_block_adverse_ratio", 0.68)) and changes >= 3)
+        or (net_opposes and efficiency <= float(config.get("intrabar_block_efficiency", 0.16)) and changes >= 5)
+    )
+    reason = ""
+    if block:
+        reason = (
+            f"movimiento intravela contrario y errático: net={net:.5f}%, "
+            f"retroceso_adverso={adverse_ratio:.2f}, cambios={changes}, eficiencia={efficiency:.2f}"
+        )
+    return round(min(14.0, penalty), 2), block, reason, {
+        "samples": samples, "coverage_pct": coverage,
+        "direction_changes": changes, "path_efficiency": efficiency,
+        "net_change_pct": net, "adverse_excursion_ratio": round(adverse_ratio, 3),
+    }
+
+
+def _analyze(df, config=None, intrabar_observation=None):
     config = config or {}
     # Perfil moderadamente flexible: una configuración adaptativa antigua no
     # puede volver a imponer umbrales más estrictos que los límites revisados.
@@ -826,6 +873,8 @@ def _analyze(df, config=None):
         "bullish_count": 0, "bearish_count": 0, "doji_count": 0,
         "last_force_pct": 0.0, "last_opposite_wick_pct": 0.0,
         "score": 0.0, "net_progress": 0.0,
+        "intrabar_observation": intrabar_observation or {"status": "unavailable"},
+        "intrabar_guard_blocked": False,
     }
     if df is None or len(df) < max(MIN_CANDLES, DEFAULT_CONTEXT_LONG):
         required = max(MIN_CANDLES, DEFAULT_CONTEXT_LONG)
@@ -1034,14 +1083,21 @@ def _analyze(df, config=None):
         late_impulse_blocked, late_impulse_reason = _continuation_late_impulse_guard(
             candidate, details, market, config
         )
+        intrabar_penalty, intrabar_blocked, intrabar_reason, intrabar_metrics = _intrabar_guard(
+            candidate, intrabar_observation, config
+        )
+        candidate["intrabar_penalty"] = intrabar_penalty
+        candidate["intrabar_guard_blocked"] = bool(intrabar_blocked)
+        candidate["intrabar_guard_reason"] = intrabar_reason
+        candidate["intrabar_metrics"] = intrabar_metrics
         blocked_by_guard = (
             continuation_blocked or extension_blocked or zone_blocked or alignment_blocked
-            or room_blocked or breakout_blocked or late_impulse_blocked
+            or room_blocked or breakout_blocked or late_impulse_blocked or intrabar_blocked
             or lower_wick_blocked or upper_wick_blocked
         )
         guard_reason = (
             continuation_reason or extension_reason or zone_reason or alignment_reason
-            or room_reason or breakout_reason or late_impulse_reason
+            or room_reason or breakout_reason or late_impulse_reason or intrabar_reason
             or lower_wick_reason or upper_wick_reason
         )
         candidate["continuation_only_blocked"] = bool(continuation_blocked)
@@ -1057,6 +1113,10 @@ def _analyze(df, config=None):
         candidate["breakout_exhaustion_room_ranges"] = candidate.get("breakout_exhaustion_room_ranges")
         candidate["late_impulse_guard_blocked"] = bool(late_impulse_blocked)
         candidate["late_impulse_guard_reason"] = late_impulse_reason
+        candidate["intrabar_guard_blocked"] = bool(intrabar_blocked)
+        candidate["intrabar_guard_reason"] = intrabar_reason
+        candidate["intrabar_penalty"] = intrabar_penalty
+        candidate["intrabar_metrics"] = intrabar_metrics
         total_penalty = (
             (zone_penalty * room_factor)
             + context_penalty
@@ -1065,6 +1125,7 @@ def _analyze(df, config=None):
             - recovery_bonus
             + lower_wick_penalty
             + upper_wick_penalty
+            + intrabar_penalty
         )
         candidate["raw_score"] = candidate["score"]
         candidate["zone_room_penalty"] = round(zone_penalty * room_factor, 2)
@@ -1136,6 +1197,10 @@ def _analyze(df, config=None):
             next((x.get("guard_reason") for x in candidates if x.get("blocked_by_guard")), "")
             if not eligible else ""
         ),
+        "intrabar_guard_blocked": bool(best_diag.get("intrabar_guard_blocked", False)),
+        "intrabar_guard_reason": best_diag.get("intrabar_guard_reason", ""),
+        "intrabar_penalty": best_diag.get("intrabar_penalty", 0.0),
+        "intrabar_metrics": best_diag.get("intrabar_metrics", {}),
         "available_room_ranges": round(
             max(0.0, float((resistance_distance if best_diag["direction"] == "call" else support_distance) or 0.0)) / typical,
             3
@@ -1176,11 +1241,11 @@ def _analyze(df, config=None):
     return result
 
 
-def get_reversal_diagnostics(df, min_force_pct=None, config=None):
-    result = _analyze(df, config)
+def get_reversal_diagnostics(df, min_force_pct=None, config=None, intrabar_observation=None):
+    result = _analyze(df, config, intrabar_observation)
     result.pop("signal", None)
     return result
 
 
-def get_reversal_signal(df, min_force_pct=None, config=None):
-    return _analyze(df, config).get("signal")
+def get_reversal_signal(df, min_force_pct=None, config=None, intrabar_observation=None):
+    return _analyze(df, config, intrabar_observation).get("signal")
