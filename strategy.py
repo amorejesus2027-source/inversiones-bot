@@ -36,6 +36,137 @@ def _candle(row):
     }
 
 
+
+
+def _wilder_average(values, period):
+    """Promedio suavizado de Wilder, conservando None hasta completar el periodo."""
+    output = [None] * len(values)
+    valid = [i for i, value in enumerate(values) if value is not None]
+    if len(valid) < period:
+        return output
+    seed_positions = valid[:period]
+    seed = sum(float(values[i]) for i in seed_positions) / period
+    previous_position = seed_positions[-1]
+    output[previous_position] = seed
+    previous = seed
+    for position in valid[period:]:
+        previous = ((previous * (period - 1)) + float(values[position])) / period
+        output[position] = previous
+        previous_position = position
+    return output
+
+
+def _commodity_selection_metrics(df, period=14, baseline_period=20):
+    """CSI normalizado para FX/OTC: ADXR x ATR relativo al precio.
+
+    El CSI clásico incluye valor de movimiento, margen y comisión de futuros.
+    Esos parámetros no son comparables entre pares OTC de IQ Option; por eso
+    se usa un proxy adimensional y se compara contra su propia mediana reciente.
+    """
+    period = max(5, min(30, int(period)))
+    baseline_period = max(10, min(60, int(baseline_period)))
+    result = {
+        "required": True, "confirmed": False, "method": "normalized_adxr_atr_proxy",
+        "period": period, "baseline_period": baseline_period,
+        "csi": None, "adxr": None, "atr": None, "atr_pct": None,
+        "activity_ratio": None, "minimum_activity_ratio": 0.50,
+        "plus_di": None, "minus_di": None, "directional_bias": "unknown",
+        "score_adjustment": 0.0, "status": "warming_up",
+    }
+    if df is None or len(df) < (3 * period + 10):
+        result["status"] = "insufficient_history"
+        return result
+
+    highs = [_num(row, "high") for _, row in df.iterrows()]
+    lows = [_num(row, "low") for _, row in df.iterrows()]
+    closes = [_num(row, "close") for _, row in df.iterrows()]
+    true_ranges = [None] * len(closes)
+    plus_dm = [None] * len(closes)
+    minus_dm = [None] * len(closes)
+    true_ranges[0], plus_dm[0], minus_dm[0] = (
+        max(0.0, highs[0] - lows[0]), 0.0, 0.0
+    )
+    for i in range(1, len(closes)):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        true_ranges[i] = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+            0.0,
+        )
+        plus_dm[i] = up_move if up_move > down_move and up_move > 0 else 0.0
+        minus_dm[i] = down_move if down_move > up_move and down_move > 0 else 0.0
+
+    atr_series = _wilder_average(true_ranges, period)
+    plus_series = _wilder_average(plus_dm, period)
+    minus_series = _wilder_average(minus_dm, period)
+    dx_series = [None] * len(closes)
+    plus_di_series = [None] * len(closes)
+    minus_di_series = [None] * len(closes)
+    for i in range(len(closes)):
+        atr = atr_series[i]
+        if atr is None or atr <= 0:
+            continue
+        pdi = 100.0 * (plus_series[i] or 0.0) / atr
+        mdi = 100.0 * (minus_series[i] or 0.0) / atr
+        denominator = pdi + mdi
+        plus_di_series[i] = pdi
+        minus_di_series[i] = mdi
+        dx_series[i] = 100.0 * abs(pdi - mdi) / denominator if denominator > 0 else 0.0
+
+    adx_series = _wilder_average(dx_series, period)
+    adxr_series = [None] * len(closes)
+    csi_series = [None] * len(closes)
+    atr_pct_series = [None] * len(closes)
+    for i in range(period, len(closes)):
+        if adx_series[i] is None or adx_series[i - period] is None or closes[i] <= 0:
+            continue
+        adxr = (adx_series[i] + adx_series[i - period]) / 2.0
+        atr_pct = (atr_series[i] / closes[i]) * 100.0
+        adxr_series[i] = adxr
+        atr_pct_series[i] = atr_pct
+        csi_series[i] = adxr * atr_pct
+
+    current_index = len(closes) - 1
+    current_csi = csi_series[current_index]
+    historical = [
+        value for value in csi_series[max(0, current_index - baseline_period):current_index]
+        if value is not None and value > 0
+    ]
+    if current_csi is None or len(historical) < 10:
+        result["status"] = "warming_up"
+        return result
+
+    baseline = median(historical)
+    if baseline <= 0:
+        result["status"] = "invalid_baseline"
+        return result
+
+    current_plus = plus_di_series[current_index]
+    current_minus = minus_di_series[current_index]
+    bias = (
+        "bullish" if current_plus is not None and current_minus is not None and current_plus > current_minus
+        else "bearish" if current_plus is not None and current_minus is not None and current_minus > current_plus
+        else "neutral"
+    )
+    activity_ratio = current_csi / baseline
+    result.update({
+        "csi": round(current_csi, 6),
+        "adxr": round(adxr_series[current_index], 3),
+        "atr": round(atr_series[current_index], 8),
+        "atr_pct": round(atr_pct_series[current_index], 5),
+        "baseline_median": round(baseline, 6),
+        "activity_ratio": round(activity_ratio, 4),
+        "plus_di": round(current_plus, 3) if current_plus is not None else None,
+        "minus_di": round(current_minus, 3) if current_minus is not None else None,
+        "directional_bias": bias,
+        "confirmed": bool(activity_ratio >= 0.50),
+        "status": "confirmed" if activity_ratio >= 0.50 else "activity_too_low",
+    })
+    return result
+
+
 def _candidate(direction, score, reason, weakness_score):
     return {
         "logic": "DEBILIDAD_REVERSIÓN",
@@ -118,6 +249,19 @@ def _analyze(df, config=None, intrabar_observation=None):
             "direction": item["direction"],
         })
     result["candle_observations"] = observations
+    csi_period = int(config.get("csi_period", 14))
+    csi_baseline_period = int(config.get("csi_baseline_period", 20))
+    csi_metrics = _commodity_selection_metrics(
+        df, period=csi_period, baseline_period=csi_baseline_period
+    )
+    csi_metrics["minimum_activity_ratio"] = float(config.get("csi_min_activity_ratio", 0.50))
+    csi_metrics["confirmed"] = bool(
+        csi_metrics.get("activity_ratio") is not None
+        and csi_metrics["activity_ratio"] >= csi_metrics["minimum_activity_ratio"]
+    )
+    if csi_metrics.get("activity_ratio") is not None:
+        csi_metrics["status"] = "confirmed" if csi_metrics["confirmed"] else "activity_too_low"
+    result["csi_metrics"] = csi_metrics
     if any(item["range"] <= 0 for item in candles[-10:]):
         result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
         return result
@@ -147,6 +291,19 @@ def _analyze(df, config=None, intrabar_observation=None):
 
     reversal_direction = -context_direction
     direction = "call" if reversal_direction > 0 else "put"
+    csi_metrics["prior_direction_aligned"] = bool(
+        (context_direction > 0 and csi_metrics.get("directional_bias") == "bullish")
+        or (context_direction < 0 and csi_metrics.get("directional_bias") == "bearish")
+    )
+    csi_adjustment = 0.0
+    activity_ratio = csi_metrics.get("activity_ratio")
+    if activity_ratio is not None:
+        if activity_ratio >= 1.25:
+            csi_adjustment += min(5.0, (activity_ratio - 1.25) * 4.0)
+        elif activity_ratio < 0.80:
+            csi_adjustment -= min(4.0, (0.80 - activity_ratio) * 8.0)
+    csi_adjustment += 2.0 if csi_metrics["prior_direction_aligned"] else -1.0
+    csi_metrics["score_adjustment"] = round(csi_adjustment, 2)
     rejection_wick = last["lower_ratio"] if reversal_direction > 0 else last["upper_ratio"]
     close_location = (last["close"] - last["low"]) / max(last["range"], 1e-12)
     reversal_candle = (
@@ -180,6 +337,13 @@ def _analyze(df, config=None, intrabar_observation=None):
             "reversal_close_location": round(close_location, 3),
         },
     })
+    if not csi_metrics.get("confirmed"):
+        result["csi_guard_blocked"] = True
+        result["reasons"].append(
+            "CSI bloquea la entrada: actividad direccional/volatilidad insuficiente "
+            f"(estado={csi_metrics.get('status')}, relación={csi_metrics.get('activity_ratio')})."
+        )
+        return result
     if not weakness:
         result["reasons"].append("Todavía no se detecta pérdida de fuerza ni rechazo suficiente.")
         return result
@@ -250,9 +414,10 @@ def _analyze(df, config=None, intrabar_observation=None):
     reason = (
         f"Reversión {('alcista' if reversal_direction > 0 else 'bajista')} confirmada: "
         f"debilidad detectada por pérdida de fuerza/rechazo y recorrido intravela validado "
-        f"con {samples} muestras."
+        f"con {samples} muestras; CSI relativo={csi_metrics.get('activity_ratio')} "
+        f"(ADXR={csi_metrics.get('adxr')}, ATR%={csi_metrics.get('atr_pct')})."
     )
-    score = min(100.0, base_score + min(15.0, path_efficiency * 20.0))
+    score = min(100.0, max(0.0, base_score + min(15.0, path_efficiency * 20.0) + csi_adjustment))
     result["candidates"] = [_candidate(direction, score, reason, weakness_score)]
     result.update({
         "weakness_confirmed": True,
