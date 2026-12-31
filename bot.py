@@ -51,9 +51,9 @@ TELEGRAM_API = (
     if TELEGRAM_TOKEN else None
 )
 
-# Importe fijo solicitado por el usuario: 12 USD por operación en PRACTICE.
+# Importe fijo solicitado por el usuario: 5 USD por operación en PRACTICE.
 # No existe progresión ni martingala; se ignora una variable BASE_AMOUNT externa.
-BASE_AMOUNT = 12.0
+BASE_AMOUNT = 5.0
 
 # Ejecución habilitada por defecto en PRACTICE; Railway puede detenerla con TRADING_ENABLED=false.
 # La cuenta se fija explícitamente a PRACTICE en connect(); nunca se usa REAL.
@@ -65,9 +65,9 @@ _env_amount = os.getenv("BASE_AMOUNT")
 if _env_amount is not None:
     try:
         if float(_env_amount) != BASE_AMOUNT:
-            logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 12 USD.", _env_amount)
+            logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 5 USD.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 12 USD.")
+        logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 5 USD.")
 EXPIRATION = 5
 TIMEFRAME = 300
 ENTRY_START = 0
