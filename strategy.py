@@ -232,10 +232,12 @@ def _analyze(df, config=None, intrabar_observation=None):
         (direction == "call" and intrabar_net_pct > 0)
         or (direction == "put" and intrabar_net_pct < 0)
     )
+    # Fail closed: sin rango medible no se puede calcular retroceso fiable.
     continuity_ok = (
-        intrabar_efficiency >= min_efficiency
+        intrabar_range_pct > 0
+        and intrabar_efficiency >= min_efficiency
         and change_ratio <= max_change_ratio
-        and (intrabar_range_pct <= 0 or retrace_ratio <= max_retrace_ratio)
+        and retrace_ratio <= max_retrace_ratio
     )
     result["intrabar_metrics"] = {
         "required": True,
