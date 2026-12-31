@@ -73,7 +73,7 @@ def _commodity_selection_metrics(df, period=14, baseline_period=20):
         "plus_di": None, "minus_di": None, "directional_bias": "unknown",
         "score_adjustment": 0.0, "status": "warming_up",
     }
-    if df is None or len(df) < (3 * period + 10):
+    if df is None or len(df) < (3 * period + 9):
         result["status"] = "insufficient_history"
         return result
 
