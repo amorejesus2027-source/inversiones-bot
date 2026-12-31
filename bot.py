@@ -416,6 +416,8 @@ def save_m5_telemetry(pair, candle_from, diagnostic):
         "reasons": diagnostic.get("reasons", []),
         "intrabar_observation": intrabar,
         "intrabar_metrics": diagnostic.get("intrabar_metrics", {}),
+        "csi_metrics": diagnostic.get("csi_metrics", {}),
+        "csi_guard_blocked": diagnostic.get("csi_guard_blocked", False),
     }
     try:
         with LOCAL_DB_LOCK:
@@ -2586,8 +2588,23 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La entrada exige debilidad del movimiento y giro intravela confirmado;
-    # no utiliza conteo ni filtro de presión de velas.
+    # CSI normalizado confirma que existe actividad suficiente en el par;
+    # debilidad/reversión e intravela siguen determinando el sentido de entrada.
+    csi_metrics = features.get("csi_metrics") if isinstance(features.get("csi_metrics"), dict) else {}
+    if csi_metrics.get("required") is not True or csi_metrics.get("confirmed") is not True:
+        logging.warning(
+            "BLOQUEO_FINAL_CSI | par=%s | dirección=%s | estado=%s | relación=%s | mínimo=%s",
+            par, str(direccion).upper(), csi_metrics.get("status"),
+            csi_metrics.get("activity_ratio"), csi_metrics.get("minimum_activity_ratio")
+        )
+        return False
+    logging.info(
+        "ENTRY_CSI_CONFIRMED | par=%s | CSI=%s | ADXR=%s | ATR_pct=%s | relación=%s | sesgo_DI=%s | ajuste_score=%s",
+        par, csi_metrics.get("csi"), csi_metrics.get("adxr"),
+        csi_metrics.get("atr_pct"), csi_metrics.get("activity_ratio"),
+        csi_metrics.get("directional_bias"), csi_metrics.get("score_adjustment")
+    )
+    # La entrada exige debilidad del movimiento y giro intravela confirmado.
     intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
     if (
         features.get("weakness_confirmed") is not True
@@ -2885,6 +2902,15 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         diag["intrabar_observation"] = intrabar_observation
+                        csi_log = diag.get("csi_metrics") or {}
+                        logging.info(
+                            "CSI_ANALYSIS | par=%s | estado=%s | CSI=%s | ADXR=%s | ATR_pct=%s | "
+                            "relación=%s | sesgo_DI=%s | confirmado=%s | ajuste_score=%s",
+                            pair, csi_log.get("status"), csi_log.get("csi"),
+                            csi_log.get("adxr"), csi_log.get("atr_pct"),
+                            csi_log.get("activity_ratio"), csi_log.get("directional_bias"),
+                            csi_log.get("confirmed"), csi_log.get("score_adjustment")
+                        )
                         save_m5_telemetry(pair, candle_from, diag)
                         # Una línea JSON por par y vela: historial M2 completo recibido
                         # más diagnóstico intravela asociado, para exportación y análisis.
@@ -2911,6 +2937,8 @@ def run():
                                     "entry_structure": diag.get("entry_structure", {}),
                                     "reasons": diag.get("reasons", []),
                                     "intrabar_metrics": diag.get("intrabar_metrics", {}),
+                                    "csi_metrics": diag.get("csi_metrics", {}),
+                                    "csi_guard_blocked": diag.get("csi_guard_blocked", False),
                                 },
                             }
                             logging.info(
