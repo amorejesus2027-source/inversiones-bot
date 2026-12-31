@@ -151,7 +151,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     result = {
         "signal": None, "reasons": [], "candidates": [],
         "strategy_mode": "VELAS_EMA100_RSI14_CCI20",
-        "strategy": "ESTRUCTURA_VELAS_EMA100_RSI14",
+        "strategy": "VELAS_EMA100_RSI14_CCI20",
         "weakness_confirmed": False, "reversal_confirmed": False,
         "trend_confirmed": False, "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
@@ -252,15 +252,15 @@ def _analyze(df, config=None, intrabar_observation=None):
     dominant_wick = last["lower_ratio"] if direction == "call" else last["upper_ratio"]
     score = min(100.0, 55.0 + last["body_ratio"] * 25.0 + dominant_wick * 20.0)
     candidate = {
-        "logic": "ESTRUCTURA_VELAS_EMA100_RSI14",
+        "logic": "VELAS_EMA100_RSI14_CCI20",
         "direction": direction, "score": round(score, 1),
         "reason": reason, "weakness_score": round(dominant_wick * 100.0, 1),
     }
     result.update({
-        "signal": (direction, round(score, 1), "ESTRUCTURA_VELAS_EMA100_RSI14"),
+        "signal": (direction, round(score, 1), "VELAS_EMA100_RSI14_CCI20"),
         "candidates": [candidate], "candidate_direction": direction,
-        "candidate_logic": "ESTRUCTURA_VELAS_EMA100_RSI14",
-        "selected_logic": "ESTRUCTURA_VELAS_EMA100_RSI14",
+        "candidate_logic": "VELAS_EMA100_RSI14_CCI20",
+        "selected_logic": "VELAS_EMA100_RSI14_CCI20",
         "score": round(score, 1), "force_pct": round(score, 1),
         "confidence": round(score, 1), "reason": reason, "reasons": [reason],
         "weakness_confirmed": True, "reversal_confirmed": True,
@@ -276,6 +276,8 @@ def _analyze(df, config=None, intrabar_observation=None):
             "bullish_divergence": divergences["bullish_divergence"],
             "cci_bearish_divergence": divergences["bearish_divergence"],
             "cci_bullish_divergence": divergences["bullish_divergence"],
+            "cci_bearish_convergence": divergences["bearish_convergence"],
+            "cci_bullish_convergence": divergences["bullish_convergence"],
             "ema100": ema100, "rsi14": rsi14, "cci20": cci20,
         },
         "market_report": {"ema_100": ema100, "rsi_14": rsi14, "cci_20": cci20, "cci_divergences": divergences},
