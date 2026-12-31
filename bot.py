@@ -78,14 +78,15 @@ ANALYSIS_START = 0  # El análisis M1 comienza al abrir el minuto; no se inicia 
 ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M1.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo cerrado: exactamente nueve pares OTC TURBO, nunca Forex normal.
-# Se seleccionan solo símbolos OTC abiertos y reconocidos por el catálogo dinámico de IQ Option.
-OTC_REQUIRED_PAIRS = 9
-# Prioridad de divisas OTC observadas en el catálogo del broker.
+# Universo operativo: nueve pares OTC de divisas más algodón OTC cuando esté abierto.
+# Todos deben estar reconocidos por el catálogo dinámico de IQ Option.
+OTC_REQUIRED_PAIRS = 10
+# Prioridad de divisas y commodity OTC solicitado.
 PARES_PREFERIDOS = [
     "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
     "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
     "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
+    "COTTON-OTC",
 ]
 OTC_CURRENCY_CODES = {
     "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
@@ -97,8 +98,8 @@ OTC_CURRENCY_CODES = {
     "UYU", "PYG", "ISK", "HUF", "CZK", "RON", "BGN", "RSD",
     "GEL", "KZT", "UZS", "LKR",
 }
-MAX_PARES = OTC_REQUIRED_PAIRS  # No ampliar ni sustituir por pares normales.
-MAX_TRADES_PER_MINUTE = 9  # Hasta nueve órdenes durante una apertura M1.
+MAX_PARES = OTC_REQUIRED_PAIRS  # Nueve divisas OTC más COTTON-OTC; nunca activos normales.
+MAX_TRADES_PER_MINUTE = 10  # Hasta diez órdenes durante una apertura M1, sujetas a confirmación.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
@@ -2197,27 +2198,31 @@ def get_all_available_pairs():
         pair for pair in compatible_api
         if pair[:3] in OTC_CURRENCY_CODES and pair[3:6] in OTC_CURRENCY_CODES
     }
-    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in currency_otc]
-    additional_open = sorted(currency_otc.difference(preferred_open))
+    # COTTON-OTC es el único commodity admitido explícitamente; ETHUSD y el resto
+    # de cripto/commodities siguen excluidos.
+    approved_non_currency = {"COTTON-OTC"} & compatible_api
+    eligible_otc = currency_otc | approved_non_currency
+    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in eligible_otc]
+    additional_open = sorted(eligible_otc.difference(preferred_open))
     compatible = preferred_open + additional_open
     unsupported = sorted(opened_otc.difference(supported))
-    non_currency = sorted(compatible_api.difference(currency_otc))
+    non_currency = sorted(compatible_api.difference(eligible_otc))
     logging.info(
-        "UNIVERSO OTC DIVISAS | OTC_abiertos=%s | compatibles_api=%s | "
-        "pares_divisas=%s | no_reconocidos=%s | no_divisas_excluidos=%s",
+        "UNIVERSO OTC MIXTO | OTC_abiertos=%s | compatibles_api=%s | "
+        "pares_divisas=%s | algodon=%s | no_reconocidos=%s | no_admitidos=%s",
         len(opened_otc), len(compatible_api), len(currency_otc),
-        len(unsupported), len(non_currency)
+        int("COTTON-OTC" in approved_non_currency), len(unsupported), len(non_currency)
     )
     if unsupported:
         logging.info("OTC abiertos aún no reconocidos por iqoptionapi: %s", unsupported[:20])
     if non_currency:
-        logging.info("OTC no divisas excluidos del universo: %s", non_currency[:20])
+        logging.info("OTC no admitidos excluidos del universo: %s", non_currency[:20])
 
     # Fail closed: no analizar/operar con una cesta parcial ni sustituir por cripto/commodities.
     if len(compatible) < OTC_REQUIRED_PAIRS:
         PARES = []
         logging.error(
-            "OTC_DIVISAS_INSUFICIENTES | requeridos=%s | disponibles=%s | "
+            "OTC_ACTIVOS_INSUFICIENTES | requeridos=%s | disponibles=%s | "
             "trading_bloqueado=true | símbolos=%s",
             OTC_REQUIRED_PAIRS, len(compatible), compatible
         )
@@ -2226,7 +2231,7 @@ def get_all_available_pairs():
     pares_seleccionados = compatible[:OTC_REQUIRED_PAIRS]
     PARES = pares_seleccionados
     logging.info(
-        "UNIVERSO OTC DIVISAS CONFIRMADO | requeridos=%s | seleccionados=%s | pares=%s",
+        "UNIVERSO OTC CONFIRMADO | requeridos=%s | seleccionados=%s | activos=%s",
         OTC_REQUIRED_PAIRS, len(pares_seleccionados), pares_seleccionados
     )
     return pares_seleccionados
