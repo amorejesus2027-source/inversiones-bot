@@ -2514,7 +2514,7 @@ def risk_guard():
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M2 disponible."
 
 def live_entry_intrabar_confirmation(pair, direction, now=None):
-    """Exige varias observaciones distintas y movimiento mínimo en la vela M2 viva."""
+    """Confirma continuidad reciente y limita el rebote antes de enviar una orden."""
     explicit_now = now is not None
     now = time.time() if not explicit_now else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
@@ -2522,15 +2522,18 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
     if not (ENTRY_START <= second < ENTRY_END):
         return False, {"status": "outside_entry_window", "second_from_minute_open": round(second, 3)}
 
-    # Una lectura aislada puede coincidir por ruido o por un tick mínimo.
-    # Exigir al menos tres precios distintos y 0.002% desde la apertura.
-    required_observations = 3
-    minimum_movement_pct = 0.002
+    # Una caída momentánea al inicio de la vela no basta. Exigir cinco precios
+    # distintos, observados durante al menos 1.5 s, avance mínimo y continuidad
+    # reciente; bloquear si el rebote consume más del 35% del avance favorable.
+    required_observations = 5
+    minimum_observation_span = 1.5
+    minimum_movement_pct = 0.005
+    maximum_retrace_ratio = 0.35
     live_error = None
     observed = []
     opening = None
     if iq is not None and callable(getattr(iq, "get_realtime_candles", None)):
-        for attempt in range(8):
+        for attempt in range(16):
             try:
                 live = iq.get_realtime_candles(pair, TIMEFRAME)
                 records = []
@@ -2571,9 +2574,9 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
             except Exception as exc:
                 live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
 
-            if len(observed) >= required_observations:
+            if len(observed) >= required_observations and observed[-1][0] - observed[0][0] >= minimum_observation_span:
                 break
-            if attempt < 7 and not explicit_now:
+            if attempt < 15 and not explicit_now:
                 remaining = (candle_from + ENTRY_END) - time.time()
                 if remaining <= 0:
                     break
@@ -2588,7 +2591,7 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
             except (TypeError, ValueError):
                 opening = None
 
-    # Cache fallback puede complementar observaciones, pero nunca reutilizar una vela distinta.
+    # La caché puede completar muestras, pero solo de la misma vela M2.
     if len(observed) < required_observations and cached:
         for sample in cached:
             try:
@@ -2603,23 +2606,52 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
     movement = (latest_close - opening) if opening is not None and latest_close is not None else None
     movement_pct = (movement / opening * 100.0) if movement is not None and opening else None
     side = str(direction).lower()
-    direction_ok = (
-        movement is not None and
-        ((side == "call" and movement > 0) or (side == "put" and movement < 0))
+    direction_ok = movement is not None and (
+        (side == "call" and movement > 0) or (side == "put" and movement < 0)
     )
     strength_ok = movement_pct is not None and abs(movement_pct) >= minimum_movement_pct
-    confirmed = sample_count >= required_observations and direction_ok and strength_ok
-    status = "confirmed" if confirmed else (
-        "insufficient_distinct_observations" if sample_count < required_observations else
-        "movement_below_minimum" if direction_ok and not strength_ok else
-        "direction_not_confirmed"
+    recent = observed[-3:] if len(observed) >= 3 else observed
+    recent_progress = (
+        len(recent) >= 3 and
+        ((side == "call" and recent[-1][1] > recent[0][1]) or
+         (side == "put" and recent[-1][1] < recent[0][1]))
     )
+    if side == "call":
+        favorable_extreme = max((price for _, price in observed), default=latest_close)
+        adverse_retrace = max(0.0, favorable_extreme - latest_close) if latest_close is not None else 0.0
+    else:
+        favorable_extreme = min((price for _, price in observed), default=latest_close)
+        adverse_retrace = max(0.0, latest_close - favorable_extreme) if latest_close is not None else 0.0
+    favorable_move = abs(favorable_extreme - opening) if opening is not None and favorable_extreme is not None else 0.0
+    retrace_ratio = adverse_retrace / max(favorable_move, 1e-12)
+    span = observed[-1][0] - observed[0][0] if len(observed) >= 2 else 0.0
+    enough_samples = sample_count >= required_observations and span >= minimum_observation_span
+    retrace_ok = retrace_ratio <= maximum_retrace_ratio
+    confirmed = bool(enough_samples and direction_ok and strength_ok and recent_progress and retrace_ok)
+    if confirmed:
+        status = "confirmed"
+    elif not enough_samples:
+        status = "insufficient_observations_or_span"
+    elif not direction_ok:
+        status = "direction_not_confirmed"
+    elif not strength_ok:
+        status = "movement_below_minimum"
+    elif not recent_progress:
+        status = "recent_momentum_not_confirmed"
+    else:
+        status = "adverse_retrace_too_large"
+
     return bool(confirmed), {
         "status": status,
         "source": "direct_realtime_candle",
         "samples": sample_count,
         "required_samples": required_observations,
+        "observation_span_seconds": round(span, 3),
+        "minimum_observation_span_seconds": minimum_observation_span,
         "minimum_movement_pct": minimum_movement_pct,
+        "maximum_retrace_ratio": maximum_retrace_ratio,
+        "adverse_retrace_ratio": round(retrace_ratio, 4),
+        "recent_progress_confirmed": bool(recent_progress),
         "candle_from": candle_from,
         "second_from_minute_open": round((time.time() if not explicit_now else now) - candle_from, 3),
         "open": round(opening, 8) if opening is not None else None,
