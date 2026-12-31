@@ -179,8 +179,6 @@ def _analyze(df, config=None, intrabar_observation=None):
             "continuation_body_ratio": round(body_strength, 3),
             "close_location": round(close_location, 3),
             "trend_efficiency": round(efficiency, 3),
-            "directional_body_pressure": round(directional_pressure, 3),
-            "minimum_directional_pressure": round(minimum_pressure, 3),
         },
     })
     if not continuation_candle:
