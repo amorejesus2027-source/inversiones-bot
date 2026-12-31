@@ -2605,26 +2605,26 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
             price_close > ema100 and rsi14 > 70.0
             and entry_structure.get("market_structure") == "ALCISTA"
             and float(entry_structure.get("lower_wick_ratio", 0.0) or 0.0) > 0.76
-            and entry_structure.get("bearish_divergence") is True
+            and entry_structure.get("cci_bearish_divergence") is True
         )
     else:
         valid_direction = (
             price_close < ema100 and rsi14 < 30.0
             and entry_structure.get("market_structure") == "BAJISTA"
             and float(entry_structure.get("upper_wick_ratio", 0.0) or 0.0) > 0.76
-            and entry_structure.get("bullish_divergence") is True
+            and entry_structure.get("cci_bullish_divergence") is True
         )
     if not valid_direction:
         logging.warning(
-            "BLOQUEO_FINAL_ESTRUCTURA_EMA_RSI | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | estructura=%s",
+            "BLOQUEO_FINAL_ESTRUCTURA_EMA_RSI_CCI | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | estructura=%s",
             par, str(direccion).upper(), price_close, ema100, rsi14,
             entry_structure.get("market_structure")
         )
         return False
     logging.info(
-        "ENTRY_CANDLE_STRUCTURE_CONFIRMED | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | cuerpo=%s | mecha_sup=%s | mecha_inf=%s",
+        "ENTRY_CANDLE_STRUCTURE_CONFIRMED | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | CCI20=%s | cuerpo=%s | mecha_sup=%s | mecha_inf=%s",
         par, str(direccion).upper(), price_close, ema100, rsi14,
-        entry_structure.get("body_ratio"), entry_structure.get("upper_wick"),
+        entry_structure.get("cci20"), entry_structure.get("body_ratio"), entry_structure.get("upper_wick"),
         entry_structure.get("lower_wick")
     )
 
