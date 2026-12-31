@@ -341,6 +341,49 @@ def init_database():
                     created_at REAL NOT NULL
                 )
             """)
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS m1_candle_observations (
+                    pair TEXT NOT NULL,
+                    candle_from INTEGER NOT NULL,
+                    candle_to INTEGER,
+                    candle_index INTEGER NOT NULL,
+                    open REAL NOT NULL,
+                    high REAL NOT NULL,
+                    low REAL NOT NULL,
+                    close REAL NOT NULL,
+                    volume REAL,
+                    candle_range REAL,
+                    body REAL,
+                    body_ratio REAL,
+                    upper_ratio REAL,
+                    lower_ratio REAL,
+                    direction INTEGER,
+                    saved_at REAL NOT NULL,
+                    PRIMARY KEY (pair, candle_from)
+                )
+            """)
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS m1_analysis_runs (
+                    pair TEXT NOT NULL,
+                    candle_from INTEGER NOT NULL,
+                    received_candles INTEGER NOT NULL,
+                    intrabar_json TEXT,
+                    analysis_json TEXT,
+                    saved_at REAL NOT NULL,
+                    PRIMARY KEY (pair, candle_from)
+                )
+            """)
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS m1_intrabar_candles (
+                    pair TEXT NOT NULL,
+                    candle_from INTEGER NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    saved_at REAL NOT NULL,
+                    PRIMARY KEY (pair, candle_from)
+                )
+            """)
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m1_candles_pair_time ON m1_candle_observations(pair, candle_from)")
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m1_analysis_time ON m1_analysis_runs(candle_from)")
             local_conn.commit()
         logging.info("LEDGER LOCAL ACTIVO | SQLite=%s | PostgreSQL deshabilitado | servicio=worker", LOCAL_DB_PATH)
         if REDIS_URL:
@@ -349,6 +392,84 @@ def init_database():
     except Exception:
         logging.exception("No se pudo inicializar el ledger SQLite del Worker; las órdenes permanecerán bloqueadas.")
         local_conn = None
+        return False
+
+
+def save_m1_telemetry(pair, candle_from, diagnostic):
+    """Persist every received M1 candle and its strategy/intrabar context."""
+    if local_conn is None or not isinstance(diagnostic, dict):
+        return False
+    now = time.time()
+    candles = diagnostic.get("candle_observations") or []
+    intrabar = diagnostic.get("intrabar_observation") or {}
+    analysis = {
+        "weakness_detected": diagnostic.get("weakness_detected", False),
+        "weakness_score": diagnostic.get("weakness_score"),
+        "reversal_confirmed": diagnostic.get("reversal_confirmed", False),
+        "candidate_direction": diagnostic.get("candidate_direction"),
+        "score": diagnostic.get("score"),
+        "reasons": diagnostic.get("reasons", []),
+        "intrabar_metrics": diagnostic.get("intrabar_metrics", {}),
+    }
+    try:
+        with LOCAL_DB_LOCK:
+            for item in candles:
+                start = int(item.get("from") or 0)
+                if start <= 0:
+                    continue
+                local_conn.execute(
+                    """INSERT INTO m1_candle_observations
+                    (pair,candle_from,candle_to,candle_index,open,high,low,close,volume,
+                     candle_range,body,body_ratio,upper_ratio,lower_ratio,direction,saved_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(pair,candle_from) DO UPDATE SET
+                    candle_to=excluded.candle_to,candle_index=excluded.candle_index,
+                    open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,
+                    volume=excluded.volume,candle_range=excluded.candle_range,body=excluded.body,
+                    body_ratio=excluded.body_ratio,upper_ratio=excluded.upper_ratio,
+                    lower_ratio=excluded.lower_ratio,direction=excluded.direction,saved_at=excluded.saved_at""",
+                    (pair,start,item.get("to") or None,int(item.get("index",0)),
+                     float(item.get("open",0)),float(item.get("high",0)),float(item.get("low",0)),
+                     float(item.get("close",0)),item.get("volume"),item.get("range"),item.get("body"),
+                     item.get("body_ratio"),item.get("upper_ratio"),item.get("lower_ratio"),
+                     item.get("direction"),now)
+                )
+            local_conn.execute(
+                """INSERT INTO m1_analysis_runs
+                (pair,candle_from,received_candles,intrabar_json,analysis_json,saved_at)
+                VALUES (?,?,?,?,?,?)
+                ON CONFLICT(pair,candle_from) DO UPDATE SET
+                received_candles=excluded.received_candles,
+                intrabar_json=excluded.intrabar_json,analysis_json=excluded.analysis_json,
+                saved_at=excluded.saved_at""",
+                (pair,int(candle_from or 0),len(candles),
+                 json.dumps(intrabar,ensure_ascii=False,default=str),
+                 json.dumps(analysis,ensure_ascii=False,default=str),now)
+            )
+            local_conn.commit()
+        return True
+    except Exception:
+        logging.exception("M1_TELEMETRY_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
+        return False
+
+
+def save_intrabar_telemetry(pair, candle_from, summary):
+    """Persist the full intrabar path when a sampled M1 candle completes."""
+    if local_conn is None or not isinstance(summary, dict):
+        return False
+    try:
+        with LOCAL_DB_LOCK:
+            local_conn.execute(
+                """INSERT INTO m1_intrabar_candles(pair,candle_from,summary_json,saved_at)
+                VALUES (?,?,?,?)
+                ON CONFLICT(pair,candle_from) DO UPDATE SET
+                summary_json=excluded.summary_json,saved_at=excluded.saved_at""",
+                (pair,int(candle_from),json.dumps(summary,ensure_ascii=False,default=str),time.time())
+            )
+            local_conn.commit()
+        return True
+    except Exception:
+        logging.exception("M1_INTRABAR_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
         return False
 
 
@@ -1768,6 +1889,7 @@ def poll_intrabar_candles():
                         "candle_from": int(previous["candle_from"]),
                         **summary,
                     }
+                    save_intrabar_telemetry(pair, previous["candle_from"], summary)
                     logging.info(
                         "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | telemetry=%s",
                         pair, previous["candle_from"],
@@ -2859,6 +2981,7 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         diag["intrabar_observation"] = intrabar_observation
+                        save_m1_telemetry(pair, candle_from, diag)
                         # Una línea JSON por par y vela: historial M1 completo recibido
                         # más diagnóstico intravela asociado, para exportación y análisis.
                         if os.getenv("CANDLE_TELEMETRY_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
