@@ -71,9 +71,11 @@ if _env_amount is not None:
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
-ENTRY_END = 2
+# Ventana corta de apertura M1: permite completar el barrido de nueve pares
+# y recibir el primer tick vivo sin perseguir entradas a mitad de vela.
+ENTRY_END = 5
 ANALYSIS_START = 0  # El análisis M1 comienza al abrir el minuto; no se inicia tarde.
-ENTRY_DEADLINE = 59  # Se permite entrar durante el minuto de la señal; nunca en un minuto posterior.
+ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M1.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Universo operativo cerrado: exactamente nueve pares OTC TURBO, nunca Forex normal.
@@ -2399,10 +2401,10 @@ def risk_guard():
 def live_entry_intrabar_confirmation(pair, direction, now=None):
     """Confirma la dirección con la vela M1 viva del socket al intentar la entrada.
 
-    La consulta directa evita depender de que el muestreador periódico haya
-    observado ya dos ticks después del cambio de minuto. Solo acepta la vela
-    cuyo timestamp coincide con el minuto actual y un precio distinto de su
-    apertura en la dirección solicitada. No espera ni amplía ENTRY_END.
+    La consulta directa se reintenta brevemente dentro de los primeros cinco
+    segundos M1 porque el socket puede publicar tarde la vela recién abierta.
+    Solo acepta el timestamp exacto del minuto actual y movimiento vivo en la
+    dirección solicitada; nunca usa la vela anterior ni entra a mitad de minuto.
     """
     now = time.time() if now is None else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
@@ -2415,52 +2417,63 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
 
     live_error = None
     if iq is not None and callable(getattr(iq, "get_realtime_candles", None)):
-        try:
-            live = iq.get_realtime_candles(pair, TIMEFRAME)
-            records = []
-            if isinstance(live, dict):
-                for timestamp, candle in live.items():
-                    if not isinstance(candle, dict):
-                        continue
-                    raw_start = candle.get("from", timestamp)
-                    start = int(float(raw_start))
-                    if start > 10**12:
-                        start //= 1000
-                    if start != candle_from:
-                        continue
-                    opening = float(candle.get("open"))
-                    close = float(candle.get("close"))
-                    if not all(math.isfinite(value) and value > 0 for value in (opening, close)):
-                        continue
-                    records.append((start, opening, close))
-            if records:
-                start, opening, latest_close = max(records, key=lambda item: item[0])
-                movement = latest_close - opening
-                side = str(direction).lower()
-                confirmed = (side == "call" and movement > 0) or (side == "put" and movement < 0)
-                with INTRABAR_LOCK:
-                    state = INTRABAR_CURRENT.get(pair)
-                    sample = (now, latest_close, latest_close, latest_close)
-                    if not isinstance(state, dict) or int(state.get("candle_from", -1)) != start:
-                        state = {"candle_from": start, "open": opening, "samples": []}
-                        INTRABAR_CURRENT[pair] = state
-                    if not state["samples"] or state["samples"][-1][1] != latest_close:
-                        state["samples"].append(sample)
-                        state["samples"] = state["samples"][-90:]
-                return bool(confirmed), {
-                    "status": "confirmed" if confirmed else "direction_not_confirmed",
-                    "source": "direct_realtime_candle",
-                    "samples": len(state["samples"]),
-                    "candle_from": start,
-                    "second_from_minute_open": round(second, 3),
-                    "open": round(opening, 8),
-                    "latest_close": round(latest_close, 8),
-                    "movement_from_open": round(movement, 8),
-                    "direction": side,
-                }
-            live_error = "current_candle_not_in_socket"
-        except Exception as exc:
-            live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        # IQ Option puede publicar la nueva vela con un pequeño retraso tras
+        # el cambio de minuto. Reintentos breves y acotados dentro de ENTRY_END;
+        # nunca se consulta ni se compra usando la vela anterior.
+        for attempt in range(4):
+            try:
+                live = iq.get_realtime_candles(pair, TIMEFRAME)
+                records = []
+                if isinstance(live, dict):
+                    for timestamp, candle in live.items():
+                        if not isinstance(candle, dict):
+                            continue
+                        raw_start = candle.get("from", timestamp)
+                        start = int(float(raw_start))
+                        if start > 10**12:
+                            start //= 1000
+                        if start != candle_from:
+                            continue
+                        opening = float(candle.get("open"))
+                        close = float(candle.get("close"))
+                        if not all(math.isfinite(value) and value > 0 for value in (opening, close)):
+                            continue
+                        records.append((start, opening, close))
+                if records:
+                    start, opening, latest_close = max(records, key=lambda item: item[0])
+                    movement = latest_close - opening
+                    side = str(direction).lower()
+                    confirmed = (side == "call" and movement > 0) or (side == "put" and movement < 0)
+                    sample_now = time.time() if now is None else now
+                    with INTRABAR_LOCK:
+                        state = INTRABAR_CURRENT.get(pair)
+                        sample = (sample_now, latest_close, latest_close, latest_close)
+                        if not isinstance(state, dict) or int(state.get("candle_from", -1)) != start:
+                            state = {"candle_from": start, "open": opening, "samples": []}
+                            INTRABAR_CURRENT[pair] = state
+                        if not state["samples"] or state["samples"][-1][1] != latest_close:
+                            state["samples"].append(sample)
+                            state["samples"] = state["samples"][-90:]
+                    return bool(confirmed), {
+                        "status": "confirmed" if confirmed else "direction_not_confirmed",
+                        "source": "direct_realtime_candle",
+                        "samples": len(state["samples"]),
+                        "candle_from": start,
+                        "second_from_minute_open": round(sample_now - candle_from, 3),
+                        "open": round(opening, 8),
+                        "latest_close": round(latest_close, 8),
+                        "movement_from_open": round(movement, 8),
+                        "direction": side,
+                    }
+                live_error = "current_candle_not_in_socket"
+            except Exception as exc:
+                live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+            if attempt < 3 and now is None:
+                remaining = (candle_from + ENTRY_END) - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.15, remaining))
 
     # Fallback solo con muestras ya recibidas para la vela exacta; nunca usa
     # precios de la vela anterior ni interpreta ausencia de datos como señal.
