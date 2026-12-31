@@ -1,10 +1,8 @@
-"""Estrategia M2: continuidad de tendencia confirmada.
+"""Estrategia M2 de presión, debilidad y reversión confirmada.
 
-Solo busca operar a favor del impulso existente. No calcula debilidad para
-buscar giros ni genera señales de reversión. La vela cerrada debe continuar
-la dirección dominante y superar la validación intravela; bot.py vuelve a
-confirmar el movimiento vivo antes de enviar la orden.
-La puntuación es heurística, no una probabilidad de ganar.
+Busca agotamiento de una presión de cuatro o cinco velas y exige una vela de
+giro más confirmación intravela en la dirección contraria. La puntuación es
+heurística, no una probabilidad de ganar.
 """
 from statistics import median
 
@@ -38,13 +36,14 @@ def _candle(row):
     }
 
 
-def _candidate(direction, score, reason, continuity):
+def _candidate(direction, score, reason, pressure_count, weakness_score):
     return {
-        "logic": "CONTINUIDAD_TENDENCIA",
+        "logic": "PRESION_DEBILIDAD_REVERSIÓN",
         "direction": direction,
         "score": round(max(0.0, min(100.0, score)), 1),
         "reason": reason,
-        "continuity_score": round(continuity, 1),
+        "pressure_candles": pressure_count,
+        "weakness_score": round(weakness_score, 1),
     }
 
 
@@ -74,12 +73,14 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 
 
 def _analyze(df, config=None, intrabar_observation=None):
-    """Busca continuidad del impulso en la última vela M2 cerrada."""
+    """Detecta presión de cinco velas, agotamiento y reversión en M2."""
     config = config or {}
     result = {
         "signal": None, "reasons": [], "candidates": [],
-        "strategy_mode": "CONTINUIDAD_TENDENCIA",
-        "trend_confirmed": False, "continuity_confirmed": False,
+        "strategy_mode": "PRESION_DEBILIDAD_REVERSIÓN",
+        "pressure_confirmed": False, "weakness_confirmed": False,
+        "reversal_confirmed": False, "trend_confirmed": False,
+        "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
         "intrabar_confirmed": False,
         "intrabar_metrics": {"required": True, "direction_confirmed": False, "confirmation_status": "awaiting_sample"},
@@ -123,84 +124,71 @@ def _analyze(df, config=None, intrabar_observation=None):
         result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
         return result
 
+    pressure = candles[-6:-1]
     last = candles[-1]
-    context = candles[-9:-1]
-    if len(context) < 6:
-        result["reasons"].append("No hay suficientes velas para medir continuidad.")
+    if len(pressure) != 5:
+        result["reasons"].append("No hay cinco velas cerradas para medir presión.")
         return result
 
-    weighted = sum(item["direction"] * item["body"] for item in context)
-    net = context[-1]["close"] - context[0]["open"]
-    trend_direction = 1 if weighted > 0 and net > 0 else (-1 if weighted < 0 and net < 0 else 0)
-    if not trend_direction:
-        result["reasons"].append("No existe una dirección dominante suficientemente definida.")
-        return result
-
-    aligned_count = sum(item["direction"] == trend_direction for item in context)
-    alignment = aligned_count / len(context)
-    total_range = sum(item["range"] for item in context)
-    efficiency = abs(net) / max(total_range, 1e-12)
-    body_strength = last["body_ratio"]
-    close_location = (
-        (last["close"] - last["low"]) / max(last["range"], 1e-12)
-    )
-    continuation_candle = (
-        last["direction"] == trend_direction
-        and body_strength >= max(0.25, min(0.75, float(config.get("continuation_body_min_ratio", 0.32))))
-        and (close_location >= 0.65 if trend_direction > 0 else close_location <= 0.35)
-    )
-    # Continuidad ponderada sin filtro de presión direccional.
-    # La validación usa alineación, cuerpo de la última vela, cierre y eficiencia.
-    directional_close = close_location if trend_direction > 0 else 1.0 - close_location
-    continuity_score = (
-        min(1.0, alignment / 0.875) * 35.0
-        + min(1.0, body_strength / 0.60) * 25.0
-        + directional_close * 20.0
-        + min(1.0, efficiency / 0.55) * 20.0
-    )
-    minimum_score = max(45.0, min(85.0, float(config.get("continuity_min_score", 60.0))))
-    direction = "call" if trend_direction > 0 else "put"
+    bullish = sum(item["direction"] > 0 for item in pressure)
+    bearish = sum(item["direction"] < 0 for item in pressure)
+    pressure_direction = 1 if bullish >= 4 else (-1 if bearish >= 4 else 0)
+    pressure_count = max(bullish, bearish)
     result.update({
-        "trend_direction": "ALCISTA" if trend_direction > 0 else "BAJISTA",
-        "aligned_candles": aligned_count,
-        "context_candles": len(context),
-        "trend_efficiency": round(efficiency, 3),
-        "continuity_score": round(continuity_score, 1),
-        "trend_confirmed": bool(alignment >= 0.625),
-        "continuity_confirmed": bool(continuation_candle and continuity_score >= minimum_score),
-        "last_force_pct": round(body_strength * 100, 1),
-        "bullish_count": sum(item["direction"] > 0 for item in candles[-10:]),
-        "bearish_count": sum(item["direction"] < 0 for item in candles[-10:]),
-        "doji_count": sum(item["direction"] == 0 for item in candles[-10:]),
+        "bullish_pressure_candles": bullish,
+        "bearish_pressure_candles": bearish,
+        "pressure_candles": pressure_count,
+        "pressure_window": 5,
+    })
+    if not pressure_direction:
+        result["reasons"].append(
+            f"Presión insuficiente: solo {pressure_count}/5 velas en una misma dirección; se requieren 4 o 5."
+        )
+        return result
+
+    reversal_direction = -pressure_direction
+    direction = "call" if reversal_direction > 0 else "put"
+    pressure_bodies = [item["body"] for item in pressure if item["direction"] == pressure_direction and item["body"] > 0]
+    typical_body = median(pressure_bodies) if pressure_bodies else 0.0
+    body_ratio = last["body"] / max(typical_body, 1e-12)
+    rejection_wick = last["lower_ratio"] if reversal_direction > 0 else last["upper_ratio"]
+    close_location = (last["close"] - last["low"]) / max(last["range"], 1e-12)
+    reversal_close_ok = (
+        last["direction"] == reversal_direction
+        and (close_location >= 0.55 if reversal_direction > 0 else close_location <= 0.45)
+    )
+    weakening = body_ratio <= 0.80 or rejection_wick >= 0.30
+    weakness_score = min(100.0, (max(0.0, 1.0 - min(body_ratio, 1.5)) * 55.0) + rejection_wick * 45.0)
+    result.update({
+        "pressure_direction": "ALCISTA" if pressure_direction > 0 else "BAJISTA",
+        "candidate_direction": direction,
+        "pressure_confirmed": True,
+        "weakness_confirmed": bool(weakening),
+        "reversal_candle_confirmed": bool(reversal_close_ok),
+        "pressure_body_median": round(typical_body, 8),
+        "last_body_to_pressure_ratio": round(body_ratio, 3),
+        "rejection_wick_ratio": round(rejection_wick, 3),
+        "last_close_location": round(close_location, 3),
+        "weakness_score": round(weakness_score, 1),
         "entry_structure": {
-            "trend_direction": "ALCISTA" if trend_direction > 0 else "BAJISTA",
-            "aligned_candles": aligned_count,
-            "context_candles": len(context),
-            "continuation_body_ratio": round(body_strength, 3),
-            "close_location": round(close_location, 3),
-            "trend_efficiency": round(efficiency, 3),
+            "pressure_direction": "ALCISTA" if pressure_direction > 0 else "BAJISTA",
+            "pressure_candles": pressure_count,
+            "pressure_window": 5,
+            "last_body_to_pressure_ratio": round(body_ratio, 3),
+            "rejection_wick_ratio": round(rejection_wick, 3),
+            "reversal_direction": direction,
+            "reversal_close_location": round(close_location, 3),
         },
     })
-    if not continuation_candle:
-        result["reasons"].append("La última vela cerrada no confirma continuidad del impulso dominante.")
+    if not weakening:
+        result["reasons"].append("Hay presión, pero todavía no se detecta debilidad suficiente.")
         return result
-    if continuity_score < minimum_score:
-        result["reasons"].append(
-            f"Continuidad insuficiente: {continuity_score:.1f}/100; mínimo {minimum_score:.1f}."
-        )
-        result["candidate_direction"] = direction
-        result["candidate_logic"] = "CONTINUIDAD_TENDENCIA"
-        result["candidates"] = [_candidate(direction, continuity_score, result["reasons"][-1], continuity_score)]
+    if not reversal_close_ok:
+        result["reasons"].append("Hay señales de agotamiento, pero la última vela no confirma el giro.")
         return result
 
-    # La vela que confirma continuidad también debe mostrar un recorrido intravela
-    # coherente; si faltan datos o la trayectoria se contradice, no hay señal.
+    base_score = min(100.0, 35.0 + pressure_count * 5.0 + weakness_score * 0.20 + last["body_ratio"] * 20.0)
     intrabar = intrabar_observation if isinstance(intrabar_observation, dict) else {}
-    try:
-        samples = int(intrabar.get("samples", 0) or 0)
-    except (TypeError, ValueError):
-        samples = 0
-    status = str(intrabar.get("status", "unavailable")).lower()
     def metric(name, default=0.0):
         try:
             value = float(intrabar.get(name, default))
@@ -208,19 +196,24 @@ def _analyze(df, config=None, intrabar_observation=None):
         except (TypeError, ValueError, OverflowError):
             return default
 
+    try:
+        samples = int(intrabar.get("samples", 0) or 0)
+    except (TypeError, ValueError):
+        samples = 0
+    status = str(intrabar.get("status", "unavailable")).lower()
     duration = metric("duration_seconds")
     path_efficiency = metric("path_efficiency")
     changes = int(max(0, metric("direction_changes")))
     range_pct = max(0.0, metric("range_pct"))
+    net_pct = metric("net_change_pct")
     adverse = max(0.0, metric("pullback_from_high_pct") if direction == "call" else metric("rebound_from_low_pct"))
     min_duration = max(5.0, min(30.0, float(config.get("intrabar_min_duration_seconds", 8.0))))
-    min_efficiency = max(0.10, min(0.80, float(config.get("intrabar_min_path_efficiency", 0.28))))
-    max_change_ratio = max(0.15, min(0.60, float(config.get("intrabar_max_direction_change_ratio", 0.35))))
-    max_retrace_ratio = max(0.20, min(0.80, float(config.get("intrabar_max_adverse_retrace_ratio", 0.55))))
+    min_efficiency = max(0.05, min(0.60, float(config.get("reversal_min_path_efficiency", 0.08))))
+    max_change_ratio = max(0.20, min(0.75, float(config.get("reversal_max_direction_change_ratio", 0.58))))
+    max_retrace_ratio = max(0.25, min(0.90, float(config.get("reversal_max_adverse_retrace_ratio", 0.70))))
     change_ratio = changes / max(samples - 1, 1)
     retrace_ratio = adverse / max(range_pct, 1e-12)
     valid = status == "sampled" and samples >= 20 and intrabar.get("candle_from") is not None and duration >= min_duration
-    net_pct = metric("net_change_pct")
     direction_ok = net_pct > 0 if direction == "call" else net_pct < 0
     path_ok = range_pct > 0 and path_efficiency >= min_efficiency and change_ratio <= max_change_ratio and retrace_ratio <= max_retrace_ratio
     intrabar_ok = bool(valid and direction_ok and path_ok)
@@ -239,45 +232,48 @@ def _analyze(df, config=None, intrabar_observation=None):
         "maximum_direction_change_ratio": max_change_ratio,
         "adverse_retrace_ratio": round(retrace_ratio, 4),
         "maximum_adverse_retrace_ratio": max_retrace_ratio,
-        "continuity_confirmed": bool(path_ok),
+        "reversal_confirmed": bool(path_ok),
     }
     if not intrabar_ok:
         reason = (
-            "Confirmación de continuidad intravela bloqueada "
+            "Confirmación intravela de reversión bloqueada "
             f"(estado={status}, muestras={samples}, duración={duration:.1f}s, "
             f"eficiencia={path_efficiency:.3f}, cambios={changes}, dirección={direction})."
         )
         result["intrabar_guard_blocked"] = True
         result["intrabar_guard_reason"] = reason
-        result["candidate_direction"] = direction
-        result["candidate_logic"] = "CONTINUIDAD_TENDENCIA"
-        result["candidates"] = [_candidate(direction, continuity_score, reason, continuity_score)]
+        result["candidates"] = [_candidate(direction, base_score, reason, pressure_count, weakness_score)]
         result["reasons"].append(reason)
         return result
 
     reason = (
-        f"Continuidad {('alcista' if direction == 'call' else 'bajista')} confirmada: "
-        f"{aligned_count}/{len(context)} velas alineadas, puntuación {continuity_score:.1f}/100 "
-        f"y recorrido intravela validado con {samples} muestras."
+        f"Reversión {('alcista' if reversal_direction > 0 else 'bajista')} confirmada: "
+        f"presión {pressure_count}/5, debilidad detectada y recorrido intravela validado "
+        f"con {samples} muestras."
     )
-    candidate = _candidate(direction, continuity_score, reason, continuity_score)
-    result["candidates"] = [candidate]
+    score = min(100.0, base_score + min(15.0, path_efficiency * 20.0))
+    result["candidates"] = [_candidate(direction, score, reason, pressure_count, weakness_score)]
     result.update({
+        "pressure_confirmed": True,
+        "weakness_confirmed": True,
+        "reversal_confirmed": True,
+        "trend_confirmed": True,
+        "continuity_confirmed": True,
+        "intrabar_confirmed": True,
         "candidate_direction": direction,
-        "candidate_logic": "CONTINUIDAD_TENDENCIA",
-        "selected_logic": "CONTINUIDAD_TENDENCIA",
-        "strategy": "CONTINUIDAD_TENDENCIA",
-        "score": round(continuity_score, 1),
-        "force_pct": round(continuity_score, 1),
-        "confidence": round(continuity_score, 1),
-        "signal": (direction, round(continuity_score, 1), "CONTINUIDAD_TENDENCIA"),
+        "candidate_logic": "PRESION_DEBILIDAD_REVERSIÓN",
+        "selected_logic": "PRESION_DEBILIDAD_REVERSIÓN",
+        "strategy": "PRESION_DEBILIDAD_REVERSIÓN",
+        "score": round(score, 1),
+        "force_pct": round(score, 1),
+        "confidence": round(score, 1),
+        "signal": (direction, round(score, 1), "PRESION_DEBILIDAD_REVERSIÓN"),
         "reasons": [reason],
     })
     return result
 
 
 def get_reversal_analysis(df, min_force_pct=None, config=None, intrabar_observation=None):
-    """Nombre compatible con bot.py; el análisis ejecutado es continuidad, no reversión."""
     return _analyze(df, config, intrabar_observation)
 
 
