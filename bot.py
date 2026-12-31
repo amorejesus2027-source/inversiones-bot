@@ -3191,7 +3191,7 @@ def run():
                     candidates_to_trade.clear()
 
                 # Se comparan todas las señales del universo antes de elegir una sola.
-                if candidates_to_trade and int(time.time()) // 60 == current_period:
+                if candidates_to_trade and int(time.time()) // TIMEFRAME == current_period:
                     best = max(candidates_to_trade, key=lambda item: item["score"])
                     pair = best["pair"]
                     key = best["key"]
@@ -3208,7 +3208,7 @@ def run():
                     pending_count = count_pending_trades()
                     if pair not in set(PARES):
                         logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
-                    elif int(time.time()) // 60 != current_period:
+                    elif int(time.time()) // TIMEFRAME != current_period:
                         logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
                     elif not (ENTRY_START <= (time.time() % TIMEFRAME) < ENTRY_END):
                         logging.warning(
