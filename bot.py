@@ -1915,11 +1915,13 @@ def poll_intrabar_candles():
                         "samples": [],
                     }
                     INTRABAR_CURRENT[pair] = previous
-                # Evita duplicar la misma lectura si el socket aún no se actualizó.
-                if not previous["samples"] or previous["samples"][-1][1] != close:
-                    previous["samples"].append(sample)
-                    if len(previous["samples"]) > 600:
-                        previous["samples"] = previous["samples"][-600:]
+                # Conserva cada lectura periódica, incluso si el precio no cambió.
+                # Así duration/coverage miden el tiempo realmente observado y no solo
+                # el intervalo entre ticks con precio distinto. Las métricas de recorrido
+                # ignoran deltas cero y siguen exigiendo movimiento direccional real.
+                previous["samples"].append(sample)
+                if len(previous["samples"]) > 600:
+                    previous["samples"] = previous["samples"][-600:]
                 previous["high"] = max(float(previous.get("high", high)), high)
                 previous["low"] = min(float(previous.get("low", low)), low)
         except Exception as exc:
