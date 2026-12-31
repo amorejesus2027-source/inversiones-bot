@@ -339,7 +339,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m2_candle_observations (
+                CREATE TABLE IF NOT EXISTS m5_candle_observations (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     candle_to INTEGER,
@@ -360,7 +360,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m2_analysis_runs (
+                CREATE TABLE IF NOT EXISTS m5_analysis_runs (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     received_candles INTEGER NOT NULL,
@@ -371,7 +371,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m2_intrabar_candles (
+                CREATE TABLE IF NOT EXISTS m5_intrabar_candles (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     summary_json TEXT NOT NULL,
@@ -379,8 +379,8 @@ def init_database():
                     PRIMARY KEY (pair, candle_from)
                 )
             """)
-            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m2_candles_pair_time ON m2_candle_observations(pair, candle_from)")
-            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m2_analysis_time ON m2_analysis_runs(candle_from)")
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_candles_pair_time ON m5_candle_observations(pair, candle_from)")
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_analysis_time ON m5_analysis_runs(candle_from)")
             local_conn.commit()
         logging.info("LEDGER LOCAL ACTIVO | SQLite=%s | PostgreSQL deshabilitado | servicio=worker", LOCAL_DB_PATH)
         if REDIS_URL:
@@ -392,7 +392,7 @@ def init_database():
         return False
 
 
-def save_m2_telemetry(pair, candle_from, diagnostic):
+def save_m5_telemetry(pair, candle_from, diagnostic):
     """Persist every received M2 candle and its strategy/intrabar context."""
     if local_conn is None or not isinstance(diagnostic, dict):
         return False
@@ -423,7 +423,7 @@ def save_m2_telemetry(pair, candle_from, diagnostic):
                 if start <= 0:
                     continue
                 local_conn.execute(
-                    """INSERT INTO m2_candle_observations
+                    """INSERT INTO m5_candle_observations
                     (pair,candle_from,candle_to,candle_index,open,high,low,close,volume,
                      candle_range,body,body_ratio,upper_ratio,lower_ratio,direction,saved_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -440,7 +440,7 @@ def save_m2_telemetry(pair, candle_from, diagnostic):
                      item.get("direction"),now)
                 )
             local_conn.execute(
-                """INSERT INTO m2_analysis_runs
+                """INSERT INTO m5_analysis_runs
                 (pair,candle_from,received_candles,intrabar_json,analysis_json,saved_at)
                 VALUES (?,?,?,?,?,?)
                 ON CONFLICT(pair,candle_from) DO UPDATE SET
@@ -458,14 +458,14 @@ def save_m2_telemetry(pair, candle_from, diagnostic):
         return False
 
 
-def save_m2_intrabar_telemetry(pair, candle_from, summary):
+def save_m5_intrabar_telemetry(pair, candle_from, summary):
     """Persist the full intrabar path when a sampled M2 candle completes."""
     if local_conn is None or not isinstance(summary, dict):
         return False
     try:
         with LOCAL_DB_LOCK:
             local_conn.execute(
-                """INSERT INTO m2_intrabar_candles(pair,candle_from,summary_json,saved_at)
+                """INSERT INTO m5_intrabar_candles(pair,candle_from,summary_json,saved_at)
                 VALUES (?,?,?,?)
                 ON CONFLICT(pair,candle_from) DO UPDATE SET
                 summary_json=excluded.summary_json,saved_at=excluded.saved_at""",
@@ -1173,7 +1173,7 @@ def settle_pending_trades():
                 intrabar = saved_features.get("intrabar_observation") or {}
                 history = saved_features.get("historical_candles") or {}
                 logging.info(
-                    "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m2_previas=%s | "
+                    "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m5_previas=%s | "
                     "contexto20=%s | contexto50=%s | soporte=%s | resistencia=%s | "
                     "dist_soporte=%s | dist_resistencia=%s | rsi=%s | ema=%s | "
                     "cuerpo_entrada_pct=%s | mecha_sup_pct=%s | mecha_inf_pct=%s | "
@@ -1894,7 +1894,7 @@ def poll_intrabar_candles():
                         "candle_from": int(previous["candle_from"]),
                         **summary,
                     }
-                    save_m2_intrabar_telemetry(pair, previous["candle_from"], summary)
+                    save_m5_intrabar_telemetry(pair, previous["candle_from"], summary)
                     logging.info(
                         "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | telemetry=%s",
                         pair, previous["candle_from"],
@@ -2959,12 +2959,12 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         diag["intrabar_observation"] = intrabar_observation
-                        save_m2_telemetry(pair, candle_from, diag)
+                        save_m5_telemetry(pair, candle_from, diag)
                         # Una línea JSON por par y vela: historial M2 completo recibido
                         # más diagnóstico intravela asociado, para exportación y análisis.
                         if os.getenv("CANDLE_TELEMETRY_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
                             telemetry = {
-                                "schema": "m2_candle_telemetry_v1",
+                                "schema": "m5_candle_telemetry_v1",
                                 "pair": pair,
                                 "candle_from": candle_from,
                                 "received_candles": len(diag.get("candle_observations") or []),
