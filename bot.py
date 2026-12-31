@@ -2588,43 +2588,34 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # CSI normalizado confirma que existe actividad suficiente en el par;
-    # debilidad/reversión e intravela siguen determinando el sentido de entrada.
-    csi_metrics = features.get("csi_metrics") if isinstance(features.get("csi_metrics"), dict) else {}
-    if csi_metrics.get("required") is not True or csi_metrics.get("confirmed") is not True:
+    # La estrategia activa valida estructura OHLC, EMA100 y RSI14.
+    # No se exigen CSI, Bollinger ni confirmación intravela heredada.
+    entry_structure = features.get("entry_structure") if isinstance(features.get("entry_structure"), dict) else {}
+    ema100 = features.get("ema100")
+    rsi14 = features.get("rsi14")
+    try:
+        ema100 = float(ema100)
+        rsi14 = float(rsi14)
+    except (TypeError, ValueError):
+        logging.warning("BLOQUEO_FINAL_EMA_RSI | par=%s | EMA100/RSI14 no disponibles.", par)
+        return False
+    price_close = float(entry_structure.get("close", 0.0) or 0.0)
+    if str(direccion).lower() == "call":
+        valid_direction = price_close > ema100 and rsi14 <= 70.0 and entry_structure.get("market_structure") == "ALCISTA"
+    else:
+        valid_direction = price_close < ema100 and rsi14 >= 30.0 and entry_structure.get("market_structure") == "BAJISTA"
+    if not valid_direction:
         logging.warning(
-            "BLOQUEO_FINAL_CSI | par=%s | dirección=%s | estado=%s | relación=%s | mínimo=%s",
-            par, str(direccion).upper(), csi_metrics.get("status"),
-            csi_metrics.get("activity_ratio"), csi_metrics.get("minimum_activity_ratio")
+            "BLOQUEO_FINAL_ESTRUCTURA_EMA_RSI | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | estructura=%s",
+            par, str(direccion).upper(), price_close, ema100, rsi14,
+            entry_structure.get("market_structure")
         )
         return False
     logging.info(
-        "ENTRY_CSI_CONFIRMED | par=%s | CSI=%s | ADXR=%s | ATR_pct=%s | relación=%s | sesgo_DI=%s | ajuste_score=%s",
-        par, csi_metrics.get("csi"), csi_metrics.get("adxr"),
-        csi_metrics.get("atr_pct"), csi_metrics.get("activity_ratio"),
-        csi_metrics.get("directional_bias"), csi_metrics.get("score_adjustment")
-    )
-    # La entrada exige debilidad del movimiento y giro intravela confirmado.
-    intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
-    if (
-        features.get("weakness_confirmed") is not True
-        or features.get("reversal_confirmed") is not True
-        or intrabar_metrics.get("required") is not True
-        or intrabar_metrics.get("direction_confirmed") is not True
-        or intrabar_metrics.get("confirmation_status") != "confirmed"
-    ):
-        logging.warning(
-            "BLOQUEO_FINAL_DEBILIDAD_REVERSIÓN_INTRABAR | par=%s | dirección=%s | debilidad=%s | reversión=%s | intrabar=%s",
-            par, str(direccion).upper(), features.get("weakness_confirmed"),
-            features.get("reversal_confirmed"),
-            json.dumps(intrabar_metrics, ensure_ascii=False, default=str, separators=(",", ":"))
-        )
-        return False
-    logging.info(
-        "ENTRY_WEAKNESS_REVERSAL_CONFIRMED | par=%s | dirección=%s | score=%.1f | debilidad=%s | muestras=%s | cambio_neto_pct=%s",
-        par, str(direccion).upper(), float(features.get("score", 0.0) or 0.0),
-        features.get("weakness_score", 0.0),
-        intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
+        "ENTRY_CANDLE_STRUCTURE_CONFIRMED | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | cuerpo=%s | mecha_sup=%s | mecha_inf=%s",
+        par, str(direccion).upper(), price_close, ema100, rsi14,
+        entry_structure.get("body_ratio"), entry_structure.get("upper_wick"),
+        entry_structure.get("lower_wick")
     )
 
     opening_valid, opening_details = live_entry_open_confirmation(par, direccion)
@@ -2863,11 +2854,11 @@ def run():
                     logging.info("LECTURA M2 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
                         df = get_stream_df(pair, now) if stream_mode_this_cycle else get_df(pair, now)
-                        if df is None or len(df) < 50:
+                        if df is None or len(df) < 110:
                             received = 0 if df is None else len(df)
-                            reason = f"Se requieren 50 velas M2 cerradas para contexto estructural M2; recibidas: {received}."
+                            reason = f"Se requieren 110 velas M2 cerradas para calcular EMA100 y RSI14; recibidas: {received}."
                             logging.warning("%s: %s", pair, reason)
-                            send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 50})
+                            send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 110})
                             continue
 
                         # Las velas se analizan en memoria; no se persisten en PostgreSQL.
