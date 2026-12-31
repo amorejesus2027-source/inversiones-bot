@@ -2417,7 +2417,8 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
     Solo acepta el timestamp exacto del minuto actual y movimiento vivo en la
     dirección solicitada; nunca usa la vela anterior ni entra a mitad de minuto.
     """
-    now = time.time() if now is None else float(now)
+    explicit_now = now is not None
+    now = time.time() if explicit_now is False else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
     second = now - candle_from
     if not (ENTRY_START <= second < ENTRY_END):
@@ -2431,7 +2432,7 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
         # IQ Option puede publicar la nueva vela con un pequeño retraso tras
         # el cambio de minuto. Reintentos breves y acotados dentro de ENTRY_END;
         # nunca se consulta ni se compra usando la vela anterior.
-        for attempt in range(4):
+        for attempt in range(8):
             try:
                 live = iq.get_realtime_candles(pair, TIMEFRAME)
                 records = []
@@ -2455,7 +2456,7 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
                     movement = latest_close - opening
                     side = str(direction).lower()
                     confirmed = (side == "call" and movement > 0) or (side == "put" and movement < 0)
-                    sample_now = time.time() if now is None else now
+                    sample_now = time.time() if not explicit_now else now
                     with INTRABAR_LOCK:
                         state = INTRABAR_CURRENT.get(pair)
                         sample = (sample_now, latest_close, latest_close, latest_close)
@@ -2480,11 +2481,13 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
             except Exception as exc:
                 live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
 
-            if attempt < 3 and now is None:
+            # Espera breve entre lecturas para permitir que el socket publique
+            # la vela recién abierta. El plazo sigue limitado a ENTRY_END.
+            if attempt < 7 and not explicit_now:
                 remaining = (candle_from + ENTRY_END) - time.time()
                 if remaining <= 0:
                     break
-                time.sleep(min(0.15, remaining))
+                time.sleep(min(0.20, remaining))
 
     # Fallback solo con muestras ya recibidas para la vela exacta; nunca usa
     # precios de la vela anterior ni interpreta ausencia de datos como señal.
