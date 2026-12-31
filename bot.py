@@ -71,12 +71,13 @@ if _env_amount is not None:
 EXPIRATION = 2
 TIMEFRAME = 120
 ENTRY_START = 0
-# Ventana operativa ampliada dentro de la misma vela M2. El barrido de pares
-# puede tardar más que cinco segundos; la confirmación viva se exige justo antes
-# de comprar y la señal nunca puede pasar al siguiente periodo M2.
-ENTRY_END = 90
-ANALYSIS_START = 0  # Analizar desde la apertura del periodo M2.
-ENTRY_DEADLINE = 90  # Límite absoluto: no ejecutar en el siguiente periodo.
+# Ventana de ejecución temprana: la señal se calcula con velas M2 ya cerradas
+# y la orden solo se permite durante los primeros 15 segundos de la nueva vela.
+# No se espera una secuencia intravela adicional; se valida una sola lectura del
+# precio vivo contra la apertura para evitar ejecutar con cotización desplazada.
+ENTRY_END = 15
+ANALYSIS_START = 0  # Preparar la señal al detectar la nueva vela M2.
+ENTRY_DEADLINE = 15  # Límite absoluto de entrada temprana dentro de la vela M2.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Universo dinámico: hasta 30 pares OTC Forex abiertos en Binary/Turbo.
@@ -2513,154 +2514,71 @@ def risk_guard():
         return False, "Límite protegido: ya se envió una operación durante el últimos dos minutos."
     return True, "Ledger SQLite verificado; sin operación pendiente y límite M2 disponible."
 
-def live_entry_intrabar_confirmation(pair, direction, now=None):
-    """Confirma continuidad reciente y limita el rebote antes de enviar una orden."""
-    explicit_now = now is not None
-    now = time.time() if not explicit_now else float(now)
+def live_entry_open_confirmation(pair, direction, now=None):
+    """Valida una sola cotización de la vela recién abierta; nunca espera muestras."""
+    now = time.time() if now is None else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
     second = now - candle_from
     if not (ENTRY_START <= second < ENTRY_END):
-        return False, {"status": "outside_entry_window", "second_from_minute_open": round(second, 3)}
+        return False, {
+            "status": "outside_early_entry_window",
+            "second_from_candle_open": round(second, 3),
+        }
 
-    # Una caída momentánea al inicio de la vela no basta. Exigir cinco precios
-    # distintos, observados durante al menos 1.5 s, avance mínimo y continuidad
-    # reciente; bloquear si el rebote consume más del 35% del avance favorable.
-    required_observations = 5
-    minimum_observation_span = 1.5
-    minimum_movement_pct = 0.005
-    maximum_retrace_ratio = 0.35
-    live_error = None
-    observed = []
-    opening = None
-    if iq is not None and callable(getattr(iq, "get_realtime_candles", None)):
-        for attempt in range(16):
-            try:
-                live = iq.get_realtime_candles(pair, TIMEFRAME)
-                records = []
-                if isinstance(live, dict):
-                    for timestamp, candle in live.items():
-                        if not isinstance(candle, dict):
-                            continue
-                        raw_start = candle.get("from", timestamp)
-                        start = int(float(raw_start))
-                        if start > 10**12:
-                            start //= 1000
-                        if start != candle_from:
-                            continue
-                        candle_open = float(candle.get("open"))
-                        close = float(candle.get("close"))
-                        if all(math.isfinite(value) and value > 0 for value in (candle_open, close)):
-                            records.append((start, candle_open, close))
-                if records:
-                    start, candle_open, latest_close = max(records, key=lambda item: item[0])
-                    if opening is None:
-                        opening = candle_open
-                    elif abs(opening - candle_open) > max(abs(opening), 1.0) * 1e-10:
-                        live_error = "live_candle_open_changed"
-                        break
-                    sample_now = time.time() if not explicit_now else now
-                    if not observed or observed[-1][1] != latest_close:
-                        observed.append((sample_now, latest_close))
-                    with INTRABAR_LOCK:
-                        state = INTRABAR_CURRENT.get(pair)
-                        if not isinstance(state, dict) or int(state.get("candle_from", -1)) != start:
-                            state = {"candle_from": start, "open": candle_open, "samples": []}
-                            INTRABAR_CURRENT[pair] = state
-                        if not state["samples"] or state["samples"][-1][1] != latest_close:
-                            state["samples"].append((sample_now, latest_close, latest_close, latest_close))
-                            state["samples"] = state["samples"][-600:]
-                else:
-                    live_error = "current_candle_not_in_socket"
-            except Exception as exc:
-                live_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+    if iq is None or not callable(getattr(iq, "get_realtime_candles", None)):
+        return False, {"status": "realtime_candle_api_unavailable"}
 
-            if len(observed) >= required_observations and observed[-1][0] - observed[0][0] >= minimum_observation_span:
-                break
-            if attempt < 15 and not explicit_now:
-                remaining = (candle_from + ENTRY_END) - time.time()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.20, remaining))
+    try:
+        live = iq.get_realtime_candles(pair, TIMEFRAME)
+    except Exception as exc:
+        return False, {
+            "status": "realtime_quote_error",
+            "detail": f"{type(exc).__name__}: {str(exc)[:160]}",
+        }
 
-    with INTRABAR_LOCK:
-        state = INTRABAR_CURRENT.get(pair)
-        cached = list(state.get("samples") or []) if isinstance(state, dict) and int(state.get("candle_from", -1)) == candle_from else []
-        if opening is None and isinstance(state, dict) and int(state.get("candle_from", -1)) == candle_from:
-            try:
-                opening = float(state.get("open"))
-            except (TypeError, ValueError):
-                opening = None
-
-    # La caché puede completar muestras, pero solo de la misma vela M2.
-    if len(observed) < required_observations and cached:
-        for sample in cached:
-            try:
-                stamp, price = float(sample[0]), float(sample[1])
-            except (TypeError, ValueError, IndexError):
+    records = []
+    if isinstance(live, dict):
+        for timestamp, candle in live.items():
+            if not isinstance(candle, dict):
                 continue
-            if not observed or observed[-1][1] != price:
-                observed.append((stamp, price))
+            try:
+                raw_start = candle.get("from", timestamp)
+                start = int(float(raw_start))
+                if start > 10**12:
+                    start //= 1000
+                if start != candle_from:
+                    continue
+                candle_open = float(candle.get("open"))
+                latest_price = float(candle.get("close"))
+                if all(math.isfinite(value) and value > 0 for value in (candle_open, latest_price)):
+                    records.append((start, candle_open, latest_price))
+            except (TypeError, ValueError, OverflowError):
+                continue
 
-    sample_count = len(observed)
-    latest_close = observed[-1][1] if observed else None
-    movement = (latest_close - opening) if opening is not None and latest_close is not None else None
-    movement_pct = (movement / opening * 100.0) if movement is not None and opening else None
-    side = str(direction).lower()
-    direction_ok = movement is not None and (
-        (side == "call" and movement > 0) or (side == "put" and movement < 0)
-    )
-    strength_ok = movement_pct is not None and abs(movement_pct) >= minimum_movement_pct
-    recent = observed[-3:] if len(observed) >= 3 else observed
-    recent_progress = (
-        len(recent) >= 3 and
-        ((side == "call" and recent[-1][1] > recent[0][1]) or
-         (side == "put" and recent[-1][1] < recent[0][1]))
-    )
-    if side == "call":
-        favorable_extreme = max((price for _, price in observed), default=latest_close)
-        adverse_retrace = max(0.0, favorable_extreme - latest_close) if latest_close is not None else 0.0
-    else:
-        favorable_extreme = min((price for _, price in observed), default=latest_close)
-        adverse_retrace = max(0.0, latest_close - favorable_extreme) if latest_close is not None else 0.0
-    favorable_move = abs(favorable_extreme - opening) if opening is not None and favorable_extreme is not None else 0.0
-    retrace_ratio = adverse_retrace / max(favorable_move, 1e-12)
-    span = observed[-1][0] - observed[0][0] if len(observed) >= 2 else 0.0
-    enough_samples = sample_count >= required_observations and span >= minimum_observation_span
-    retrace_ok = retrace_ratio <= maximum_retrace_ratio
-    confirmed = bool(enough_samples and direction_ok and strength_ok and recent_progress and retrace_ok)
-    if confirmed:
-        status = "confirmed"
-    elif not enough_samples:
-        status = "insufficient_observations_or_span"
-    elif not direction_ok:
-        status = "direction_not_confirmed"
-    elif not strength_ok:
-        status = "movement_below_minimum"
-    elif not recent_progress:
-        status = "recent_momentum_not_confirmed"
-    else:
-        status = "adverse_retrace_too_large"
+    if not records:
+        return False, {
+            "status": "new_candle_quote_unavailable",
+            "candle_from": candle_from,
+            "second_from_candle_open": round(second, 3),
+        }
 
-    return bool(confirmed), {
-        "status": status,
-        "source": "direct_realtime_candle",
-        "samples": sample_count,
-        "required_samples": required_observations,
-        "observation_span_seconds": round(span, 3),
-        "minimum_observation_span_seconds": minimum_observation_span,
-        "minimum_movement_pct": minimum_movement_pct,
-        "maximum_retrace_ratio": maximum_retrace_ratio,
-        "adverse_retrace_ratio": round(retrace_ratio, 4),
-        "recent_progress_confirmed": bool(recent_progress),
+    _, candle_open, latest_price = max(records, key=lambda item: item[0])
+    drift_pct = abs(latest_price - candle_open) / candle_open * 100.0
+    max_open_drift_pct = 0.01
+    price_near_open = drift_pct <= max_open_drift_pct
+    details = {
+        "status": "opening_price_validated" if price_near_open else "price_already_displaced",
+        "source": "single_realtime_candle_snapshot",
         "candle_from": candle_from,
-        "second_from_minute_open": round((time.time() if not explicit_now else now) - candle_from, 3),
-        "open": round(opening, 8) if opening is not None else None,
-        "latest_close": round(latest_close, 8) if latest_close is not None else None,
-        "movement_from_open": round(movement, 8) if movement is not None else None,
-        "movement_pct": round(movement_pct, 6) if movement_pct is not None else None,
-        "direction": side,
-        "socket_detail": live_error,
+        "second_from_candle_open": round(time.time() - candle_from, 3),
+        "direction": str(direction).lower(),
+        "open_price": round(candle_open, 8),
+        "price_at_validation": round(latest_price, 8),
+        "open_drift_pct": round(drift_pct, 6),
+        "maximum_open_drift_pct": max_open_drift_pct,
+        "waited_for_intrabar_samples": False,
     }
+    return bool(price_near_open), details
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
@@ -2700,16 +2618,16 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
     )
 
-    live_confirmed, live_details = live_entry_intrabar_confirmation(par, direccion)
+    opening_valid, opening_details = live_entry_open_confirmation(par, direccion)
     logging.info(
-        "ENTRY_LIVE_INTRABAR_CONFIRMATION | par=%s | dirección=%s | confirmado=%s | detalle=%s",
-        par, str(direccion).upper(), live_confirmed,
-        json.dumps(live_details, ensure_ascii=False, default=str, separators=(",", ":"))
+        "ENTRY_OPEN_PRICE_VALIDATION | par=%s | dirección=%s | válido=%s | detalle=%s",
+        par, str(direccion).upper(), opening_valid,
+        json.dumps(opening_details, ensure_ascii=False, default=str, separators=(",", ":"))
     )
-    if not live_confirmed:
+    if not opening_valid:
         logging.warning(
-            "BLOQUEO_FINAL_SIN_CONFIRMACION_APERTURA | par=%s | dirección=%s | motivo=%s",
-            par, str(direccion).upper(), live_details.get("status", "unavailable")
+            "BLOQUEO_ENTRADA_TARDIA_O_PRECIO_DESPLAZADO | par=%s | dirección=%s | motivo=%s",
+            par, str(direccion).upper(), opening_details.get("status", "unavailable")
         )
         return False
 
@@ -2724,11 +2642,14 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
     features["entry_timing"] = {
         "timeframe": "M2",
         "attempt_epoch": round(entry_epoch, 3),
-        "second_from_minute_open": entry_second,
+        "second_from_candle_open": entry_second,
         "entry_window_start": ENTRY_START,
         "entry_window_end_exclusive": ENTRY_END,
+        "open_price": opening_details.get("open_price"),
+        "price_at_validation": opening_details.get("price_at_validation"),
+        "open_drift_pct": opening_details.get("open_drift_pct"),
         "within_configured_open_window": bool(ENTRY_START <= entry_second < ENTRY_END),
-        "note": "Marca temporal del intento de envío; no garantiza el precio exacto de ejecución del broker.",
+        "note": "La orden se valida con una sola cotización temprana; el precio final depende de la ejecución del broker.",
     }
     logging.info(
         "ENTRY_STRUCTURE_EXECUTION | par=%s | direccion=%s | segundo_apertura=%.3f | "
