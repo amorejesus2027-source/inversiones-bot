@@ -3,7 +3,7 @@
 Este módulo usa la conexión PostgreSQL que ya administra bot.py.
 No ejecuta órdenes, no cambia umbrales y no modifica strategy.py.
 Las señales simuladas se guardan en learning_shadow y se resuelven
-con la vela M1 siguiente a la vela de entrada.
+con la vela M5 siguiente a la vela de entrada.
 """
 from __future__ import annotations
 
@@ -175,7 +175,7 @@ def record_shadow_signal(
 
 
 def resolve_shadow_signals(db_conn, pair: str, df) -> int:
-    """Resuelve simulaciones pendientes con el cierre de la vela M1 siguiente."""
+    """Resuelve simulaciones pendientes con el cierre de la vela M5 siguiente."""
     if db_conn is None or getattr(db_conn, "closed", 1) or df is None or df.empty:
         return 0
 
