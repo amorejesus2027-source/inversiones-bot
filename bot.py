@@ -68,15 +68,15 @@ if _env_amount is not None:
             logging.warning("BASE_AMOUNT de Railway=%s; se fuerza el importe fijo protegido de 5 USD.", _env_amount)
     except (TypeError, ValueError):
         logging.warning("BASE_AMOUNT de Railway no es numérico; se fuerza el importe fijo protegido de 5 USD.")
-EXPIRATION = 5
-TIMEFRAME = 300
+EXPIRATION = 2
+TIMEFRAME = 120
 ENTRY_START = 0
-# Ventana operativa ampliada dentro de la misma vela M5. El barrido de pares
+# Ventana operativa ampliada dentro de la misma vela M2. El barrido de pares
 # puede tardar más que cinco segundos; la confirmación viva se exige justo antes
-# de comprar y la señal nunca puede pasar al siguiente periodo M5.
-ENTRY_END = 240
-ANALYSIS_START = 0  # Analizar desde la apertura del periodo M5.
-ENTRY_DEADLINE = 240  # Límite absoluto: no ejecutar en el siguiente periodo.
+# de comprar y la señal nunca puede pasar al siguiente periodo M2.
+ENTRY_END = 90
+ANALYSIS_START = 0  # Analizar desde la apertura del periodo M2.
+ENTRY_DEADLINE = 90  # Límite absoluto: no ejecutar en el siguiente periodo.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Universo dinámico: hasta 30 pares OTC Forex abiertos en Binary/Turbo.
@@ -94,11 +94,11 @@ OTC_CURRENCY_CODES = {
     "GEL", "KZT", "UZS", "LKR",
 }
 MAX_PARES = OTC_REQUIRED_PAIRS  # Once pares OTC solicitados; nunca activos normales.
-MAX_TRADES_PER_PERIOD = 10  # Hasta diez órdenes durante una apertura M5, sujetas a confirmación.
+MAX_TRADES_PER_PERIOD = 10  # Hasta diez órdenes durante una apertura M2, sujetas a confirmación.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
-# Telegram runs in a separate thread so sending reports never blocks M5 analysis.
+# Telegram runs in a separate thread so sending reports never blocks M2 analysis.
 TG_QUEUE = queue.Queue(maxsize=500)
 TG_MIN_INTERVAL = max(1.1, float(os.getenv("TG_MIN_INTERVAL", "1.2")))
 TG_STOP = threading.Event()
@@ -142,7 +142,7 @@ EVOLUTION_MIN_SAMPLES = max(30, int(os.getenv("EVOLUTION_MIN_SAMPLES", "40")))
 
 # Consulta de catálogo con timeout: algunas versiones de iqoptionapi dejan
 # get_all_init_v2() esperando indefinidamente. Un hilo daemon evita congelar
-# el ciclo M5; solo se permite una consulta simultánea.
+# el ciclo M2; solo se permite una consulta simultánea.
 _INIT_V2_LOCK = threading.Lock()
 _INIT_V2_READY = threading.Event()
 _INIT_V2_BUSY = False
@@ -171,7 +171,7 @@ CANDLE_STALE_RECOVERY_SECONDS = 30.0
 CANDLE_CALL_GENERATION = 0
 IQ_RECONNECT_RUNNING = False
 
-# Streaming M5: historial sembrado una vez y velas cerradas leídas desde el socket,
+# Streaming M2: historial sembrado una vez y velas cerradas leídas desde el socket,
 # para que el ciclo crítico no descargue diez historiales en serie.
 CANDLE_STREAM_ENABLED = os.getenv("CANDLE_STREAM_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 CANDLE_STREAM_MAXDICT = 120
@@ -182,11 +182,11 @@ CANDLE_STREAM_API_ID = None
 CANDLE_STREAM_ATTEMPTED_API_ID = None
 CANDLE_STREAM_MODE = False
 
-# Observación intravela M5: muestrea el OHLC vivo desde el socket, sin enviar
+# Observación intravela M2: muestrea el OHLC vivo desde el socket, sin enviar
 # órdenes ni alterar la señal. El resumen de la vela cerrada se adjunta al
 # diagnóstico del minuto siguiente para evaluación y aprendizaje en sombra.
 INTRABAR_SAMPLE_INTERVAL = max(0.5, float(os.getenv("INTRABAR_SAMPLE_INTERVAL", "0.8")))
-# 600 muestras permiten conservar la trayectoria completa de una vela M5
+# 600 muestras permiten conservar la trayectoria completa de una vela M2
 # incluso si el muestreo se aproxima a una lectura por segundo.
 INTRABAR_LAST_POLL = 0.0
 INTRABAR_CURRENT = {}
@@ -339,7 +339,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m5_candle_observations (
+                CREATE TABLE IF NOT EXISTS m2_candle_observations (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     candle_to INTEGER,
@@ -360,7 +360,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m5_analysis_runs (
+                CREATE TABLE IF NOT EXISTS m2_analysis_runs (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     received_candles INTEGER NOT NULL,
@@ -371,7 +371,7 @@ def init_database():
                 )
             """)
             local_conn.execute("""
-                CREATE TABLE IF NOT EXISTS m5_intrabar_candles (
+                CREATE TABLE IF NOT EXISTS m2_intrabar_candles (
                     pair TEXT NOT NULL,
                     candle_from INTEGER NOT NULL,
                     summary_json TEXT NOT NULL,
@@ -379,8 +379,8 @@ def init_database():
                     PRIMARY KEY (pair, candle_from)
                 )
             """)
-            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_candles_pair_time ON m5_candle_observations(pair, candle_from)")
-            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_analysis_time ON m5_analysis_runs(candle_from)")
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m2_candles_pair_time ON m2_candle_observations(pair, candle_from)")
+            local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m2_analysis_time ON m2_analysis_runs(candle_from)")
             local_conn.commit()
         logging.info("LEDGER LOCAL ACTIVO | SQLite=%s | PostgreSQL deshabilitado | servicio=worker", LOCAL_DB_PATH)
         if REDIS_URL:
@@ -392,8 +392,8 @@ def init_database():
         return False
 
 
-def save_m5_telemetry(pair, candle_from, diagnostic):
-    """Persist every received M5 candle and its strategy/intrabar context."""
+def save_m2_telemetry(pair, candle_from, diagnostic):
+    """Persist every received M2 candle and its strategy/intrabar context."""
     if local_conn is None or not isinstance(diagnostic, dict):
         return False
     now = time.time()
@@ -423,7 +423,7 @@ def save_m5_telemetry(pair, candle_from, diagnostic):
                 if start <= 0:
                     continue
                 local_conn.execute(
-                    """INSERT INTO m5_candle_observations
+                    """INSERT INTO m2_candle_observations
                     (pair,candle_from,candle_to,candle_index,open,high,low,close,volume,
                      candle_range,body,body_ratio,upper_ratio,lower_ratio,direction,saved_at)
                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -440,7 +440,7 @@ def save_m5_telemetry(pair, candle_from, diagnostic):
                      item.get("direction"),now)
                 )
             local_conn.execute(
-                """INSERT INTO m5_analysis_runs
+                """INSERT INTO m2_analysis_runs
                 (pair,candle_from,received_candles,intrabar_json,analysis_json,saved_at)
                 VALUES (?,?,?,?,?,?)
                 ON CONFLICT(pair,candle_from) DO UPDATE SET
@@ -454,18 +454,18 @@ def save_m5_telemetry(pair, candle_from, diagnostic):
             local_conn.commit()
         return True
     except Exception:
-        logging.exception("M5_TELEMETRY_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
+        logging.exception("M2_TELEMETRY_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
         return False
 
 
-def save_m5_intrabar_telemetry(pair, candle_from, summary):
-    """Persist the full intrabar path when a sampled M5 candle completes."""
+def save_m2_intrabar_telemetry(pair, candle_from, summary):
+    """Persist the full intrabar path when a sampled M2 candle completes."""
     if local_conn is None or not isinstance(summary, dict):
         return False
     try:
         with LOCAL_DB_LOCK:
             local_conn.execute(
-                """INSERT INTO m5_intrabar_candles(pair,candle_from,summary_json,saved_at)
+                """INSERT INTO m2_intrabar_candles(pair,candle_from,summary_json,saved_at)
                 VALUES (?,?,?,?)
                 ON CONFLICT(pair,candle_from) DO UPDATE SET
                 summary_json=excluded.summary_json,saved_at=excluded.saved_at""",
@@ -474,7 +474,7 @@ def save_m5_intrabar_telemetry(pair, candle_from, summary):
             local_conn.commit()
         return True
     except Exception:
-        logging.exception("M5_INTRABAR_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
+        logging.exception("M2_INTRABAR_PERSISTENCE_ERROR | par=%s | vela=%s",pair,candle_from)
         return False
 
 
@@ -735,7 +735,7 @@ def save_trade(
         logging.critical("LEDGER LOCAL AUSENTE | orden aceptada=%s | se conserva freno en memoria.", accepted)
         return False
     # La expiración real de IQ Option es de 60 s; no añadir 20 s extra,
-    # porque el ciclo siguiente empieza justo después del vencimiento M5.
+    # porque el ciclo siguiente empieza justo después del vencimiento M2.
     expiry = now + EXPIRATION * 60 if accepted else now
     try:
         with LOCAL_DB_LOCK:
@@ -957,7 +957,7 @@ def _extract_betinfo_profit(response, order_id):
 
 
 def _get_betinfo_bounded(order_id, timeout=None):
-    """Consulta betinfo con espera acotada sin bloquear el hilo M5.
+    """Consulta betinfo con espera acotada sin bloquear el hilo M2.
 
     La llamada de bajo nivel puede bloquearse dentro de algunos forks. Se ejecuta
     en un hilo daemon y se serializa: si una petición queda colgada, no se lanzan
@@ -1173,7 +1173,7 @@ def settle_pending_trades():
                 intrabar = saved_features.get("intrabar_observation") or {}
                 history = saved_features.get("historical_candles") or {}
                 logging.info(
-                    "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m5_previas=%s | "
+                    "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m2_previas=%s | "
                     "contexto20=%s | contexto50=%s | soporte=%s | resistencia=%s | "
                     "dist_soporte=%s | dist_resistencia=%s | rsi=%s | ema=%s | "
                     "cuerpo_entrada_pct=%s | mecha_sup_pct=%s | mecha_inf_pct=%s | "
@@ -1295,7 +1295,7 @@ def heartbeat_worker():
     """Heartbeat independiente: confirma que el proceso sigue vivo aunque IQ se bloquee."""
     while not TG_STOP.is_set():
         logging.info(
-            "HEARTBEAT | proceso vivo | ciclo M5 independiente | hora_local_epoch=%s",
+            "HEARTBEAT | proceso vivo | ciclo M2 independiente | hora_local_epoch=%s",
             int(time.time())
         )
         time.sleep(30)
@@ -1401,7 +1401,7 @@ def send_daily_statistics(report_date):
 
     lines = [
         f"📈 ESTADÍSTICAS DIARIAS | {report_date.strftime('%d/%m/%Y')}",
-        "Mercado OTC · M5 · Cuenta PRACTICE",
+        "Mercado OTC · M2 · Cuenta PRACTICE",
         f"Señales registradas: {total_signals}",
         f"Intentos de orden: {total_attempts}",
         f"Órdenes aceptadas: {total_accepted}",
@@ -1514,7 +1514,7 @@ def connect():
                     except Exception as exc:
                         logging.warning(
                             "CATALOGO_ACTIVES_REFRESH_INCOMPLETO | error=%s | "
-                            "el ciclo M5 no espera esta actualización.",
+                            "el ciclo M2 no espera esta actualización.",
                             str(exc)[:220]
                         )
                 threading.Thread(
@@ -1578,7 +1578,7 @@ def _recover_stuck_iq_connection():
 
 
 def get_df(par, server_time):
-    """Descarga 120 velas M5; invalida consultas colgadas y recupera la sesión."""
+    """Descarga 120 velas M2; invalida consultas colgadas y recupera la sesión."""
     global CANDLE_CALL_BUSY, CANDLE_CALL_RESULT, CANDLE_CALL_ERROR
     global CANDLE_CALL_STARTED, CANDLE_CALL_GENERATION, IQ_RECONNECT_RUNNING
     with CANDLE_CALL_LOCK:
@@ -1626,7 +1626,7 @@ def get_df(par, server_time):
 
     if not CANDLE_CALL_READY.wait(CANDLE_CALL_TIMEOUT_SECONDS):
         logging.error(
-            "%s: TIMEOUT descargando velas M5 después de %ss; se conserva la sesión para recuperación controlada.",
+            "%s: TIMEOUT descargando velas M2 después de %ss; se conserva la sesión para recuperación controlada.",
             par, CANDLE_CALL_TIMEOUT_SECONDS
         )
         return pd.DataFrame()
@@ -1635,10 +1635,10 @@ def get_df(par, server_time):
         candles = CANDLE_CALL_RESULT
         error = CANDLE_CALL_ERROR
     if error is not None:
-        logging.warning("%s: iqoptionapi no pudo descargar velas M5: %s", par, error)
+        logging.warning("%s: iqoptionapi no pudo descargar velas M2: %s", par, error)
         return pd.DataFrame()
     if not candles:
-        logging.warning("%s: IQ Option devolvió cero velas M5.", par)
+        logging.warning("%s: IQ Option devolvió cero velas M2.", par)
         return pd.DataFrame()
     df = pd.DataFrame(candles)
     if df.empty:
@@ -1656,7 +1656,7 @@ def get_df(par, server_time):
 
 
 def start_candle_streams(pairs):
-    """Siembra 120 velas históricas y suscribe el socket M5 para cada par OTC."""
+    """Siembra 120 velas históricas y suscribe el socket M2 para cada par OTC."""
     global CANDLE_STREAM_HISTORY, CANDLE_STREAM_ACTIVE
     global CANDLE_STREAM_API_ID, CANDLE_STREAM_ATTEMPTED_API_ID, CANDLE_STREAM_MODE
     if not CANDLE_STREAM_ENABLED or iq is None:
@@ -1678,7 +1678,7 @@ def start_candle_streams(pairs):
     if not all(callable(getattr(iq, name, None)) for name in (
         "start_candles_stream", "get_realtime_candles", "stop_candles_stream"
     )):
-        logging.warning("CANDLE_STREAM_DISABLED | iqoptionapi_no_expone_stream_M5")
+        logging.warning("CANDLE_STREAM_DISABLED | iqoptionapi_no_expone_stream_M2")
         CANDLE_STREAM_ATTEMPTED_API_ID = None
         return False
 
@@ -1700,7 +1700,7 @@ def start_candle_streams(pairs):
             iq.start_candles_stream(pair, TIMEFRAME, CANDLE_STREAM_MAXDICT)
             started.append(pair)
     except Exception:
-        logging.exception("CANDLE_STREAM_START_FAILED | se deshabilita streaming M5")
+        logging.exception("CANDLE_STREAM_START_FAILED | se deshabilita streaming M2")
         for pair in started:
             try:
                 iq.stop_candles_stream(pair, TIMEFRAME)
@@ -1723,7 +1723,7 @@ def start_candle_streams(pairs):
 
 
 def get_stream_df(pair, server_time):
-    """Combina historial sembrado con el socket y devuelve solo velas M5 cerradas."""
+    """Combina historial sembrado con el socket y devuelve solo velas M2 cerradas."""
     global CANDLE_STREAM_MODE
     if iq is None or id(iq) != CANDLE_STREAM_API_ID or pair not in CANDLE_STREAM_ACTIVE:
         return pd.DataFrame()
@@ -1786,14 +1786,14 @@ def get_stream_df(pair, server_time):
             CANDLE_STREAM_ATTEMPTED_API_ID = None
         logging.warning(
             "CANDLE_STREAM_READ_FAILED | par=%s | motivo=%s | streaming desactivado; "
-            "se reintentará sembrado en el siguiente ciclo M5.",
+            "se reintentará sembrado en el siguiente ciclo M2.",
             pair, str(exc)[:220]
         )
         return pd.DataFrame()
 
 
 def _intrabar_candle_summary(state):
-    """Resume muestras de precio tomadas durante una vela M5 ya terminada."""
+    """Resume muestras de precio tomadas durante una vela M2 ya terminada."""
     samples = list(state.get("samples") or [])
     closes = [float(item[1]) for item in samples]
     if not closes:
@@ -1894,7 +1894,7 @@ def poll_intrabar_candles():
                         "candle_from": int(previous["candle_from"]),
                         **summary,
                     }
-                    save_m5_intrabar_telemetry(pair, previous["candle_from"], summary)
+                    save_m2_intrabar_telemetry(pair, previous["candle_from"], summary)
                     logging.info(
                         "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | telemetry=%s",
                         pair, previous["candle_from"],
@@ -1928,7 +1928,7 @@ def poll_intrabar_candles():
 
 
 def intrabar_worker():
-    """Mantiene la observación de velas M5 viva mientras el hilo principal analiza señales."""
+    """Mantiene la observación de velas M2 viva mientras el hilo principal analiza señales."""
     logging.info(
         "INTRABAR_WORKER_STARTED | intervalo=%.2fs | independiente_del_analisis=true",
         INTRABAR_SAMPLE_INTERVAL
@@ -1943,7 +1943,7 @@ def intrabar_worker():
 
 
 def finalize_intrabar_boundary(pairs, candle_from):
-    """Cierra la observación M5 con las muestras ya capturadas al abrir el minuto siguiente.
+    """Cierra la observación M2 con las muestras ya capturadas al abrir el minuto siguiente.
 
     IQ Option puede tardar unos segundos en publicar la nueva vela en el socket.
     No esperamos esa publicación: congelamos una copia de las muestras de la vela
@@ -2026,7 +2026,7 @@ def _init_v2_fetch_worker():
 
 
 def _get_init_v2_with_timeout():
-    """Usa caché reciente y refresca en segundo plano para no retrasar el ciclo M5."""
+    """Usa caché reciente y refresca en segundo plano para no retrasar el ciclo M2."""
     global _INIT_V2_BUSY
     now = time.monotonic()
     with _INIT_V2_LOCK:
@@ -2179,7 +2179,7 @@ def _open_time_fetch_worker(api_instance):
 
 
 def _get_open_time_with_timeout():
-    """Evita que get_all_open_time bloquee el ciclo M5 indefinidamente."""
+    """Evita que get_all_open_time bloquee el ciclo M2 indefinidamente."""
     global _OPEN_TIME_BUSY
     if iq is None or not hasattr(iq, "get_all_open_time"):
         return None
@@ -2196,7 +2196,7 @@ def _get_open_time_with_timeout():
                 name="iq-open-time", daemon=True
             ).start()
     if not _OPEN_TIME_READY.wait(_OPEN_TIME_TIMEOUT_SECONDS):
-        logging.warning("TIMEOUT get_all_open_time | segundos=%s | ciclo M5 continúa sin asumir disponibilidad.", _OPEN_TIME_TIMEOUT_SECONDS)
+        logging.warning("TIMEOUT get_all_open_time | segundos=%s | ciclo M2 continúa sin asumir disponibilidad.", _OPEN_TIME_TIMEOUT_SECONDS)
         return None
     with _OPEN_TIME_LOCK:
         if _OPEN_TIME_ERROR is not None:
@@ -2369,10 +2369,10 @@ def candle_time(row):
 
 
 def send_pair_analysis(pair, df, resultado, diagnostico=None):
-    """Envía análisis de contexto M5 multiescala y detalle de las últimas diez velas cerradas."""
+    """Envía análisis de contexto M2 multiescala y detalle de las últimas diez velas cerradas."""
     if df is None or df.empty:
         reason = "No se recibieron velas cerradas de IQ Option."
-        tg(f"📊 ANÁLISIS M5 | {pair}\n{reason}")
+        tg(f"📊 ANÁLISIS M2 | {pair}\n{reason}")
         logging.warning("INFORME_ANALISIS_COMPLETO | par=%s | resultado=SIN_DATOS | diagnostico=%s", pair, json.dumps(diagnostico or {"reasons": [reason]}, ensure_ascii=False, default=str))
         return
 
@@ -2401,7 +2401,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
     if structure:
         last_structure = structure.get("last_candle") or {}
         structure_text = (
-            "\\n🧩 ESTRUCTURA DE ENTRADA M5"
+            "\\n🧩 ESTRUCTURA DE ENTRADA M2"
             f"\\nSecuencia 5 velas: {' → '.join(structure.get('last_5_directions', []))}"
             f"\\nCuerpos %: {structure.get('last_5_body_ratio_pct', [])}"
             f"\\nMechas superiores %: {structure.get('last_5_upper_wick_pct', [])}"
@@ -2451,7 +2451,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
     ) if market else ""
 
     message = (
-        f"📊 ANÁLISIS M5 | {pair}\n"
+        f"📊 ANÁLISIS M2 | {pair}\n"
         f"Vela más reciente: {candle_time(last)} (hora Colombia)\n"
         f"Color: {m['color']}\n"
         f"Secuencia últimas 10: {sequence}\n"
@@ -2459,7 +2459,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         f"Presión 20 velas: {sum(1 for _, r in context20.iterrows() if float(r['close']) > float(r['open']))} alcistas / "
         f"{sum(1 for _, r in context20.iterrows() if float(r['close']) < float(r['open']))} bajistas\n"
         f"Rango 50 velas: {float(context50['low'].min()):.6f} - {float(context50['high'].max()):.6f}\n\n"
-        "🕯️ ÚLTIMAS 10 VELAS M5 CERRADAS\n"
+        "🕯️ ÚLTIMAS 10 VELAS M2 CERRADAS\n"
         + "\n".join(candle_lines)
         + "\n\n"
         + f"DETALLE ÚLTIMA VELA\n"
@@ -2482,16 +2482,16 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
         pair, (resultado[0].upper() if resultado else "SIN_ENTRADA"),
         candle_time(last), json.dumps(report, ensure_ascii=False, default=str, separators=(",", ":"))
     )
-    logging.info("%s: informe completo M5 enviado a Telegram/registro.", pair)
+    logging.info("%s: informe completo M2 enviado a Telegram/registro.", pair)
 
 
 
 def risk_guard():
-    """Protección local: ledger verificable y máximo diez operaciones en el lote M5."""
+    """Protección local: ledger verificable y máximo diez operaciones en el lote M2."""
     if local_conn is None:
         return False, "El ledger SQLite del Worker no está disponible."
     if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60:
-        return False, "Periodo de seguridad tras arranque: esperando completar una expiración M5."
+        return False, "Periodo de seguridad tras arranque: esperando completar una expiración M2."
     pending = _local_pending_count()
     if pending is None:
         return False, "No se pudo verificar la cola local de operaciones."
@@ -2500,19 +2500,19 @@ def risk_guard():
             return False, f"Límite simultáneo alcanzado ({pending}/{MAX_TRADES_PER_PERIOD})."
         now = time.time()
         if int(now // TIMEFRAME) != BATCH_EXECUTION_PERIOD or not (ENTRY_START <= now % TIMEFRAME < ENTRY_END):
-            return False, "La ventana estricta de apertura M5 ya venció."
-        return True, "Ledger verificado; lote M5 disponible."
+            return False, "La ventana estricta de apertura M2 ya venció."
+        return True, "Ledger verificado; lote M2 disponible."
     if pending > 0:
         return False, f"Ya existe una operación pendiente en Worker ({pending})."
     last_order = _local_last_order_at()
     if last_order is None:
         return False, "No se pudo verificar el último envío de orden."
     if last_order and time.time() - last_order < TIMEFRAME:
-        return False, "Límite protegido: ya se envió una operación durante el último minuto."
-    return True, "Ledger SQLite verificado; sin operación pendiente y límite M5 disponible."
+        return False, "Límite protegido: ya se envió una operación durante el últimos dos minutos."
+    return True, "Ledger SQLite verificado; sin operación pendiente y límite M2 disponible."
 
 def live_entry_intrabar_confirmation(pair, direction, now=None):
-    """Exige varias observaciones distintas y movimiento mínimo en la vela M5 viva."""
+    """Exige varias observaciones distintas y movimiento mínimo en la vela M2 viva."""
     explicit_now = now is not None
     now = time.time() if not explicit_now else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
@@ -2642,7 +2642,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La señal solo llega aquí tras confirmar continuidad M5; no se permite reversión.
+    # La señal solo llega aquí tras confirmar continuidad M2; no se permite reversión.
     # La confirmación decisiva se vuelve a tomar con precios vivos antes de iq.buy().
     intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
     if (
@@ -2703,7 +2703,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         )
         return False
     features["entry_timing"] = {
-        "timeframe": "M5",
+        "timeframe": "M2",
         "attempt_epoch": round(entry_epoch, 3),
         "second_from_minute_open": entry_second,
         "entry_window_start": ENTRY_START,
@@ -2763,7 +2763,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
             f"Dirección ejecutada: {direccion.upper()}\n"
             f"Señal original: {signal_direction.upper()}\n"
             f"Importe: {BASE_AMOUNT}\n"
-            f"Expiración: {EXPIRATION} periodo de cinco minutos\n"
+            f"Expiración: {EXPIRATION} periodo de dos minutos\n"
             f"Índice del análisis: {float(fuerza):.0f}/100\n"
             f"Estrategia: {tipo}\n"
             f"ID: {id_op}"
@@ -2787,7 +2787,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
 
 def run():
-    """Analiza exclusivamente diez activos OTC M5 con reloj sincronizado."""
+    """Analiza exclusivamente diez activos OTC M2 con reloj sincronizado."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
@@ -2796,7 +2796,7 @@ def run():
     if REDIS_URL:
         redis_connect()
 
-    # Resolver el universo OTC antes del primer límite M5. Así el ciclo de
+    # Resolver el universo OTC antes del primer límite M2. Así el ciclo de
     # apertura reutiliza un catálogo caliente y no espera la consulta de activos.
     logging.info("PRECALENTAMIENTO_UNIVERSO_OTC | inicio=true")
     warm_pairs = get_all_available_pairs()
@@ -2807,7 +2807,7 @@ def run():
         )
     else:
         logging.warning(
-            "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s/%s | se reintentará en el ciclo M5",
+            "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s/%s | se reintentará en el ciclo M2",
             len(warm_pairs), OTC_REQUIRED_PAIRS
         )
     stream_ready = start_candle_streams(warm_pairs) if warm_pairs else False
@@ -2817,16 +2817,16 @@ def run():
     threading.Thread(target=intrabar_worker, name="intrabar-sampler", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
-        "motor adaptativo OHLC M5 exclusivamente | PRACTICE | trading_habilitado=%s | "
-        "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s periodo(s) de cinco minutos | "
+        "motor adaptativo OHLC M2 exclusivamente | PRACTICE | trading_habilitado=%s | "
+        "PostgreSQL=deshabilitado | ledger=SQLite local | expiración=%s periodo(s) de dos minutos | "
         "aprendizaje histórico=solo lectura no disponible sin PostgreSQL.",
         OTC_REQUIRED_PAIRS, MAX_TRADES_PER_PERIOD, TRADING_ENABLED, EXPIRATION
     )
-    tg("🤖 BOT IQ OPTION M5 INICIADO\nCuenta: PRACTICE\nMercado: SOLO OTC TURBO\n"
+    tg("🤖 BOT IQ OPTION M2 INICIADO\nCuenta: PRACTICE\nMercado: SOLO OTC TURBO\n"
        "Universo: diez OTC abiertos y compatibles; si no se confirman los diez, no se opera.\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
-       f"Expiración: {EXPIRATION} periodo(s) de cinco minutos.")
+       f"Expiración: {EXPIRATION} periodo(s) de dos minutos.")
 
     while True:
         try:
@@ -2853,12 +2853,12 @@ def run():
             schedule_daily_stats_check()
 
             if REDIS_URL and redis_client is None:
-                logging.info("DIAGNÓSTICO | intentando reconectar Redis sin detener M5.")
+                logging.info("DIAGNÓSTICO | intentando reconectar Redis sin detener M2.")
                 redis_connect()
 
             if (ANALYSIS_START <= seconds < ENTRY_END) and current_period != ULTIMA_VELA_ANALIZADA:
                 logging.info(
-                    "INICIO CICLO M5 | minuto_epoch=%s | segundo=%s | fuente_reloj=UTC_RAILWAY",
+                    "INICIO CICLO M2 | minuto_epoch=%s | segundo=%s | fuente_reloj=UTC_RAILWAY",
                     current_period, seconds
                 )
                 ULTIMA_VELA_ANALIZADA = current_period
@@ -2869,7 +2869,7 @@ def run():
                 logging.info("ETAPA 1/4 COMPLETADA | pares_confirmados=%s", len(pairs))
                 if not pairs:
                     logging.warning(
-                        "CICLO M5 SIN PARES | no se confirmó ningún par normal compatible; "
+                        "CICLO M2 SIN PARES | no se confirmó ningún par normal compatible; "
                         "se reintentará en el siguiente minuto."
                     )
                     time.sleep(0.25)
@@ -2892,7 +2892,7 @@ def run():
                     and CANDLE_STREAM_API_ID == id(iq)
                     and set(ordered_pairs).issubset(CANDLE_STREAM_ACTIVE)
                 )
-                logging.info("CANDLE_SOURCE_M5 | modo=%s", "STREAM" if stream_mode_this_cycle else "GET_CANDLES")
+                logging.info("CANDLE_SOURCE_M2 | modo=%s", "STREAM" if stream_mode_this_cycle else "GET_CANDLES")
                 # Sincroniza el resumen de la vela que acaba de cerrar antes de leer
                 # señales; no espera al siguiente tick del socket ni amplía ENTRY_END.
                 closed_candle_from = current_period * TIMEFRAME - TIMEFRAME
@@ -2902,7 +2902,7 @@ def run():
                 analyzed = 0
                 signals = 0
                 logging.info(
-                    "ETAPA 2/4 | iniciando lectura M5 | pares=%s | primer_par=%s",
+                    "ETAPA 2/4 | iniciando lectura M2 | pares=%s | primer_par=%s",
                     len(ordered_pairs), ordered_pairs[0]
                 )
 
@@ -2912,17 +2912,17 @@ def run():
                     now = int(time.time())
                     if now // TIMEFRAME != current_period:
                         logging.info(
-                            "CICLO M5 | se alcanzó el siguiente minuto después de %s/%s pares.",
+                            "CICLO M2 | se alcanzó el siguiente minuto después de %s/%s pares.",
                             index - 1, len(ordered_pairs)
                         )
                         break
 
-                    logging.info("LECTURA M5 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
+                    logging.info("LECTURA M2 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
                         df = get_stream_df(pair, now) if stream_mode_this_cycle else get_df(pair, now)
                         if df is None or len(df) < 50:
                             received = 0 if df is None else len(df)
-                            reason = f"Se requieren 50 velas M5 cerradas para contexto estructural M5; recibidas: {received}."
+                            reason = f"Se requieren 50 velas M2 cerradas para contexto estructural M2; recibidas: {received}."
                             logging.warning("%s: %s", pair, reason)
                             send_pair_analysis(pair, df, None, {"reasons": [reason], "received_candles": received, "required_candles": 50})
                             continue
@@ -2933,7 +2933,7 @@ def run():
                         evo_cfg = active_config(db_conn) if EVOLUTION_ENABLED and db_conn is not None else {}
                         candle_from = candle_epoch(df.iloc[-1])
                         intrabar_observation = get_intrabar_observation(pair, candle_from)
-                        # Diagnóstico y señal salen de una sola evaluación M5.
+                        # Diagnóstico y señal salen de una sola evaluación M2.
                         # Antes se ejecutaba _analyze dos veces por cada par.
                         analysis_result = get_reversal_analysis(
                             df, config=evo_cfg, intrabar_observation=intrabar_observation
@@ -2959,12 +2959,12 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         diag["intrabar_observation"] = intrabar_observation
-                        save_m5_telemetry(pair, candle_from, diag)
-                        # Una línea JSON por par y vela: historial M5 completo recibido
+                        save_m2_telemetry(pair, candle_from, diag)
+                        # Una línea JSON por par y vela: historial M2 completo recibido
                         # más diagnóstico intravela asociado, para exportación y análisis.
                         if os.getenv("CANDLE_TELEMETRY_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
                             telemetry = {
-                                "schema": "m5_candle_telemetry_v1",
+                                "schema": "m2_candle_telemetry_v1",
                                 "pair": pair,
                                 "candle_from": candle_from,
                                 "received_candles": len(diag.get("candle_observations") or []),
@@ -2988,11 +2988,11 @@ def run():
                                 },
                             }
                             logging.info(
-                                "M5_CANDLE_TELEMETRY | %s",
+                                "M2_CANDLE_TELEMETRY | %s",
                                 json.dumps(telemetry, ensure_ascii=False, separators=(",", ":"), default=str)
                             )
                             logging.info(
-                                "M5_CONTINUITY_STRUCTURE | par=%s | vela=%s | estructura=%s",
+                                "M2_CONTINUITY_STRUCTURE | par=%s | vela=%s | estructura=%s",
                                 pair, candle_from,
                                 json.dumps(diag.get("entry_structure", {}), ensure_ascii=False,
                                            separators=(",", ":"), default=str)
@@ -3034,7 +3034,7 @@ def run():
                                     diag.get("continuation_guard_reason")
                                 )
                                 # Guardar la candidata bloqueada como operación sombra.
-                                # Se resolverá con la siguiente vela M5, sin enviar orden
+                                # Se resolverá con la siguiente vela M2, sin enviar orden
                                 # ni mezclar su resultado con el P&L real del broker.
                                 blocked_candidate = next(
                                     (item for item in (diag.get("candidates") or [])
@@ -3165,14 +3165,14 @@ def run():
                         continue
 
                 logging.info(
-                    "M5_ANALYSIS_BATCH | pares_validos=%s/%s | duracion_ms=%.1f | fuente=%s",
+                    "M2_ANALYSIS_BATCH | pares_validos=%s/%s | duracion_ms=%.1f | fuente=%s",
                     analyzed, len(ordered_pairs),
                     (time.monotonic() - analysis_started_at) * 1000.0,
                     "STREAM" if stream_mode_this_cycle else "GET_CANDLES"
                 )
 
                 # El universo solo queda habilitado si todos los pares seleccionados
-                # entregaron al menos 50 velas M5 válidas en este mismo ciclo.
+                # entregaron al menos 50 velas M2 válidas en este mismo ciclo.
                 if analyzed != len(ordered_pairs):
                     logging.error(
                         "OTC_PREFLIGHT_INCOMPLETO | requeridos=%s | pares_seleccionados=%s | "
@@ -3190,11 +3190,11 @@ def run():
                     force = best["score"]
                     strategy_name = best["strategy"]
                     logging.info(
-                        "MEJOR_OPORTUNIDAD_M5 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
+                        "MEJOR_OPORTUNIDAD_M2 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
                         len(candidates_to_trade), pair, direction.upper(), force
                     )
                     # PARES se validó con el catálogo de este mismo ciclo;
-                    # no volver a consultar IQ Option justo antes de la ventana M5.
+                    # no volver a consultar IQ Option justo antes de la ventana M2.
                     opened_now = set(PARES)
                     pending_count = count_pending_trades()
                     if pair not in set(PARES):
@@ -3226,10 +3226,10 @@ def run():
                         if not accepted:
                             logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
                 elif candidates_to_trade:
-                    logging.warning("Candidatas M5 vencidas antes de completar el análisis; no se ejecuta ninguna.")
+                    logging.warning("Candidatas M2 vencidas antes de completar el análisis; no se ejecuta ninguna.")
 
                 logging.info(
-                    "CICLO M5 FINALIZADO | analizados=%s | señales=%s | "
+                    "CICLO M2 FINALIZADO | analizados=%s | señales=%s | "
                     "candidatas=%s | intentos_orden=%s | universo=%s",
                     analyzed, signals, len(candidates_to_trade), trades_this_minute, len(pairs)
                 )
@@ -3238,7 +3238,7 @@ def run():
                 global LAST_WAIT_LOG
                 if time.monotonic() - LAST_WAIT_LOG >= 15:
                     logging.info(
-                        "ESPERANDO SIGUIENTE VENTANA M5 | segundo_periodo=%s | "
+                        "ESPERANDO SIGUIENTE VENTANA M2 | segundo_periodo=%s | "
                         "proximo_ciclo_en=%ss",
                         seconds, max(0, 60 - seconds)
                     )
@@ -3246,7 +3246,7 @@ def run():
             time.sleep(0.2)
 
         except Exception:
-            logging.exception("ERROR EN CICLO PRINCIPAL M5; se reintentará sin reiniciar el proceso.")
+            logging.exception("ERROR EN CICLO PRINCIPAL M2; se reintentará sin reiniciar el proceso.")
             time.sleep(2)
             try:
                 if iq is None or not iq.check_connect():
