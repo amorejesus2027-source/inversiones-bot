@@ -81,6 +81,7 @@ def _analyze(df, config=None, intrabar_observation=None):
         "intrabar_observation": intrabar_observation or {},
         "intrabar_confirmed": False,
         "intrabar_metrics": {"direction_confirmed": False, "confirmation_status": "awaiting_live_open"},
+        "candle_observations": [],
     }
     if df is None or len(df) < MIN_CANDLES:
         result["reasons"].append(
@@ -89,6 +90,34 @@ def _analyze(df, config=None, intrabar_observation=None):
         return result
 
     candles = [_candle(row) for _, row in df.iterrows()]
+    # Registro completo de cada vela recibida para auditoría y mejora futura.
+    # Se conservan timestamps y OHLCV; no se utilizan para relajar filtros.
+    observations = []
+    for position, (_, row) in enumerate(df.iterrows()):
+        item = candles[position]
+        try:
+            volume = float(row.get("volume", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            volume = 0.0
+        try:
+            candle_from = int(float(row.get("from", row.get("at", 0)) or 0))
+        except (TypeError, ValueError, OverflowError):
+            candle_from = 0
+        try:
+            candle_to = int(float(row.get("to", 0) or 0))
+        except (TypeError, ValueError, OverflowError):
+            candle_to = 0
+        observations.append({
+            "index": position, "from": candle_from, "to": candle_to,
+            "open": item["open"], "high": item["high"], "low": item["low"],
+            "close": item["close"], "volume": volume,
+            "range": item["range"], "body": item["body"],
+            "body_ratio": round(item["body_ratio"], 6),
+            "upper_ratio": round(item["upper_ratio"], 6),
+            "lower_ratio": round(item["lower_ratio"], 6),
+            "direction": item["direction"],
+        })
+    result["candle_observations"] = observations
     if any(item["range"] <= 0 for item in candles[-10:]):
         result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
         return result
