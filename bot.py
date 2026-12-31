@@ -1553,6 +1553,7 @@ def start_candle_streams(pairs):
         "start_candles_stream", "get_realtime_candles", "stop_candles_stream"
     )):
         logging.warning("CANDLE_STREAM_DISABLED | iqoptionapi_no_expone_stream_M1")
+        CANDLE_STREAM_ATTEMPTED_API_ID = None
         return False
 
     seeded = {}
@@ -1656,9 +1657,10 @@ def get_stream_df(pair, server_time):
     except Exception as exc:
         with CANDLE_STREAM_LOCK:
             CANDLE_STREAM_MODE = False
+            CANDLE_STREAM_ATTEMPTED_API_ID = None
         logging.warning(
             "CANDLE_STREAM_READ_FAILED | par=%s | motivo=%s | streaming desactivado; "
-            "se usará descarga M1 desde el siguiente ciclo.",
+            "se reintentará sembrado en el siguiente ciclo M1.",
             pair, str(exc)[:220]
         )
         return pd.DataFrame()
