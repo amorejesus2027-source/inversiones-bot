@@ -4,8 +4,6 @@ La dirección sale de apertura/cierre, tamaño del cuerpo, mechas y posición de
 cierre. CALL requiere precio por encima de EMA100; PUT, por debajo. Se bloquea
 PUT con RSI < 30 y CALL con RSI > 70. La puntuación es heurística, no probabilidad.
 """
-from statistics import median
-
 MIN_CANDLES = 110
 
 
@@ -61,6 +59,62 @@ def _rsi(values, period=14):
     return 100.0 - (100.0 / (1.0 + rs))
 
 
+
+def _rsi_series(values, period=14):
+    """RSI Wilder alineado con cada cierre; los primeros valores son None."""
+    output = [None] * len(values)
+    if len(values) <= period:
+        return output
+    changes = [float(values[i]) - float(values[i - 1]) for i in range(1, len(values))]
+    gains = [max(change, 0.0) for change in changes]
+    losses = [max(-change, 0.0) for change in changes]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+
+    def value(gain, loss):
+        if loss <= 0:
+            return 100.0 if gain > 0 else 50.0
+        rs = gain / loss
+        return 100.0 - (100.0 / (1.0 + rs))
+
+    output[period] = value(avg_gain, avg_loss)
+    for index in range(period + 1, len(values)):
+        change_index = index - 1
+        avg_gain = (avg_gain * (period - 1) + gains[change_index]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[change_index]) / period
+        output[index] = value(avg_gain, avg_loss)
+    return output
+
+
+def _find_divergences(candles, rsi_values, lookback=40):
+    """Compara los dos pivotes confirmados más recientes de precio y RSI."""
+    start = max(1, len(candles) - lookback)
+    end = len(candles) - 1  # el pivote necesita una vela posterior para confirmarse
+    highs, lows = [], []
+    for index in range(start, end):
+        if rsi_values[index] is None:
+            continue
+        prev_c, cur_c, next_c = candles[index - 1], candles[index], candles[index + 1]
+        if cur_c["high"] > prev_c["high"] and cur_c["high"] >= next_c["high"]:
+            highs.append((index, cur_c["high"], rsi_values[index]))
+        if cur_c["low"] < prev_c["low"] and cur_c["low"] <= next_c["low"]:
+            lows.append((index, cur_c["low"], rsi_values[index]))
+
+    bearish = False
+    bullish = False
+    if len(highs) >= 2:
+        old, new = highs[-2], highs[-1]
+        bearish = new[1] > old[1] and new[2] < old[2]
+    if len(lows) >= 2:
+        old, new = lows[-2], lows[-1]
+        bullish = new[1] < old[1] and new[2] > old[2]
+    return {
+        "bearish_divergence": bool(bearish),
+        "bullish_divergence": bool(bullish),
+        "high_pivots": len(highs),
+        "low_pivots": len(lows),
+    }
+
 def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecutive_losses=4):
     values = [str(v).lower() for v in (outcomes or []) if str(v).lower() in {"win", "loss"}]
     wins = sum(v == "win" for v in values)
@@ -110,18 +164,19 @@ def _analyze(df, config=None, intrabar_observation=None):
         result["reasons"].append("Historial insuficiente para calcular RSI14.")
         return result
 
-    # La vela se clasifica por dirección del cuerpo, ubicación del cierre y mechas.
-    # Una mecha inferior dominante apoya CALL; una superior dominante apoya PUT.
+    # Exige una mecha de rechazo estrictamente superior al 76% del rango total.
+    rsi_values = _rsi_series(closes, 14)
+    divergences = _find_divergences(candles, rsi_values, lookback=40)
     bullish_structure = bool(
         last["direction"] > 0
+        and last["lower_ratio"] > 0.76
         and last["close_location"] >= 0.55
-        and (last["lower_wick"] >= last["upper_wick"] * 0.75 or last["body_ratio"] >= 0.45)
         and last["close"] >= previous["close"]
     )
     bearish_structure = bool(
         last["direction"] < 0
+        and last["upper_ratio"] > 0.76
         and last["close_location"] <= 0.45
-        and (last["upper_wick"] >= last["lower_wick"] * 0.75 or last["body_ratio"] >= 0.45)
         and last["close"] <= previous["close"]
     )
 
@@ -140,27 +195,34 @@ def _analyze(df, config=None, intrabar_observation=None):
         },
         "market_structure": "ALCISTA" if bullish_structure else ("BAJISTA" if bearish_structure else "NEUTRA"),
         "ema_filter": "above" if last["close"] > ema100 else ("below" if last["close"] < ema100 else "equal"),
+        "divergences": divergences,
     })
 
     if bullish_structure and last["close"] > ema100:
         direction = "call"
-        if rsi14 > 70.0:
-            result["reasons"].append(f"CALL bloqueada: RSI14={rsi14:.2f}, por encima de 70.")
+        if rsi14 <= 70.0 or not divergences["bearish_divergence"]:
+            result["reasons"].append(
+                f"CALL bloqueada: requiere RSI14 > 70 y divergencia bajista; "
+                f"RSI14={rsi14:.2f}, divergencia={divergences['bearish_divergence']}."
+            )
             result["rsi_guard_blocked"] = True
             return result
         reason = (
-            f"Estructura alcista de vela confirmada; cierre por encima de EMA100 "
-            f"({last['close']:.8f} > {ema100:.8f}); RSI14={rsi14:.2f} no está sobrecomprado."
+            f"Estructura alcista con mecha inferior >76%; cierre sobre EMA100; "
+            f"RSI14={rsi14:.2f} y divergencia bajista confirmada."
         )
     elif bearish_structure and last["close"] < ema100:
         direction = "put"
-        if rsi14 < 30.0:
-            result["reasons"].append(f"PUT bloqueada: RSI14={rsi14:.2f}, por debajo de 30.")
+        if rsi14 >= 30.0 or not divergences["bullish_divergence"]:
+            result["reasons"].append(
+                f"PUT bloqueada: requiere RSI14 < 30 y divergencia alcista; "
+                f"RSI14={rsi14:.2f}, divergencia={divergences['bullish_divergence']}."
+            )
             result["rsi_guard_blocked"] = True
             return result
         reason = (
-            f"Estructura bajista de vela confirmada; cierre por debajo de EMA100 "
-            f"({last['close']:.8f} < {ema100:.8f}); RSI14={rsi14:.2f} no está sobrevendido."
+            f"Estructura bajista con mecha superior >76%; cierre bajo EMA100; "
+            f"RSI14={rsi14:.2f} y divergencia alcista confirmada."
         )
     else:
         if bullish_structure and last["close"] <= ema100:
@@ -194,6 +256,9 @@ def _analyze(df, config=None, intrabar_observation=None):
             "upper_wick": last["upper_wick"], "lower_wick": last["lower_wick"],
             "body_ratio": last["body_ratio"], "close_location": last["close_location"],
             "market_structure": result["market_structure"],
+            "lower_wick_ratio": last["lower_ratio"], "upper_wick_ratio": last["upper_ratio"],
+            "bearish_divergence": divergences["bearish_divergence"],
+            "bullish_divergence": divergences["bullish_divergence"],
             "ema100": ema100, "rsi14": rsi14,
         },
         "market_report": {"ema_100": ema100, "rsi_14": rsi14},
