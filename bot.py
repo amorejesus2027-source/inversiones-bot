@@ -2601,9 +2601,19 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
     price_close = float(entry_structure.get("close", 0.0) or 0.0)
     if str(direccion).lower() == "call":
-        valid_direction = price_close > ema100 and rsi14 <= 70.0 and entry_structure.get("market_structure") == "ALCISTA"
+        valid_direction = (
+            price_close > ema100 and rsi14 > 70.0
+            and entry_structure.get("market_structure") == "ALCISTA"
+            and float(entry_structure.get("lower_wick_ratio", 0.0) or 0.0) > 0.76
+            and entry_structure.get("bearish_divergence") is True
+        )
     else:
-        valid_direction = price_close < ema100 and rsi14 >= 30.0 and entry_structure.get("market_structure") == "BAJISTA"
+        valid_direction = (
+            price_close < ema100 and rsi14 < 30.0
+            and entry_structure.get("market_structure") == "BAJISTA"
+            and float(entry_structure.get("upper_wick_ratio", 0.0) or 0.0) > 0.76
+            and entry_structure.get("bullish_divergence") is True
+        )
     if not valid_direction:
         logging.warning(
             "BLOQUEO_FINAL_ESTRUCTURA_EMA_RSI | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | estructura=%s",
