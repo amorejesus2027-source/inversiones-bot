@@ -1,4 +1,4 @@
-"""Estrategia M5: continuidad de tendencia confirmada.
+"""Estrategia M2: continuidad de tendencia confirmada.
 
 Solo busca operar a favor del impulso existente. No calcula debilidad para
 buscar giros ni genera señales de reversión. La vela cerrada debe continuar
@@ -74,7 +74,7 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 
 
 def _analyze(df, config=None, intrabar_observation=None):
-    """Busca continuidad del impulso en la última vela M5 cerrada."""
+    """Busca continuidad del impulso en la última vela M2 cerrada."""
     config = config or {}
     result = {
         "signal": None, "reasons": [], "candidates": [],
@@ -87,7 +87,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     }
     if df is None or len(df) < MIN_CANDLES:
         result["reasons"].append(
-            f"Se requieren al menos {MIN_CANDLES} velas M5 cerradas; recibidas: {0 if df is None else len(df)}."
+            f"Se requieren al menos {MIN_CANDLES} velas M2 cerradas; recibidas: {0 if df is None else len(df)}."
         )
         return result
 
