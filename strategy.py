@@ -1,4 +1,4 @@
-"""Estrategia M1: detección de debilidad del precio y reversión confirmada.
+"""Estrategia M5: detección de debilidad del precio y reversión confirmada.
 
 No utiliza estrategias de continuación, rupturas ni conteos fijos de 4/5 velas.
 La debilidad prepara la señal; la vela cerrada contraria confirma la reversión.
@@ -72,7 +72,7 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 
 
 def _analyze(df, config=None, intrabar_observation=None):
-    """Detecta pérdida dinámica de impulso y confirma únicamente reversiones M1."""
+    """Detecta pérdida dinámica de impulso y confirma únicamente reversiones M5."""
     config = config or {}
     result = {
         "signal": None, "reasons": [], "candidates": [],
@@ -85,7 +85,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     }
     if df is None or len(df) < MIN_CANDLES:
         result["reasons"].append(
-            f"Se requieren al menos {MIN_CANDLES} velas M1 cerradas; recibidas: {0 if df is None else len(df)}."
+            f"Se requieren al menos {MIN_CANDLES} velas M5 cerradas; recibidas: {0 if df is None else len(df)}."
         )
         return result
 
@@ -307,7 +307,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     score = min(96.0, 48.0 + weakness_score * 0.32 + last["body_ratio"] * 18.0)
     reason = (
         f"Debilidad {prior_direction.lower()} detectada ({weakness_score:.1f}/100), "
-        f"reversión {'bajista' if direction == 'put' else 'alcista'} confirmada en M1 "
+        f"reversión {'bajista' if direction == 'put' else 'alcista'} confirmada en M5 "
         f"y análisis intravela validado con {intrabar_samples} muestras."
     )
     candidate = _candidate(direction, score, reason, weakness_score)
