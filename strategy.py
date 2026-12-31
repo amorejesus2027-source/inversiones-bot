@@ -2,7 +2,7 @@
 
 No utiliza estrategias de continuación, rupturas ni conteos fijos de 4/5 velas.
 La debilidad prepara la señal; la vela cerrada contraria confirma la reversión.
-La confirmación de la vela viva y la orden se validan en bot.py.
+La estrategia exige continuidad intravela (duración, eficiencia, cambios de dirección y retroceso adverso); bot.py valida la vela viva final y la orden.
 La puntuación es heurística, no una probabilidad de ganar.
 """
 from statistics import median
@@ -199,28 +199,70 @@ def _analyze(df, config=None, intrabar_observation=None):
         intrabar_net_pct = float(intrabar.get("net_change_pct"))
     except (TypeError, ValueError):
         intrabar_net_pct = 0.0
+    def _metric(name, default=0.0):
+        try:
+            value = float(intrabar.get(name, default))
+            return value if value == value and abs(value) != float("inf") else default
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+    intrabar_duration = _metric("duration_seconds")
+    intrabar_efficiency = _metric("path_efficiency")
+    intrabar_changes = int(max(0, _metric("direction_changes")))
+    intrabar_range_pct = max(0.0, _metric("range_pct"))
+    adverse_retrace_pct = max(
+        0.0,
+        _metric("pullback_from_high_pct") if direction == "call"
+        else _metric("rebound_from_low_pct")
+    )
+    min_duration = max(5.0, min(30.0, float(config.get("intrabar_min_duration_seconds", 8.0))))
+    min_efficiency = max(0.10, min(0.80, float(config.get("intrabar_min_path_efficiency", 0.28))))
+    max_change_ratio = max(0.15, min(0.60, float(config.get("intrabar_max_direction_change_ratio", 0.35))))
+    max_retrace_ratio = max(0.20, min(0.80, float(config.get("intrabar_max_adverse_retrace_ratio", 0.55))))
+    change_ratio = intrabar_changes / max(intrabar_samples - 1, 1)
+    retrace_ratio = adverse_retrace_pct / max(intrabar_range_pct, 1e-12)
+
     intrabar_valid = (
         intrabar_status == "sampled"
         and intrabar_samples >= 20
         and intrabar.get("candle_from") is not None
+        and intrabar_duration >= min_duration
     )
     intrabar_direction_ok = (
         (direction == "call" and intrabar_net_pct > 0)
         or (direction == "put" and intrabar_net_pct < 0)
     )
+    continuity_ok = (
+        intrabar_efficiency >= min_efficiency
+        and change_ratio <= max_change_ratio
+        and (intrabar_range_pct <= 0 or retrace_ratio <= max_retrace_ratio)
+    )
     result["intrabar_metrics"] = {
         "required": True,
-        "confirmation_status": "confirmed" if intrabar_valid and intrabar_direction_ok else "blocked",
-        "direction_confirmed": bool(intrabar_valid and intrabar_direction_ok),
+        "confirmation_status": "confirmed" if intrabar_valid and intrabar_direction_ok and continuity_ok else "blocked",
+        "direction_confirmed": bool(intrabar_valid and intrabar_direction_ok and continuity_ok),
         "samples": intrabar_samples,
         "net_change_pct": round(intrabar_net_pct, 5),
         "required_samples": 20,
+        "duration_seconds": round(intrabar_duration, 2),
+        "minimum_duration_seconds": min_duration,
+        "path_efficiency": round(intrabar_efficiency, 4),
+        "minimum_path_efficiency": min_efficiency,
+        "direction_changes": intrabar_changes,
+        "direction_change_ratio": round(change_ratio, 4),
+        "maximum_direction_change_ratio": max_change_ratio,
+        "adverse_retrace_pct": round(adverse_retrace_pct, 5),
+        "adverse_retrace_ratio": round(retrace_ratio, 4),
+        "maximum_adverse_retrace_ratio": max_retrace_ratio,
+        "continuity_confirmed": bool(continuity_ok),
     }
-    if not intrabar_valid or not intrabar_direction_ok:
+    if not intrabar_valid or not intrabar_direction_ok or not continuity_ok:
         reason = (
-            "Análisis intravela obligatorio no disponible o insuficiente "
+            "Confirmación intravela bloqueada por continuidad insuficiente "
             f"(estado={intrabar_status}, muestras={intrabar_samples}, "
-            f"cambio_neto_pct={intrabar_net_pct:.5f}, dirección={direction})."
+            f"duración={intrabar_duration:.2f}s, eficiencia={intrabar_efficiency:.4f}, "
+            f"cambios={intrabar_changes}, retroceso_adverso={retrace_ratio:.3f}, "
+            f"dirección={direction})."
         )
         result["intrabar_guard_blocked"] = True
         result["intrabar_guard_reason"] = reason
