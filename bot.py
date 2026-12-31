@@ -186,6 +186,8 @@ CANDLE_STREAM_MODE = False
 # órdenes ni alterar la señal. El resumen de la vela cerrada se adjunta al
 # diagnóstico del minuto siguiente para evaluación y aprendizaje en sombra.
 INTRABAR_SAMPLE_INTERVAL = max(0.5, float(os.getenv("INTRABAR_SAMPLE_INTERVAL", "0.8")))
+# 600 muestras permiten conservar la trayectoria completa de una vela M5
+# incluso si el muestreo se aproxima a una lectura por segundo.
 INTRABAR_LAST_POLL = 0.0
 INTRABAR_CURRENT = {}
 INTRABAR_COMPLETED = {}
@@ -1814,7 +1816,8 @@ def _intrabar_candle_summary(state):
     range_pct = ((high - low) / scale * 100.0) if scale else 0.0
     pullback_pct = ((high - closes[-1]) / scale * 100.0) if scale else 0.0
     rebound_pct = ((closes[-1] - low) / scale * 100.0) if scale else 0.0
-    coverage_pct = min(100.0, len(samples) / 50.0 * 100.0)
+    elapsed_seconds = max(0.0, samples[-1][0] - samples[0][0]) if len(samples) > 1 else 0.0
+    coverage_pct = min(100.0, elapsed_seconds / float(TIMEFRAME) * 100.0)
     return {
         "status": "sampled" if len(samples) >= 20 else "insufficient",
         "samples": len(samples),
@@ -1915,8 +1918,8 @@ def poll_intrabar_candles():
                 # Evita duplicar la misma lectura si el socket aún no se actualizó.
                 if not previous["samples"] or previous["samples"][-1][1] != close:
                     previous["samples"].append(sample)
-                    if len(previous["samples"]) > 90:
-                        previous["samples"] = previous["samples"][-90:]
+                    if len(previous["samples"]) > 600:
+                        previous["samples"] = previous["samples"][-600:]
                 previous["high"] = max(float(previous.get("high", high)), high)
                 previous["low"] = min(float(previous.get("low", low)), low)
         except Exception as exc:
@@ -2560,7 +2563,7 @@ def live_entry_intrabar_confirmation(pair, direction, now=None):
                             INTRABAR_CURRENT[pair] = state
                         if not state["samples"] or state["samples"][-1][1] != latest_close:
                             state["samples"].append((sample_now, latest_close, latest_close, latest_close))
-                            state["samples"] = state["samples"][-90:]
+                            state["samples"] = state["samples"][-600:]
                 else:
                     live_error = "current_candle_not_in_socket"
             except Exception as exc:
