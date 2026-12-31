@@ -1,8 +1,8 @@
-"""Estrategia M2 basada exclusivamente en estructura de velas, EMA100 y RSI14.
+"""Estrategia M2 basada en estructura de velas, EMA100 y divergencias CCI20.
 
-La dirección sale de apertura/cierre, tamaño del cuerpo, mechas y posición del
-cierre. CALL requiere precio por encima de EMA100; PUT, por debajo. Se bloquea
-PUT con RSI < 30 y CALL con RSI > 70. La puntuación es heurística, no probabilidad.
+La dirección sale de apertura/cierre, mechas y posición del cierre. CALL requiere
+precio por encima de EMA100 y divergencia bajista CCI20; PUT requiere precio por
+debajo de EMA100 y divergencia alcista CCI20. La puntuación es heurística.
 """
 MIN_CANDLES = 110
 
@@ -40,50 +40,6 @@ def _ema(values, period=100):
     for value in values[1:]:
         current = alpha * float(value) + (1.0 - alpha) * current
     return current
-
-
-def _rsi(values, period=14):
-    if len(values) <= period:
-        return None
-    changes = [float(values[i]) - float(values[i - 1]) for i in range(1, len(values))]
-    gains = [max(change, 0.0) for change in changes]
-    losses = [max(-change, 0.0) for change in changes]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(changes)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss <= 0:
-        return 100.0 if avg_gain > 0 else 50.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
-
-
-
-def _rsi_series(values, period=14):
-    """RSI Wilder alineado con cada cierre; los primeros valores son None."""
-    output = [None] * len(values)
-    if len(values) <= period:
-        return output
-    changes = [float(values[i]) - float(values[i - 1]) for i in range(1, len(values))]
-    gains = [max(change, 0.0) for change in changes]
-    losses = [max(-change, 0.0) for change in changes]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-
-    def value(gain, loss):
-        if loss <= 0:
-            return 100.0 if gain > 0 else 50.0
-        rs = gain / loss
-        return 100.0 - (100.0 / (1.0 + rs))
-
-    output[period] = value(avg_gain, avg_loss)
-    for index in range(period + 1, len(values)):
-        change_index = index - 1
-        avg_gain = (avg_gain * (period - 1) + gains[change_index]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[change_index]) / period
-        output[index] = value(avg_gain, avg_loss)
-    return output
 
 
 def _cci_series(candles, period=20):
@@ -150,8 +106,8 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 def _analyze(df, config=None, intrabar_observation=None):
     result = {
         "signal": None, "reasons": [], "candidates": [],
-        "strategy_mode": "VELAS_EMA100_RSI14_CCI20",
-        "strategy": "VELAS_EMA100_RSI14_CCI20",
+        "strategy_mode": "VELAS_EMA100_CCI20",
+        "strategy": "VELAS_EMA100_CCI20",
         "weakness_confirmed": False, "reversal_confirmed": False,
         "trend_confirmed": False, "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
@@ -159,7 +115,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     }
     if df is None or len(df) < MIN_CANDLES:
         result["reasons"].append(
-            f"Se requieren {MIN_CANDLES} velas M2 cerradas para EMA100 y RSI14; recibidas: {0 if df is None else len(df)}."
+            f"Se requieren {MIN_CANDLES} velas M2 cerradas para EMA100 y CCI20; recibidas: {0 if df is None else len(df)}."
         )
         return result
 
@@ -170,14 +126,9 @@ def _analyze(df, config=None, intrabar_observation=None):
 
     closes = [c["close"] for c in candles]
     ema100 = _ema(closes[-min(len(closes), 300):], 100)
-    rsi14 = _rsi(closes, 14)
     last = candles[-1]
     previous = candles[-2]
     recent = candles[-3:]
-    if rsi14 is None:
-        result["reasons"].append("Historial insuficiente para calcular RSI14.")
-        return result
-
     # Exige una mecha de rechazo estrictamente superior al 76% del rango total.
     cci_values = _cci_series(candles, 20)
     cci20 = cci_values[-1]
@@ -196,7 +147,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     )
 
     result.update({
-        "ema100": round(ema100, 8), "rsi14": round(rsi14, 2), "cci20": round(cci20, 2) if cci20 is not None else None,
+        "ema100": round(ema100, 8), "cci20": round(cci20, 2) if cci20 is not None else None,
         "last_candle": {
             "open": last["open"], "high": last["high"], "low": last["low"],
             "close": last["close"], "body": round(last["body"], 8),
@@ -215,29 +166,27 @@ def _analyze(df, config=None, intrabar_observation=None):
 
     if bullish_structure and last["close"] > ema100:
         direction = "call"
-        if rsi14 <= 70.0 or not divergences["bearish_divergence"]:
+        if not divergences["bearish_divergence"]:
             result["reasons"].append(
-                f"CALL bloqueada: requiere RSI14 > 70 y divergencia bajista; "
-                f"RSI14={rsi14:.2f}, divergencia CCI20 bajista={divergences['bearish_divergence']}."
+                f"CALL bloqueada: no se confirma divergencia bajista CCI20; "
+                f"divergencia={divergences['bearish_divergence']}."
             )
-            result["rsi_guard_blocked"] = True
             return result
         reason = (
             f"Estructura alcista con mecha inferior >76%; cierre sobre EMA100; "
-            f"RSI14={rsi14:.2f} y divergencia bajista CCI20 confirmada."
+            f"divergencia bajista CCI20 confirmada."
         )
     elif bearish_structure and last["close"] < ema100:
         direction = "put"
-        if rsi14 >= 30.0 or not divergences["bullish_divergence"]:
+        if not divergences["bullish_divergence"]:
             result["reasons"].append(
-                f"PUT bloqueada: requiere RSI14 < 30 y divergencia alcista; "
-                f"RSI14={rsi14:.2f}, divergencia CCI20 alcista={divergences['bullish_divergence']}."
+                f"PUT bloqueada: no se confirma divergencia alcista CCI20; "
+                f"divergencia={divergences['bullish_divergence']}."
             )
-            result["rsi_guard_blocked"] = True
             return result
         reason = (
             f"Estructura bajista con mecha superior >76%; cierre bajo EMA100; "
-            f"RSI14={rsi14:.2f} y divergencia alcista CCI20 confirmada."
+            f"divergencia alcista CCI20 confirmada."
         )
     else:
         if bullish_structure and last["close"] <= ema100:
@@ -252,15 +201,15 @@ def _analyze(df, config=None, intrabar_observation=None):
     dominant_wick = last["lower_ratio"] if direction == "call" else last["upper_ratio"]
     score = min(100.0, 55.0 + last["body_ratio"] * 25.0 + dominant_wick * 20.0)
     candidate = {
-        "logic": "VELAS_EMA100_RSI14_CCI20",
+        "logic": "VELAS_EMA100_CCI20",
         "direction": direction, "score": round(score, 1),
         "reason": reason, "weakness_score": round(dominant_wick * 100.0, 1),
     }
     result.update({
-        "signal": (direction, round(score, 1), "VELAS_EMA100_RSI14_CCI20"),
+        "signal": (direction, round(score, 1), "VELAS_EMA100_CCI20"),
         "candidates": [candidate], "candidate_direction": direction,
-        "candidate_logic": "VELAS_EMA100_RSI14_CCI20",
-        "selected_logic": "VELAS_EMA100_RSI14_CCI20",
+        "candidate_logic": "VELAS_EMA100_CCI20",
+        "selected_logic": "VELAS_EMA100_CCI20",
         "score": round(score, 1), "force_pct": round(score, 1),
         "confidence": round(score, 1), "reason": reason, "reasons": [reason],
         "weakness_confirmed": True, "reversal_confirmed": True,
@@ -278,9 +227,9 @@ def _analyze(df, config=None, intrabar_observation=None):
             "cci_bullish_divergence": divergences["bullish_divergence"],
             "cci_bearish_convergence": divergences["bearish_convergence"],
             "cci_bullish_convergence": divergences["bullish_convergence"],
-            "ema100": ema100, "rsi14": rsi14, "cci20": cci20,
+            "ema100": ema100, "cci20": cci20,
         },
-        "market_report": {"ema_100": ema100, "rsi_14": rsi14, "cci_20": cci20, "cci_divergences": divergences},
+        "market_report": {"ema_100": ema100, "cci_20": cci20, "cci_divergences": divergences},
     })
     return result
 
