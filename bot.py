@@ -2642,44 +2642,30 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La señal solo llega aquí tras confirmar continuidad M2; no se permite reversión.
-    # La confirmación decisiva se vuelve a tomar con precios vivos antes de iq.buy().
+    # La estrategia exige presión previa, debilidad y reversión intravela confirmada.
+    # Se conserva una segunda validación con precios vivos antes de iq.buy().
     intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
     if (
-        features.get("continuity_confirmed") is not True
-        or features.get("trend_confirmed") is not True
+        features.get("pressure_confirmed") is not True
+        or features.get("weakness_confirmed") is not True
+        or features.get("reversal_confirmed") is not True
         or intrabar_metrics.get("required") is not True
         or intrabar_metrics.get("direction_confirmed") is not True
         or intrabar_metrics.get("confirmation_status") != "confirmed"
     ):
         logging.warning(
-            "BLOQUEO_FINAL_CONTINUIDAD_INTRABAR | par=%s | dirección=%s | tendencia=%s | continuidad=%s | intrabar=%s",
-            par, str(direccion).upper(), features.get("trend_confirmed"),
-            features.get("continuity_confirmed"),
+            "BLOQUEO_FINAL_REVERSIÓN_INTRABAR | par=%s | dirección=%s | presión=%s | debilidad=%s | reversión=%s | intrabar=%s",
+            par, str(direccion).upper(), features.get("pressure_confirmed"),
+            features.get("weakness_confirmed"), features.get("reversal_confirmed"),
             json.dumps(intrabar_metrics, ensure_ascii=False, default=str, separators=(",", ":"))
         )
         return False
     logging.info(
-        "ENTRY_CONTINUITY_CONFIRMED | par=%s | dirección=%s | score=%.1f | muestras=%s | cambio_neto_pct=%s",
-        par, str(direccion).upper(), float(features.get("continuity_score", 0.0) or 0.0),
+        "ENTRY_REVERSAL_CONFIRMED | par=%s | dirección=%s | score=%.1f | presión=%s/5 | muestras=%s | cambio_neto_pct=%s",
+        par, str(direccion).upper(), float(features.get("score", 0.0) or 0.0),
+        features.get("pressure_candles", 0),
         intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
     )
-
-    # Evita perseguir una señal de la vela cerrada si la vela nueva abre
-    # con movimiento contrario, neutro o sin muestras actuales suficientes.
-    rsi_value = features.get("rsi_14")
-    try:
-        rsi_value = float(rsi_value) if rsi_value is not None else None
-    except (TypeError, ValueError, OverflowError):
-        rsi_value = None
-    if rsi_value is not None and math.isfinite(rsi_value):
-        side = str(direccion).lower()
-        if (side == "call" and rsi_value >= 75.0) or (side == "put" and rsi_value <= 25.0):
-            logging.warning(
-                "BLOQUEO_RSI_EXTREMO | par=%s | dirección=%s | rsi=%.2f | umbral_call=75 | umbral_put=25",
-                par, side.upper(), rsi_value
-            )
-            return False
 
     live_confirmed, live_details = live_entry_intrabar_confirmation(par, direccion)
     logging.info(
