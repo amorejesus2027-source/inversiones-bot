@@ -1769,12 +1769,9 @@ def poll_intrabar_candles():
                         **summary,
                     }
                     logging.info(
-                        "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | muestras=%s | "
-                        "cambios_direccion=%s | eficiencia=%s | estado=%s",
-                        pair, previous["candle_from"], summary.get("samples", 0),
-                        summary.get("direction_changes", 0),
-                        summary.get("path_efficiency", 0),
-                        summary.get("status")
+                        "INTRABAR_CANDLE_COMPLETED | par=%s | vela=%s | telemetry=%s",
+                        pair, previous["candle_from"],
+                        json.dumps(summary, ensure_ascii=False, separators=(",", ":"), default=str)
                     )
                     if len(INTRABAR_COMPLETED) > OTC_REQUIRED_PAIRS * 3:
                         oldest = sorted(
@@ -2862,6 +2859,30 @@ def run():
                             logging.exception("No se pudo resolver aprendizaje sombra de %s.", pair)
 
                         diag["intrabar_observation"] = intrabar_observation
+                        # Una línea JSON por par y vela: historial M1 completo recibido
+                        # más diagnóstico intravela asociado, para exportación y análisis.
+                        if os.getenv("CANDLE_TELEMETRY_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
+                            telemetry = {
+                                "schema": "m1_candle_telemetry_v1",
+                                "pair": pair,
+                                "candle_from": candle_from,
+                                "received_candles": len(diag.get("candle_observations") or []),
+                                "candles": diag.get("candle_observations") or [],
+                                "intrabar": intrabar_observation,
+                                "analysis": {
+                                    "weakness_detected": diag.get("weakness_detected", False),
+                                    "weakness_score": diag.get("weakness_score"),
+                                    "reversal_confirmed": diag.get("reversal_confirmed", False),
+                                    "candidate_direction": diag.get("candidate_direction"),
+                                    "score": diag.get("score"),
+                                    "reasons": diag.get("reasons", []),
+                                    "intrabar_metrics": diag.get("intrabar_metrics", {}),
+                                },
+                            }
+                            logging.info(
+                                "M1_CANDLE_TELEMETRY | %s",
+                                json.dumps(telemetry, ensure_ascii=False, separators=(",", ":"), default=str)
+                            )
                         logging.info(
                             "INTRABAR_CONTEXT | par=%s | vela=%s | estado=%s | muestras=%s | "
                             "cambios_direccion=%s | rango_pct=%s | eficiencia=%s | "
