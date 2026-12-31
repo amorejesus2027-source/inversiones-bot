@@ -232,7 +232,8 @@ def _analyze(df, config=None, intrabar_observation=None):
         "maximum_direction_change_ratio": max_change_ratio,
         "adverse_retrace_ratio": round(retrace_ratio, 4),
         "maximum_adverse_retrace_ratio": max_retrace_ratio,
-        "reversal_confirmed": bool(path_ok),
+        "path_confirmed": bool(path_ok),
+        "reversal_confirmed": bool(intrabar_ok),
     }
     if not intrabar_ok:
         reason = (
