@@ -186,10 +186,53 @@ def _analyze(df, config=None, intrabar_observation=None):
         )
         return result
 
+    # El análisis intravela de la vela que acaba de cerrar es obligatorio.
+    # Sin muestras suficientes, o si el movimiento neto intravela contradice
+    # la reversión OHLC, la señal no puede convertirse en una orden.
+    intrabar = intrabar_observation if isinstance(intrabar_observation, dict) else {}
+    intrabar_samples = int(intrabar.get("samples", 0) or 0)
+    intrabar_status = str(intrabar.get("status", "unavailable")).lower()
+    try:
+        intrabar_net_pct = float(intrabar.get("net_change_pct"))
+    except (TypeError, ValueError):
+        intrabar_net_pct = 0.0
+    intrabar_valid = (
+        intrabar_status == "sampled"
+        and intrabar_samples >= 20
+        and intrabar.get("candle_from") is not None
+    )
+    intrabar_direction_ok = (
+        (direction == "call" and intrabar_net_pct > 0)
+        or (direction == "put" and intrabar_net_pct < 0)
+    )
+    result["intrabar_metrics"] = {
+        "required": True,
+        "confirmation_status": "confirmed" if intrabar_valid and intrabar_direction_ok else "blocked",
+        "direction_confirmed": bool(intrabar_valid and intrabar_direction_ok),
+        "samples": intrabar_samples,
+        "net_change_pct": round(intrabar_net_pct, 5),
+        "required_samples": 20,
+    }
+    if not intrabar_valid or not intrabar_direction_ok:
+        reason = (
+            "Análisis intravela obligatorio no disponible o insuficiente "
+            f"(estado={intrabar_status}, muestras={intrabar_samples}, "
+            f"cambio_neto_pct={intrabar_net_pct:.5f}, dirección={direction})."
+        )
+        result["intrabar_guard_blocked"] = True
+        result["intrabar_guard_reason"] = reason
+        result["reasons"].append(reason)
+        result["candidate_direction"] = direction
+        result["candidate_logic"] = "DEBILIDAD_Y_REVERSIÓN"
+        result["candidates"] = [_candidate(direction, 0.0, reason, weakness_score)]
+        result["signal"] = None
+        return result
+
     score = min(96.0, 48.0 + weakness_score * 0.32 + last["body_ratio"] * 18.0)
     reason = (
-        f"Debilidad {prior_direction.lower()} detectada ({weakness_score:.1f}/100) "
-        f"y reversión {'bajista' if direction == 'put' else 'alcista'} confirmada en M1."
+        f"Debilidad {prior_direction.lower()} detectada ({weakness_score:.1f}/100), "
+        f"reversión {'bajista' if direction == 'put' else 'alcista'} confirmada en M1 "
+        f"y análisis intravela validado con {intrabar_samples} muestras."
     )
     candidate = _candidate(direction, score, reason, weakness_score)
     candidate.update({
