@@ -2316,20 +2316,18 @@ def get_all_available_pairs():
         pair for pair in compatible_api
         if pair[:3] in OTC_CURRENCY_CODES and pair[3:6] in OTC_CURRENCY_CODES
     }
-    # COTTON-OTC es el único commodity admitido explícitamente; ETHUSD y el resto
-    # de cripto/commodities siguen excluidos.
-    approved_non_currency = {"COTTON-OTC"} & compatible_api
-    eligible_otc = currency_otc | approved_non_currency
+    # Solo se admiten pares OTC de divisas; commodities y criptomonedas quedan excluidos.
+    eligible_otc = currency_otc
     preferred_open = [pair for pair in PARES_PREFERIDOS if pair in eligible_otc]
     additional_open = sorted(eligible_otc.difference(preferred_open))
     compatible = preferred_open + additional_open
     unsupported = sorted(opened_otc.difference(supported))
     non_currency = sorted(compatible_api.difference(eligible_otc))
     logging.info(
-        "UNIVERSO OTC MIXTO | OTC_abiertos=%s | compatibles_api=%s | "
-        "pares_divisas=%s | algodon=%s | no_reconocidos=%s | no_admitidos=%s",
+        "UNIVERSO OTC DIVISAS | OTC_abiertos=%s | compatibles_api=%s | "
+        "pares_divisas=%s | no_reconocidos=%s | no_admitidos=%s",
         len(opened_otc), len(compatible_api), len(currency_otc),
-        int("COTTON-OTC" in approved_non_currency), len(unsupported), len(non_currency)
+        len(unsupported), len(non_currency)
     )
     if unsupported:
         logging.info("OTC abiertos aún no reconocidos por iqoptionapi: %s", unsupported[:20])
