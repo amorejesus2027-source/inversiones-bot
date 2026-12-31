@@ -78,14 +78,14 @@ ANALYSIS_START = 0  # El análisis M5 comienza al abrir el minuto; no se inicia 
 ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M5.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo: once pares OTC de divisas solicitados.
-# Se exige que los once estén abiertos y reconocidos por IQ Option.
-OTC_REQUIRED_PAIRS = 11
+# Universo operativo: los nueve pares OTC de divisas confirmados por el
+# catálogo TURBO en Railway. Se exige que los nueve estén abiertos y reconocidos.
+# No se agregan sustitutos ni se reduce la validación individual de cada activo.
+OTC_REQUIRED_PAIRS = 9
 PARES_PREFERIDOS = [
-    "USDINR-OTC", "USDMXN-OTC", "USDZAR-OTC",
-    "USDSGD-OTC", "USDJPY-OTC", "USDTHB-OTC",
-    "USDBOB-OTC", "USDBRL-OTC", "USDCOP-OTC",
-    "USDDOP-OTC", "USDIDR-OTC",
+    "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
+    "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
+    "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
 ]
 OTC_CURRENCY_CODES = {
     "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
