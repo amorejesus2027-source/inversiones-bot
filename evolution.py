@@ -15,7 +15,7 @@ DEFAULTS = {
     "support_min_touches": 2, "support_tolerance_factor": 0.40,
     "support_recent_bars": 5, "pair_policy": "all_open",
     "allowed_hours_utc": list(range(24)), "max_trades_per_minute": 1,
-    "expiration_minutes": 1,
+    "expiration_minutes": 5,
 }
 BOUNDS = {
     "min_force_pct": (0.0, 95.0), "min_directional_candles": (2, 5),
@@ -23,7 +23,7 @@ BOUNDS = {
     "max_opposite_wick_ratio": (0.35, 0.85), "min_last_body_ratio": (0.05, 0.55),
     "support_min_touches": (2, 5), "support_tolerance_factor": (0.20, 0.80),
     "support_recent_bars": (2, 8), "max_trades_per_minute": (1, 1),
-    "expiration_minutes": (1, 1),
+    "expiration_minutes": (5, 5),
 }
 
 
