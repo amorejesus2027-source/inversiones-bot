@@ -78,15 +78,14 @@ ANALYSIS_START = 0  # El análisis M5 comienza al abrir el minuto; no se inicia 
 ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M5.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo: nueve pares OTC de divisas más algodón OTC cuando esté abierto.
+# Universo operativo: nueve pares OTC de divisas.
 # Todos deben estar reconocidos por el catálogo dinámico de IQ Option.
-OTC_REQUIRED_PAIRS = 10
-# Prioridad de divisas y commodity OTC solicitado.
+OTC_REQUIRED_PAIRS = 9
+# Prioridad de los nueve pares OTC de divisas.
 PARES_PREFERIDOS = [
     "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
     "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
     "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
-    "COTTON-OTC",
 ]
 OTC_CURRENCY_CODES = {
     "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
@@ -98,7 +97,7 @@ OTC_CURRENCY_CODES = {
     "UYU", "PYG", "ISK", "HUF", "CZK", "RON", "BGN", "RSD",
     "GEL", "KZT", "UZS", "LKR",
 }
-MAX_PARES = OTC_REQUIRED_PAIRS  # Nueve divisas OTC más COTTON-OTC; nunca activos normales.
+MAX_PARES = OTC_REQUIRED_PAIRS  # Nueve pares OTC de divisas; nunca activos normales.
 MAX_TRADES_PER_PERIOD = 10  # Hasta diez órdenes durante una apertura M5, sujetas a confirmación.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
