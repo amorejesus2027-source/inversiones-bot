@@ -71,7 +71,7 @@ if _env_amount is not None:
 EXPIRATION = 1
 TIMEFRAME = 60
 ENTRY_START = 0
-# Ventana corta de apertura M1: permite completar el barrido de nueve pares
+# Ventana corta de apertura M1: permite completar el barrido de diez activos
 # y recibir el primer tick vivo sin perseguir entradas a mitad de vela.
 ENTRY_END = 5
 ANALYSIS_START = 0  # El análisis M1 comienza al abrir el minuto; no se inicia tarde.
@@ -177,7 +177,7 @@ CANDLE_CALL_GENERATION = 0
 IQ_RECONNECT_RUNNING = False
 
 # Streaming M1: historial sembrado una vez y velas cerradas leídas desde el socket,
-# para que el ciclo crítico no descargue nueve historiales en serie.
+# para que el ciclo crítico no descargue diez historiales en serie.
 CANDLE_STREAM_ENABLED = os.getenv("CANDLE_STREAM_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 CANDLE_STREAM_MAXDICT = 120
 CANDLE_STREAM_LOCK = threading.RLock()
@@ -1403,7 +1403,7 @@ def connect():
             else:
                 logging.warning(
                     "CATALOGO_ACTIVES_REFRESH_NO_DISPONIBLE | iqoptionapi no expone "
-                    "update_ACTIVES_OPCODE; la selección seguirá validando los nueve pares con ACTIVES."
+                    "update_ACTIVES_OPCODE; la selección seguirá validando los diez activos con ACTIVES."
                 )
 
             iq = candidate
@@ -2172,7 +2172,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Selecciona nueve pares OTC TURBO abiertos y reconocidos por iqoptionapi."""
+    """Selecciona diez activos OTC TURBO abiertos y reconocidos por iqoptionapi."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -2385,7 +2385,7 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Protección local: ledger verificable y máximo nueve operaciones en el lote M1."""
+    """Protección local: ledger verificable y máximo diez operaciones en el lote M1."""
     if local_conn is None:
         return False, "El ledger SQLite del Worker no está disponible."
     if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60:
@@ -2705,7 +2705,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
 
 def run():
-    """Analiza exclusivamente nueve pares OTC M1 con reloj sincronizado."""
+    """Analiza exclusivamente diez activos OTC M1 con reloj sincronizado."""
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
@@ -2741,7 +2741,7 @@ def run():
         OTC_REQUIRED_PAIRS, MAX_TRADES_PER_MINUTE, TRADING_ENABLED, EXPIRATION
     )
     tg("🤖 BOT IQ OPTION M1 INICIADO\nCuenta: PRACTICE\nMercado: SOLO OTC TURBO\n"
-       "Universo: nueve OTC abiertos y compatibles; si no se confirman los nueve, no se opera.\n"
+       "Universo: diez OTC abiertos y compatibles; si no se confirman los diez, no se opera.\n"
        "Memoria: cada vela cerrada y su secuencia siguiente. Aprendizaje/evolución: solo observación.\n"
        f"Trading habilitado: {TRADING_ENABLED}.\n"
        f"Expiración: {EXPIRATION} minuto(s).")
@@ -3051,7 +3051,7 @@ def run():
                     "STREAM" if stream_mode_this_cycle else "GET_CANDLES"
                 )
 
-                # El universo solo queda habilitado si los nueve pares entregaron
+                # El universo solo queda habilitado si los diez activos entregaron
                 # al menos 50 velas M1 válidas en este mismo ciclo.
                 if analyzed != len(ordered_pairs) or len(ordered_pairs) != OTC_REQUIRED_PAIRS:
                     logging.error(
