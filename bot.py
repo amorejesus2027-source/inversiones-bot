@@ -1537,9 +1537,6 @@ def start_candle_streams(pairs):
     api_id = id(iq)
     if CANDLE_STREAM_API_ID == api_id and CANDLE_STREAM_MODE:
         return True
-    if CANDLE_STREAM_ATTEMPTED_API_ID == api_id:
-        return False
-    CANDLE_STREAM_ATTEMPTED_API_ID = api_id
     required = list(pairs or [])
     if len(required) != OTC_REQUIRED_PAIRS:
         logging.warning(
@@ -1547,6 +1544,11 @@ def start_candle_streams(pairs):
             len(required), OTC_REQUIRED_PAIRS
         )
         return False
+    if CANDLE_STREAM_ATTEMPTED_API_ID == api_id:
+        return False
+    # Marcar intento solo después de validar el universo. Si el sembrado falla,
+    # liberar el intento para que el siguiente ciclo pueda recuperar el stream.
+    CANDLE_STREAM_ATTEMPTED_API_ID = api_id
     if not all(callable(getattr(iq, name, None)) for name in (
         "start_candles_stream", "get_realtime_candles", "stop_candles_stream"
     )):
@@ -1558,9 +1560,10 @@ def start_candle_streams(pairs):
         history = get_df(pair, int(time.time()))
         if history is None or len(history) < 50:
             logging.warning(
-                "CANDLE_STREAM_SEED_FAILED | par=%s | velas=%s | mínimo=50",
+                "CANDLE_STREAM_SEED_FAILED | par=%s | velas=%s | mínimo=50 | retry=true",
                 pair, 0 if history is None else len(history)
             )
+            CANDLE_STREAM_ATTEMPTED_API_ID = None
             return False
         seeded[pair] = history.tail(CANDLE_STREAM_MAXDICT).copy()
 
@@ -1576,6 +1579,7 @@ def start_candle_streams(pairs):
                 iq.stop_candles_stream(pair, TIMEFRAME)
             except Exception:
                 pass
+        CANDLE_STREAM_ATTEMPTED_API_ID = None
         return False
 
     with CANDLE_STREAM_LOCK:
