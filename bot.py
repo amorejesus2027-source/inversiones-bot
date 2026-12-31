@@ -2630,32 +2630,27 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La señal solo llega aquí tras detectar debilidad y una reversión M5 cerrada.
-    # La confirmación decisiva se toma de nuevo con precios vivos de la vela actual
-    # en live_entry_intrabar_confirmation(), justo antes de iq.buy().
+    # La señal solo llega aquí tras confirmar continuidad M5; no se permite reversión.
+    # La confirmación decisiva se vuelve a tomar con precios vivos antes de iq.buy().
     intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
     if (
-        features.get("weakness_detected") is not True
-        or features.get("reversal_confirmed") is not True
+        features.get("continuity_confirmed") is not True
+        or features.get("trend_confirmed") is not True
         or intrabar_metrics.get("required") is not True
         or intrabar_metrics.get("direction_confirmed") is not True
         or intrabar_metrics.get("confirmation_status") != "confirmed"
     ):
         logging.warning(
-            "BLOQUEO_FINAL_REVERSIÓN_INTRABAR | par=%s | dirección=%s | debilidad=%s | reversión=%s | intrabar=%s",
-            par, str(direccion).upper(), features.get("weakness_detected"),
-            features.get("reversal_confirmed"),
+            "BLOQUEO_FINAL_CONTINUIDAD_INTRABAR | par=%s | dirección=%s | tendencia=%s | continuidad=%s | intrabar=%s",
+            par, str(direccion).upper(), features.get("trend_confirmed"),
+            features.get("continuity_confirmed"),
             json.dumps(intrabar_metrics, ensure_ascii=False, default=str, separators=(",", ":"))
         )
         return False
     logging.info(
-        "ENTRY_INTRABAR_REQUIRED_CONFIRMED | par=%s | muestras=%s | cambio_neto_pct=%s",
-        par, intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
-    )
-    logging.info(
-        "ENTRY_WEAKNESS_REVERSAL | par=%s | dirección=%s | debilidad=%.1f | presión_previa=%s | validada=true",
-        par, str(direccion).upper(), float(features.get("weakness_score", 0.0) or 0.0),
-        features.get("prior_pressure_direction", "N/D")
+        "ENTRY_CONTINUITY_CONFIRMED | par=%s | dirección=%s | score=%.1f | muestras=%s | cambio_neto_pct=%s",
+        par, str(direccion).upper(), float(features.get("continuity_score", 0.0) or 0.0),
+        intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
     )
 
     # Evita perseguir una señal de la vela cerrada si la vela nueva abre
@@ -2964,9 +2959,9 @@ def run():
                                 "candles": diag.get("candle_observations") or [],
                                 "intrabar": intrabar_observation,
                                 "analysis": {
-                                    "weakness_detected": diag.get("weakness_detected", False),
-                                    "weakness_score": diag.get("weakness_score"),
-                                    "reversal_confirmed": diag.get("reversal_confirmed", False),
+                                    "trend_confirmed": diag.get("trend_confirmed", False),
+                                    "continuity_confirmed": diag.get("continuity_confirmed", False),
+                                    "continuity_score": diag.get("continuity_score"),
                                     "candidate_direction": diag.get("candidate_direction"),
                                     "score": diag.get("score"),
                                     "reasons": diag.get("reasons", []),
