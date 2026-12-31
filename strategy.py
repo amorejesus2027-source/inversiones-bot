@@ -86,33 +86,47 @@ def _rsi_series(values, period=14):
     return output
 
 
-def _find_divergences(candles, rsi_values, lookback=40):
-    """Compara los dos pivotes confirmados más recientes de precio y RSI."""
+def _cci_series(candles, period=20):
+    """CCI(20) con precio típico y desviación media."""
+    typical = [(c["high"] + c["low"] + c["close"]) / 3.0 for c in candles]
+    output = [None] * len(typical)
+    for index in range(period - 1, len(typical)):
+        window = typical[index - period + 1:index + 1]
+        mean = sum(window) / period
+        deviation = sum(abs(value - mean) for value in window) / period
+        output[index] = (typical[index] - mean) / (0.015 * deviation) if deviation > 0 else 0.0
+    return output
+
+
+def _find_cci_divergences(candles, cci_values, lookback=40):
+    """Detecta divergencia y convergencia comparando pivotes de precio y CCI20."""
     start = max(1, len(candles) - lookback)
-    end = len(candles) - 1  # el pivote necesita una vela posterior para confirmarse
+    end = len(candles) - 1
     highs, lows = [], []
     for index in range(start, end):
-        if rsi_values[index] is None:
+        if cci_values[index] is None:
             continue
         prev_c, cur_c, next_c = candles[index - 1], candles[index], candles[index + 1]
         if cur_c["high"] > prev_c["high"] and cur_c["high"] >= next_c["high"]:
-            highs.append((index, cur_c["high"], rsi_values[index]))
+            highs.append((index, cur_c["high"], cci_values[index]))
         if cur_c["low"] < prev_c["low"] and cur_c["low"] <= next_c["low"]:
-            lows.append((index, cur_c["low"], rsi_values[index]))
-
-    bearish = False
-    bullish = False
+            lows.append((index, cur_c["low"], cci_values[index]))
+    bearish_divergence = bullish_divergence = False
+    bearish_convergence = bullish_convergence = False
     if len(highs) >= 2:
         old, new = highs[-2], highs[-1]
-        bearish = new[1] > old[1] and new[2] < old[2]
+        bearish_divergence = new[1] > old[1] and new[2] < old[2]
+        bearish_convergence = new[1] < old[1] and new[2] < old[2]
     if len(lows) >= 2:
         old, new = lows[-2], lows[-1]
-        bullish = new[1] < old[1] and new[2] > old[2]
+        bullish_divergence = new[1] < old[1] and new[2] > old[2]
+        bullish_convergence = new[1] > old[1] and new[2] > old[2]
     return {
-        "bearish_divergence": bool(bearish),
-        "bullish_divergence": bool(bullish),
-        "high_pivots": len(highs),
-        "low_pivots": len(lows),
+        "bearish_divergence": bool(bearish_divergence),
+        "bullish_divergence": bool(bullish_divergence),
+        "bearish_convergence": bool(bearish_convergence),
+        "bullish_convergence": bool(bullish_convergence),
+        "indicator": "CCI20", "high_pivots": len(highs), "low_pivots": len(lows),
     }
 
 def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecutive_losses=4):
@@ -136,7 +150,7 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 def _analyze(df, config=None, intrabar_observation=None):
     result = {
         "signal": None, "reasons": [], "candidates": [],
-        "strategy_mode": "ESTRUCTURA_VELAS_EMA100_RSI14",
+        "strategy_mode": "VELAS_EMA100_RSI14_CCI20",
         "strategy": "ESTRUCTURA_VELAS_EMA100_RSI14",
         "weakness_confirmed": False, "reversal_confirmed": False,
         "trend_confirmed": False, "continuity_confirmed": False,
@@ -165,8 +179,9 @@ def _analyze(df, config=None, intrabar_observation=None):
         return result
 
     # Exige una mecha de rechazo estrictamente superior al 76% del rango total.
-    rsi_values = _rsi_series(closes, 14)
-    divergences = _find_divergences(candles, rsi_values, lookback=40)
+    cci_values = _cci_series(candles, 20)
+    cci20 = cci_values[-1]
+    divergences = _find_cci_divergences(candles, cci_values, lookback=40)
     bullish_structure = bool(
         last["direction"] > 0
         and last["lower_ratio"] > 0.76
@@ -181,7 +196,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     )
 
     result.update({
-        "ema100": round(ema100, 8), "rsi14": round(rsi14, 2),
+        "ema100": round(ema100, 8), "rsi14": round(rsi14, 2), "cci20": round(cci20, 2) if cci20 is not None else None,
         "last_candle": {
             "open": last["open"], "high": last["high"], "low": last["low"],
             "close": last["close"], "body": round(last["body"], 8),
@@ -203,26 +218,26 @@ def _analyze(df, config=None, intrabar_observation=None):
         if rsi14 <= 70.0 or not divergences["bearish_divergence"]:
             result["reasons"].append(
                 f"CALL bloqueada: requiere RSI14 > 70 y divergencia bajista; "
-                f"RSI14={rsi14:.2f}, divergencia={divergences['bearish_divergence']}."
+                f"RSI14={rsi14:.2f}, divergencia CCI20 bajista={divergences['bearish_divergence']}."
             )
             result["rsi_guard_blocked"] = True
             return result
         reason = (
             f"Estructura alcista con mecha inferior >76%; cierre sobre EMA100; "
-            f"RSI14={rsi14:.2f} y divergencia bajista confirmada."
+            f"RSI14={rsi14:.2f} y divergencia bajista CCI20 confirmada."
         )
     elif bearish_structure and last["close"] < ema100:
         direction = "put"
         if rsi14 >= 30.0 or not divergences["bullish_divergence"]:
             result["reasons"].append(
                 f"PUT bloqueada: requiere RSI14 < 30 y divergencia alcista; "
-                f"RSI14={rsi14:.2f}, divergencia={divergences['bullish_divergence']}."
+                f"RSI14={rsi14:.2f}, divergencia CCI20 alcista={divergences['bullish_divergence']}."
             )
             result["rsi_guard_blocked"] = True
             return result
         reason = (
             f"Estructura bajista con mecha superior >76%; cierre bajo EMA100; "
-            f"RSI14={rsi14:.2f} y divergencia alcista confirmada."
+            f"RSI14={rsi14:.2f} y divergencia alcista CCI20 confirmada."
         )
     else:
         if bullish_structure and last["close"] <= ema100:
@@ -259,9 +274,9 @@ def _analyze(df, config=None, intrabar_observation=None):
             "lower_wick_ratio": last["lower_ratio"], "upper_wick_ratio": last["upper_ratio"],
             "bearish_divergence": divergences["bearish_divergence"],
             "bullish_divergence": divergences["bullish_divergence"],
-            "ema100": ema100, "rsi14": rsi14,
+            "ema100": ema100, "rsi14": rsi14, "cci20": cci20,
         },
-        "market_report": {"ema_100": ema100, "rsi_14": rsi14},
+        "market_report": {"ema_100": ema100, "rsi_14": rsi14, "cci_20": cci20, "cci_divergences": divergences},
     })
     return result
 
