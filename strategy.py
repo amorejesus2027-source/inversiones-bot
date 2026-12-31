@@ -1,8 +1,8 @@
-"""Estrategia M2 de presión, debilidad y reversión confirmada.
+"""Estrategia M2 de debilidad y reversión confirmada, sin filtro de presión de velas.
 
-Busca agotamiento de una presión de cuatro o cinco velas y exige una vela de
-giro más confirmación intravela en la dirección contraria. La puntuación es
-heurística, no una probabilidad de ganar.
+Identifica pérdida de impulso por contracción de cuerpos y/o rechazo por mecha,
+y exige una vela de giro más confirmación intravela en la nueva dirección.
+La puntuación es heurística, no una probabilidad de ganar.
 """
 from statistics import median
 
@@ -36,13 +36,12 @@ def _candle(row):
     }
 
 
-def _candidate(direction, score, reason, pressure_count, weakness_score):
+def _candidate(direction, score, reason, weakness_score):
     return {
-        "logic": "PRESION_DEBILIDAD_REVERSIÓN",
+        "logic": "DEBILIDAD_REVERSIÓN",
         "direction": direction,
         "score": round(max(0.0, min(100.0, score)), 1),
         "reason": reason,
-        "pressure_candles": pressure_count,
         "weakness_score": round(weakness_score, 1),
     }
 
@@ -73,14 +72,13 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 
 
 def _analyze(df, config=None, intrabar_observation=None):
-    """Detecta presión de cinco velas, agotamiento y reversión en M2."""
+    """Detecta debilitamiento reciente y giro M2 sin contar velas de presión."""
     config = config or {}
     result = {
         "signal": None, "reasons": [], "candidates": [],
-        "strategy_mode": "PRESION_DEBILIDAD_REVERSIÓN",
-        "pressure_confirmed": False, "weakness_confirmed": False,
-        "reversal_confirmed": False, "trend_confirmed": False,
-        "continuity_confirmed": False,
+        "strategy_mode": "DEBILIDAD_REVERSIÓN",
+        "weakness_confirmed": False, "reversal_confirmed": False,
+        "trend_confirmed": False, "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
         "intrabar_confirmed": False,
         "intrabar_metrics": {"required": True, "direction_confirmed": False, "confirmation_status": "awaiting_sample"},
@@ -124,70 +122,72 @@ def _analyze(df, config=None, intrabar_observation=None):
         result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
         return result
 
-    pressure = candles[-6:-1]
+    context = candles[-7:-1]
     last = candles[-1]
-    if len(pressure) != 5:
-        result["reasons"].append("No hay cinco velas cerradas para medir presión.")
+    net = context[-1]["close"] - context[0]["open"]
+    context_direction = 1 if net > 0 else (-1 if net < 0 else 0)
+    if not context_direction:
+        result["reasons"].append("Movimiento previo demasiado neutro para determinar un posible agotamiento.")
         return result
 
-    bullish = sum(item["direction"] > 0 for item in pressure)
-    bearish = sum(item["direction"] < 0 for item in pressure)
-    pressure_direction = 1 if bullish >= 4 else (-1 if bearish >= 4 else 0)
-    pressure_count = max(bullish, bearish)
-    result.update({
-        "bullish_pressure_candles": bullish,
-        "bearish_pressure_candles": bearish,
-        "pressure_candles": pressure_count,
-        "pressure_window": 5,
-    })
-    if not pressure_direction:
-        result["reasons"].append(
-            f"Presión insuficiente: solo {pressure_count}/5 velas en una misma dirección; se requieren 4 o 5."
-        )
-        return result
+    bodies = [item["body"] for item in context if item["body"] > 0]
+    typical_body = median(bodies) if bodies else 0.0
+    recent_bodies = [item["body"] for item in context[-3:]]
+    recent_shrink = (
+        len(recent_bodies) == 3
+        and recent_bodies[-1] < recent_bodies[0]
+        and recent_bodies[-1] < typical_body * 0.90
+    )
+    prior_rejection = (
+        context[-1]["upper_ratio"] >= 0.35 if context_direction > 0
+        else context[-1]["lower_ratio"] >= 0.35
+    )
+    last_body_ratio = context[-1]["body"] / max(typical_body, 1e-12)
+    weakness = bool(last_body_ratio <= 0.82 or prior_rejection or recent_shrink)
 
-    reversal_direction = -pressure_direction
+    reversal_direction = -context_direction
     direction = "call" if reversal_direction > 0 else "put"
-    pressure_bodies = [item["body"] for item in pressure if item["direction"] == pressure_direction and item["body"] > 0]
-    typical_body = median(pressure_bodies) if pressure_bodies else 0.0
-    body_ratio = last["body"] / max(typical_body, 1e-12)
     rejection_wick = last["lower_ratio"] if reversal_direction > 0 else last["upper_ratio"]
     close_location = (last["close"] - last["low"]) / max(last["range"], 1e-12)
-    reversal_close_ok = (
+    reversal_candle = (
         last["direction"] == reversal_direction
         and (close_location >= 0.55 if reversal_direction > 0 else close_location <= 0.45)
     )
-    weakening = body_ratio <= 0.80 or rejection_wick >= 0.30
-    weakness_score = min(100.0, (max(0.0, 1.0 - min(body_ratio, 1.5)) * 55.0) + rejection_wick * 45.0)
+    weakness_score = min(
+        100.0,
+        max(0.0, 1.0 - min(last_body_ratio, 1.5)) * 50.0
+        + (35.0 if prior_rejection else 0.0)
+        + (25.0 if recent_shrink else 0.0)
+        + rejection_wick * 25.0,
+    )
     result.update({
-        "pressure_direction": "ALCISTA" if pressure_direction > 0 else "BAJISTA",
+        "prior_move_direction": "ALCISTA" if context_direction > 0 else "BAJISTA",
         "candidate_direction": direction,
-        "pressure_confirmed": True,
-        "weakness_confirmed": bool(weakening),
-        "reversal_candle_confirmed": bool(reversal_close_ok),
-        "pressure_body_median": round(typical_body, 8),
-        "last_body_to_pressure_ratio": round(body_ratio, 3),
+        "weakness_confirmed": weakness,
+        "reversal_candle_confirmed": bool(reversal_candle),
+        "prior_body_ratio": round(last_body_ratio, 3),
+        "prior_rejection": bool(prior_rejection),
+        "recent_body_shrink": bool(recent_shrink),
         "rejection_wick_ratio": round(rejection_wick, 3),
         "last_close_location": round(close_location, 3),
         "weakness_score": round(weakness_score, 1),
         "entry_structure": {
-            "pressure_direction": "ALCISTA" if pressure_direction > 0 else "BAJISTA",
-            "pressure_candles": pressure_count,
-            "pressure_window": 5,
-            "last_body_to_pressure_ratio": round(body_ratio, 3),
-            "rejection_wick_ratio": round(rejection_wick, 3),
+            "prior_move_direction": "ALCISTA" if context_direction > 0 else "BAJISTA",
+            "weakness_body_ratio": round(last_body_ratio, 3),
+            "prior_rejection": bool(prior_rejection),
+            "recent_body_shrink": bool(recent_shrink),
             "reversal_direction": direction,
             "reversal_close_location": round(close_location, 3),
         },
     })
-    if not weakening:
-        result["reasons"].append("Hay presión, pero todavía no se detecta debilidad suficiente.")
+    if not weakness:
+        result["reasons"].append("Todavía no se detecta pérdida de fuerza ni rechazo suficiente.")
         return result
-    if not reversal_close_ok:
-        result["reasons"].append("Hay señales de agotamiento, pero la última vela no confirma el giro.")
+    if not reversal_candle:
+        result["reasons"].append("Se detecta debilidad, pero la última vela aún no confirma el giro.")
         return result
 
-    base_score = min(100.0, 35.0 + pressure_count * 5.0 + weakness_score * 0.20 + last["body_ratio"] * 20.0)
+    base_score = min(100.0, 45.0 + weakness_score * 0.35 + last["body_ratio"] * 20.0)
     intrabar = intrabar_observation if isinstance(intrabar_observation, dict) else {}
     def metric(name, default=0.0):
         try:
@@ -242,32 +242,31 @@ def _analyze(df, config=None, intrabar_observation=None):
         )
         result["intrabar_guard_blocked"] = True
         result["intrabar_guard_reason"] = reason
-        result["candidates"] = [_candidate(direction, base_score, reason, pressure_count, weakness_score)]
+        result["candidates"] = [_candidate(direction, base_score, reason, weakness_score)]
         result["reasons"].append(reason)
         return result
 
     reason = (
         f"Reversión {('alcista' if reversal_direction > 0 else 'bajista')} confirmada: "
-        f"presión {pressure_count}/5, debilidad detectada y recorrido intravela validado "
+        f"debilidad detectada por pérdida de fuerza/rechazo y recorrido intravela validado "
         f"con {samples} muestras."
     )
     score = min(100.0, base_score + min(15.0, path_efficiency * 20.0))
-    result["candidates"] = [_candidate(direction, score, reason, pressure_count, weakness_score)]
+    result["candidates"] = [_candidate(direction, score, reason, weakness_score)]
     result.update({
-        "pressure_confirmed": True,
         "weakness_confirmed": True,
         "reversal_confirmed": True,
         "trend_confirmed": True,
         "continuity_confirmed": True,
         "intrabar_confirmed": True,
         "candidate_direction": direction,
-        "candidate_logic": "PRESION_DEBILIDAD_REVERSIÓN",
-        "selected_logic": "PRESION_DEBILIDAD_REVERSIÓN",
-        "strategy": "PRESION_DEBILIDAD_REVERSIÓN",
+        "candidate_logic": "DEBILIDAD_REVERSIÓN",
+        "selected_logic": "DEBILIDAD_REVERSIÓN",
+        "strategy": "DEBILIDAD_REVERSIÓN",
         "score": round(score, 1),
         "force_pct": round(score, 1),
         "confidence": round(score, 1),
-        "signal": (direction, round(score, 1), "PRESION_DEBILIDAD_REVERSIÓN"),
+        "signal": (direction, round(score, 1), "DEBILIDAD_REVERSIÓN"),
         "reasons": [reason],
     })
     return result
