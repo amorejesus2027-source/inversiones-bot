@@ -30,6 +30,7 @@ def _candle(row):
     return {
         "open": opening, "high": high, "low": low, "close": close,
         "range": candle_range, "body": body,
+        "upper_wick": upper, "lower_wick": lower,
         "body_ratio": body / candle_range if candle_range else 0.0,
         "upper_ratio": upper / candle_range if candle_range else 0.0,
         "lower_ratio": lower / candle_range if candle_range else 0.0,
@@ -111,6 +112,7 @@ def _analyze(df, config=None, intrabar_observation=None):
             "open": item["open"], "high": item["high"], "low": item["low"],
             "close": item["close"], "volume": volume,
             "range": item["range"], "body": item["body"],
+            "upper_wick": item["upper_wick"], "lower_wick": item["lower_wick"],
             "body_ratio": round(item["body_ratio"], 6),
             "upper_ratio": round(item["upper_ratio"], 6),
             "lower_ratio": round(item["lower_ratio"], 6),
