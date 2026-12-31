@@ -1,4 +1,4 @@
-"""Memoria cronologica de velas M1 y de la vela que sigue a cada una.
+"""Memoria cronologica de velas M5 y de la vela que sigue a cada una.
 
 Cada fila conserva OHLCV y caracteristicas derivadas. Cuando llega una vela
 posterior, se enlaza como next_* de la vela anterior. No usa datos futuros
@@ -82,7 +82,7 @@ def record_candle_sequence(conn, pair, df) -> int:
             rng=max(0.0,h-lo); body=abs(c-o)
             upper=max(0.0,h-max(o,c)); lower=max(0.0,min(o,c)-lo)
             direction="CALL" if c>o else ("PUT" if c<o else "DOJI")
-            rows.append((str(pair),epoch,int(epoch+60),o,h,lo,c,_num(raw,"volume",default=0.0),body,rng,upper,lower,(body/rng*100 if rng else 0.0),direction,
+            rows.append((str(pair),epoch,int(epoch+300),o,h,lo,c,_num(raw,"volume",default=0.0),body,rng,upper,lower,(body/rng*100 if rng else 0.0),direction,
                          previous["direction"] if previous else None,previous["body_pct"] if previous else None,previous["range"] if previous else None))
             previous={"direction":direction,"body_pct":(body/rng*100 if rng else 0.0),"range":rng}
         except (TypeError,ValueError,OverflowError):
