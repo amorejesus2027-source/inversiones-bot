@@ -38,6 +38,42 @@ def _candle(row):
 
 
 
+
+def _bollinger_reversal_metrics(candles, period=20, deviations=2.0):
+    """Bandas de Bollinger y rechazo confirmado en un extremo."""
+    period = max(10, min(50, int(period)))
+    deviations = max(1.0, min(3.5, float(deviations)))
+    result = {
+        "required": True, "period": period, "deviations": deviations,
+        "middle": None, "upper": None, "lower": None,
+        "upper_touch": False, "lower_touch": False,
+        "upper_rejection": False, "lower_rejection": False,
+        "confirmed": False, "status": "insufficient_history",
+    }
+    if len(candles) < period:
+        return result
+    closes = [float(item["close"]) for item in candles[-period:]]
+    middle = sum(closes) / period
+    variance = sum((value - middle) ** 2 for value in closes) / period
+    sigma = variance ** 0.5
+    upper = middle + deviations * sigma
+    lower = middle - deviations * sigma
+    last = candles[-1]
+    upper_touch = last["high"] >= upper
+    lower_touch = last["low"] <= lower
+    # El precio debe volver a cerrar dentro de la banda: evita perseguir rupturas.
+    upper_rejection = bool(upper_touch and last["close"] < upper)
+    lower_rejection = bool(lower_touch and last["close"] > lower)
+    result.update({
+        "middle": round(middle, 8), "upper": round(upper, 8),
+        "lower": round(lower, 8), "band_width": round(upper - lower, 8),
+        "upper_touch": bool(upper_touch), "lower_touch": bool(lower_touch),
+        "upper_rejection": upper_rejection, "lower_rejection": lower_rejection,
+        "status": "calculated",
+    })
+    return result
+
+
 def _wilder_average(values, period):
     """Promedio suavizado de Wilder, conservando None hasta completar el periodo."""
     output = [None] * len(values)
@@ -262,6 +298,12 @@ def _analyze(df, config=None, intrabar_observation=None):
     if csi_metrics.get("activity_ratio") is not None:
         csi_metrics["status"] = "confirmed" if csi_metrics["confirmed"] else "activity_too_low"
     result["csi_metrics"] = csi_metrics
+    bollinger_period = int(config.get("bollinger_period", 20))
+    bollinger_deviations = float(config.get("bollinger_deviations", 2.0))
+    bollinger_metrics = _bollinger_reversal_metrics(
+        candles, period=bollinger_period, deviations=bollinger_deviations
+    )
+    result["bollinger_metrics"] = bollinger_metrics
     if any(item["range"] <= 0 for item in candles[-10:]):
         result["reasons"].append("OHLC incompleto o rango cero en las velas recientes.")
         return result
@@ -310,6 +352,16 @@ def _analyze(df, config=None, intrabar_observation=None):
         last["direction"] == reversal_direction
         and (close_location >= 0.55 if reversal_direction > 0 else close_location <= 0.45)
     )
+    # PUT solo tras rechazo de banda superior + giro bajista; CALL solo tras
+    # rechazo de banda inferior + giro alcista. La vela debe cerrar de vuelta
+    # dentro de Bollinger y confirmar el cambio frente al movimiento previo.
+    bollinger_reversal = bool(
+        (direction == "put" and context_direction > 0 and bollinger_metrics.get("upper_rejection"))
+        or (direction == "call" and context_direction < 0 and bollinger_metrics.get("lower_rejection"))
+    )
+    bollinger_metrics["trend_change_confirmed"] = bool(reversal_candle and bollinger_reversal)
+    bollinger_metrics["confirmed"] = bool(bollinger_metrics["trend_change_confirmed"])
+    bollinger_metrics["entry_direction"] = direction
     weakness_score = min(
         100.0,
         max(0.0, 1.0 - min(last_body_ratio, 1.5)) * 50.0
@@ -349,6 +401,13 @@ def _analyze(df, config=None, intrabar_observation=None):
         return result
     if not reversal_candle:
         result["reasons"].append("Se detecta debilidad, pero la última vela aún no confirma el giro.")
+        return result
+    if not bollinger_reversal:
+        result["bollinger_guard_blocked"] = True
+        result["reasons"].append(
+            "Bollinger bloquea la entrada: se exige rechazo de banda superior para PUT "
+            "o banda inferior para CALL, acompañado de cambio de tendencia confirmado."
+        )
         return result
 
     base_score = min(100.0, 45.0 + weakness_score * 0.35 + last["body_ratio"] * 20.0)
@@ -415,7 +474,8 @@ def _analyze(df, config=None, intrabar_observation=None):
         f"Reversión {('alcista' if reversal_direction > 0 else 'bajista')} confirmada: "
         f"debilidad detectada por pérdida de fuerza/rechazo y recorrido intravela validado "
         f"con {samples} muestras; CSI relativo={csi_metrics.get('activity_ratio')} "
-        f"(ADXR={csi_metrics.get('adxr')}, ATR%={csi_metrics.get('atr_pct')})."
+        f"(ADXR={csi_metrics.get('adxr')}, ATR%={csi_metrics.get('atr_pct')}); "
+        f"Bollinger={bollinger_metrics.get('status')} con rechazo confirmado."
     )
     score = min(100.0, max(0.0, base_score + min(15.0, path_efficiency * 20.0) + csi_adjustment))
     result["candidates"] = [_candidate(direction, score, reason, weakness_score)]
