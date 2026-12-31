@@ -274,6 +274,8 @@ def _analyze(df, config=None, intrabar_observation=None):
             "lower_wick_ratio": last["lower_ratio"], "upper_wick_ratio": last["upper_ratio"],
             "bearish_divergence": divergences["bearish_divergence"],
             "bullish_divergence": divergences["bullish_divergence"],
+            "cci_bearish_divergence": divergences["bearish_divergence"],
+            "cci_bullish_divergence": divergences["bullish_divergence"],
             "ema100": ema100, "rsi14": rsi14, "cci20": cci20,
         },
         "market_report": {"ema_100": ema100, "rsi_14": rsi14, "cci_20": cci20, "cci_divergences": divergences},
