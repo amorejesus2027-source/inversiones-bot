@@ -2553,12 +2553,25 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
     # La señal solo llega aquí tras detectar debilidad y una reversión M1 cerrada.
     # La confirmación decisiva se toma de nuevo con precios vivos de la vela actual
     # en live_entry_intrabar_confirmation(), justo antes de iq.buy().
-    if features.get("weakness_detected") is not True or features.get("reversal_confirmed") is not True:
+    intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
+    if (
+        features.get("weakness_detected") is not True
+        or features.get("reversal_confirmed") is not True
+        or intrabar_metrics.get("required") is not True
+        or intrabar_metrics.get("direction_confirmed") is not True
+        or intrabar_metrics.get("confirmation_status") != "confirmed"
+    ):
         logging.warning(
-            "BLOQUEO_FINAL_REVERSIÓN | par=%s | dirección=%s | debilidad=%s | reversión=%s",
-            par, str(direccion).upper(), features.get("weakness_detected"), features.get("reversal_confirmed")
+            "BLOQUEO_FINAL_REVERSIÓN_INTRABAR | par=%s | dirección=%s | debilidad=%s | reversión=%s | intrabar=%s",
+            par, str(direccion).upper(), features.get("weakness_detected"),
+            features.get("reversal_confirmed"),
+            json.dumps(intrabar_metrics, ensure_ascii=False, default=str, separators=(",", ":"))
         )
         return False
+    logging.info(
+        "ENTRY_INTRABAR_REQUIRED_CONFIRMED | par=%s | muestras=%s | cambio_neto_pct=%s",
+        par, intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
+    )
     logging.info(
         "ENTRY_WEAKNESS_REVERSAL | par=%s | dirección=%s | debilidad=%.1f | presión_previa=%s | validada=true",
         par, str(direccion).upper(), float(features.get("weakness_score", 0.0) or 0.0),
