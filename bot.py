@@ -397,12 +397,20 @@ def save_m5_telemetry(pair, candle_from, diagnostic):
     candles = diagnostic.get("candle_observations") or []
     intrabar = diagnostic.get("intrabar_observation") or {}
     analysis = {
-        "weakness_detected": diagnostic.get("weakness_detected", False),
-        "weakness_score": diagnostic.get("weakness_score"),
-        "reversal_confirmed": diagnostic.get("reversal_confirmed", False),
+        "strategy_mode": diagnostic.get("strategy_mode", "CONTINUIDAD_TENDENCIA"),
+        "trend_direction": diagnostic.get("trend_direction"),
+        "trend_confirmed": diagnostic.get("trend_confirmed", False),
+        "continuity_confirmed": diagnostic.get("continuity_confirmed", False),
         "candidate_direction": diagnostic.get("candidate_direction"),
         "score": diagnostic.get("score"),
+        "continuity_score": diagnostic.get("continuity_score"),
+        "aligned_candles": diagnostic.get("aligned_candles"),
+        "context_candles": diagnostic.get("context_candles"),
+        "trend_efficiency": diagnostic.get("trend_efficiency"),
+        "last_force_pct": diagnostic.get("last_force_pct"),
+        "entry_structure": diagnostic.get("entry_structure", {}),
         "reasons": diagnostic.get("reasons", []),
+        "intrabar_observation": intrabar,
         "intrabar_metrics": diagnostic.get("intrabar_metrics", {}),
     }
     try:
@@ -2959,11 +2967,18 @@ def run():
                                 "candles": diag.get("candle_observations") or [],
                                 "intrabar": intrabar_observation,
                                 "analysis": {
+                                    "strategy_mode": diag.get("strategy_mode", "CONTINUIDAD_TENDENCIA"),
+                                    "trend_direction": diag.get("trend_direction"),
                                     "trend_confirmed": diag.get("trend_confirmed", False),
                                     "continuity_confirmed": diag.get("continuity_confirmed", False),
                                     "continuity_score": diag.get("continuity_score"),
                                     "candidate_direction": diag.get("candidate_direction"),
                                     "score": diag.get("score"),
+                                    "aligned_candles": diag.get("aligned_candles"),
+                                    "context_candles": diag.get("context_candles"),
+                                    "trend_efficiency": diag.get("trend_efficiency"),
+                                    "last_force_pct": diag.get("last_force_pct"),
+                                    "entry_structure": diag.get("entry_structure", {}),
                                     "reasons": diag.get("reasons", []),
                                     "intrabar_metrics": diag.get("intrabar_metrics", {}),
                                 },
@@ -2971,6 +2986,12 @@ def run():
                             logging.info(
                                 "M5_CANDLE_TELEMETRY | %s",
                                 json.dumps(telemetry, ensure_ascii=False, separators=(",", ":"), default=str)
+                            )
+                            logging.info(
+                                "M5_CONTINUITY_STRUCTURE | par=%s | vela=%s | estructura=%s",
+                                pair, candle_from,
+                                json.dumps(diag.get("entry_structure", {}), ensure_ascii=False,
+                                           separators=(",", ":"), default=str)
                             )
                         logging.info(
                             "INTRABAR_CONTEXT | par=%s | vela=%s | estado=%s | muestras=%s | "
