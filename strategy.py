@@ -190,7 +190,10 @@ def _analyze(df, config=None, intrabar_observation=None):
     # Sin muestras suficientes, o si el movimiento neto intravela contradice
     # la reversión OHLC, la señal no puede convertirse en una orden.
     intrabar = intrabar_observation if isinstance(intrabar_observation, dict) else {}
-    intrabar_samples = int(intrabar.get("samples", 0) or 0)
+    try:
+        intrabar_samples = int(intrabar.get("samples", 0) or 0)
+    except (TypeError, ValueError):
+        intrabar_samples = 0
     intrabar_status = str(intrabar.get("status", "unavailable")).lower()
     try:
         intrabar_net_pct = float(intrabar.get("net_change_pct"))
