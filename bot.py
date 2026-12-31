@@ -78,14 +78,14 @@ ANALYSIS_START = 0  # El análisis M5 comienza al abrir el minuto; no se inicia 
 ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M5.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo: nueve pares OTC de divisas.
-# Todos deben estar reconocidos por el catálogo dinámico de IQ Option.
-OTC_REQUIRED_PAIRS = 9
-# Prioridad de los nueve pares OTC de divisas.
+# Universo operativo: once pares OTC de divisas solicitados.
+# Se exige que los once estén abiertos y reconocidos por IQ Option.
+OTC_REQUIRED_PAIRS = 11
 PARES_PREFERIDOS = [
-    "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
-    "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
-    "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
+    "USDINR-OTC", "USDMXN-OTC", "USDZAR-OTC",
+    "USDSGD-OTC", "USDJPY-OTC", "USDTHB-OTC",
+    "USDBOB-OTC", "USDBRL-OTC", "USDCOP-OTC",
+    "USDDOP-OTC", "USDIDR-OTC",
 ]
 OTC_CURRENCY_CODES = {
     "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
@@ -97,7 +97,7 @@ OTC_CURRENCY_CODES = {
     "UYU", "PYG", "ISK", "HUF", "CZK", "RON", "BGN", "RSD",
     "GEL", "KZT", "UZS", "LKR",
 }
-MAX_PARES = OTC_REQUIRED_PAIRS  # Nueve pares OTC de divisas; nunca activos normales.
+MAX_PARES = OTC_REQUIRED_PAIRS  # Once pares OTC solicitados; nunca activos normales.
 MAX_TRADES_PER_PERIOD = 10  # Hasta diez órdenes durante una apertura M5, sujetas a confirmación.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
@@ -2290,7 +2290,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Selecciona diez activos OTC TURBO abiertos y reconocidos por iqoptionapi."""
+    """Selecciona exclusivamente los once pares OTC solicitados, abiertos y compatibles."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -2318,9 +2318,8 @@ def get_all_available_pairs():
     }
     # Solo se admiten pares OTC de divisas; commodities y criptomonedas quedan excluidos.
     eligible_otc = currency_otc
-    preferred_open = [pair for pair in PARES_PREFERIDOS if pair in eligible_otc]
-    additional_open = sorted(eligible_otc.difference(preferred_open))
-    compatible = preferred_open + additional_open
+    # No sustituir pares solicitados por otros instrumentos OTC.
+    compatible = [pair for pair in PARES_PREFERIDOS if pair in eligible_otc]
     unsupported = sorted(opened_otc.difference(supported))
     non_currency = sorted(compatible_api.difference(eligible_otc))
     logging.info(
