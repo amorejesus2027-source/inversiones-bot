@@ -2642,28 +2642,27 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La estrategia exige presión previa, debilidad y reversión intravela confirmada.
-    # Se conserva una segunda validación con precios vivos antes de iq.buy().
+    # La entrada exige debilidad del movimiento y giro intravela confirmado;
+    # no utiliza conteo ni filtro de presión de velas.
     intrabar_metrics = features.get("intrabar_metrics") if isinstance(features.get("intrabar_metrics"), dict) else {}
     if (
-        features.get("pressure_confirmed") is not True
-        or features.get("weakness_confirmed") is not True
+        features.get("weakness_confirmed") is not True
         or features.get("reversal_confirmed") is not True
         or intrabar_metrics.get("required") is not True
         or intrabar_metrics.get("direction_confirmed") is not True
         or intrabar_metrics.get("confirmation_status") != "confirmed"
     ):
         logging.warning(
-            "BLOQUEO_FINAL_REVERSIÓN_INTRABAR | par=%s | dirección=%s | presión=%s | debilidad=%s | reversión=%s | intrabar=%s",
-            par, str(direccion).upper(), features.get("pressure_confirmed"),
-            features.get("weakness_confirmed"), features.get("reversal_confirmed"),
+            "BLOQUEO_FINAL_DEBILIDAD_REVERSIÓN_INTRABAR | par=%s | dirección=%s | debilidad=%s | reversión=%s | intrabar=%s",
+            par, str(direccion).upper(), features.get("weakness_confirmed"),
+            features.get("reversal_confirmed"),
             json.dumps(intrabar_metrics, ensure_ascii=False, default=str, separators=(",", ":"))
         )
         return False
     logging.info(
-        "ENTRY_REVERSAL_CONFIRMED | par=%s | dirección=%s | score=%.1f | presión=%s/5 | muestras=%s | cambio_neto_pct=%s",
+        "ENTRY_WEAKNESS_REVERSAL_CONFIRMED | par=%s | dirección=%s | score=%.1f | debilidad=%s | muestras=%s | cambio_neto_pct=%s",
         par, str(direccion).upper(), float(features.get("score", 0.0) or 0.0),
-        features.get("pressure_candles", 0),
+        features.get("weakness_score", 0.0),
         intrabar_metrics.get("samples"), intrabar_metrics.get("net_change_pct")
     )
 
