@@ -149,40 +149,25 @@ def _analyze(df, config=None, intrabar_observation=None):
         and body_strength >= max(0.25, min(0.75, float(config.get("continuation_body_min_ratio", 0.32))))
         and (close_location >= 0.65 if trend_direction > 0 else close_location <= 0.35)
     )
-    # Continuidad ponderada: mide alineación, presión real de cuerpos,
-    # ubicación del cierre y eficiencia del desplazamiento. Evita que una
-    # vela aislada o una secuencia de cuerpos pequeños infle el puntaje.
-    directional_body = sum(
-        item["body"] * item["direction"] for item in context
-    )
-    total_body = sum(item["body"] for item in context)
-    directional_pressure = (
-        max(0.0, min(1.0, directional_body * trend_direction / max(total_body, 1e-12)))
-        if total_body > 0 else 0.0
-    )
+    # Continuidad ponderada sin filtro de presión direccional.
+    # La validación usa alineación, cuerpo de la última vela, cierre y eficiencia.
     directional_close = close_location if trend_direction > 0 else 1.0 - close_location
     continuity_score = (
-        min(1.0, alignment / 0.875) * 30.0
-        + directional_pressure * 25.0
-        + min(1.0, body_strength / 0.60) * 20.0
-        + directional_close * 15.0
-        + min(1.0, efficiency / 0.55) * 10.0
+        min(1.0, alignment / 0.875) * 35.0
+        + min(1.0, body_strength / 0.60) * 25.0
+        + directional_close * 20.0
+        + min(1.0, efficiency / 0.55) * 20.0
     )
     minimum_score = max(45.0, min(85.0, float(config.get("continuity_min_score", 60.0))))
-    minimum_pressure = max(0.10, min(0.60, float(config.get("continuity_min_directional_pressure", 0.20))))
-    pressure_confirmed = directional_pressure >= minimum_pressure
     direction = "call" if trend_direction > 0 else "put"
     result.update({
         "trend_direction": "ALCISTA" if trend_direction > 0 else "BAJISTA",
-        "prior_pressure_direction": "ALCISTA" if trend_direction > 0 else "BAJISTA",
         "aligned_candles": aligned_count,
         "context_candles": len(context),
         "trend_efficiency": round(efficiency, 3),
-        "directional_body_pressure": round(directional_pressure, 3),
-        "minimum_directional_pressure": round(minimum_pressure, 3),
         "continuity_score": round(continuity_score, 1),
-        "trend_confirmed": bool(alignment >= 0.625 and pressure_confirmed),
-        "continuity_confirmed": bool(continuation_candle and pressure_confirmed and continuity_score >= minimum_score),
+        "trend_confirmed": bool(alignment >= 0.625),
+        "continuity_confirmed": bool(continuation_candle and continuity_score >= minimum_score),
         "last_force_pct": round(body_strength * 100, 1),
         "bullish_count": sum(item["direction"] > 0 for item in candles[-10:]),
         "bearish_count": sum(item["direction"] < 0 for item in candles[-10:]),
@@ -198,14 +183,6 @@ def _analyze(df, config=None, intrabar_observation=None):
             "minimum_directional_pressure": round(minimum_pressure, 3),
         },
     })
-    if not pressure_confirmed:
-        result["reasons"].append(
-            f"Presión direccional insuficiente: {directional_pressure:.3f}; mínimo {minimum_pressure:.3f}."
-        )
-        result["candidate_direction"] = direction
-        result["candidate_logic"] = "CONTINUIDAD_TENDENCIA"
-        result["candidates"] = [_candidate(direction, continuity_score, result["reasons"][-1], continuity_score)]
-        return result
     if not continuation_candle:
         result["reasons"].append("La última vela cerrada no confirma continuidad del impulso dominante.")
         return result
