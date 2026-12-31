@@ -95,7 +95,7 @@ OTC_CURRENCY_CODES = {
     "GEL", "KZT", "UZS", "LKR",
 }
 MAX_PARES = OTC_REQUIRED_PAIRS  # Once pares OTC solicitados; nunca activos normales.
-MAX_TRADES_PER_PERIOD = 10  # Hasta diez órdenes durante una apertura M2, sujetas a confirmación.
+MAX_TRADES_PER_PERIOD = 30  # Ejecutar todas las candidatas válidas del universo OTC (máximo 30).
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
@@ -2501,10 +2501,7 @@ def risk_guard():
     if BATCH_EXECUTION_ACTIVE:
         if pending >= MAX_TRADES_PER_PERIOD:
             return False, f"Límite simultáneo alcanzado ({pending}/{MAX_TRADES_PER_PERIOD})."
-        now = time.time()
-        if int(now // TIMEFRAME) != BATCH_EXECUTION_PERIOD or not (ENTRY_START <= now % TIMEFRAME < ENTRY_END):
-            return False, "La ventana estricta de apertura M2 ya venció."
-        return True, "Ledger verificado; lote M2 disponible."
+        return True, "Ledger verificado; lote M2 disponible sin límite horario."
     if pending > 0:
         return False, f"Ya existe una operación pendiente en Worker ({pending})."
     last_order = _local_last_order_at()
@@ -2519,11 +2516,6 @@ def live_entry_open_confirmation(pair, direction, now=None):
     now = time.time() if now is None else float(now)
     candle_from = int(now // TIMEFRAME) * TIMEFRAME
     second = now - candle_from
-    if not (ENTRY_START <= second < ENTRY_END):
-        return False, {
-            "status": "outside_early_entry_window",
-            "second_from_candle_open": round(second, 3),
-        }
 
     if iq is None or not callable(getattr(iq, "get_realtime_candles", None)):
         return False, {"status": "realtime_candle_api_unavailable"}
@@ -2633,12 +2625,6 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
     entry_epoch = time.time()
     entry_second = round(entry_epoch % TIMEFRAME, 3)
-    if not (ENTRY_START <= entry_second < ENTRY_END):
-        logging.warning(
-            "BLOQUEO_VENTANA_ENTRADA | par=%s | segundo=%.3f | ventana=%.3f-<%.3f",
-            par, entry_second, ENTRY_START, ENTRY_END
-        )
-        return False
     features["entry_timing"] = {
         "timeframe": "M2",
         "attempt_epoch": round(entry_epoch, 3),
@@ -2648,8 +2634,8 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         "open_price": opening_details.get("open_price"),
         "price_at_validation": opening_details.get("price_at_validation"),
         "open_drift_pct": opening_details.get("open_drift_pct"),
-        "within_configured_open_window": bool(ENTRY_START <= entry_second < ENTRY_END),
-        "note": "La orden se valida con una sola cotización temprana; el precio final depende de la ejecución del broker.",
+        "within_configured_open_window": None,
+        "note": "Sin límite horario de entrada; se conserva validación de cotización y desplazamiento del precio.",
     }
     logging.info(
         "ENTRY_STRUCTURE_EXECUTION | par=%s | direccion=%s | segundo_apertura=%.3f | "
@@ -3124,13 +3110,16 @@ def run():
                 # Ordenar por puntuación y probar hasta tres candidatas. Una señal
                 # que falle la confirmación final no debe descartar automáticamente
                 # las demás señales válidas del mismo ciclo M2.
-                if candidates_to_trade and int(time.time()) // TIMEFRAME == current_period:
+                if candidates_to_trade:
                     ranked_candidates = sorted(
                         candidates_to_trade, key=lambda item: item["score"], reverse=True
                     )
-                    max_candidate_attempts = min(3, len(ranked_candidates))
-                    accepted = False
-                    for candidate_rank, best in enumerate(ranked_candidates[:max_candidate_attempts], start=1):
+                    max_candidate_attempts = len(ranked_candidates)
+                    accepted_count = 0
+                    global BATCH_EXECUTION_ACTIVE, BATCH_EXECUTION_PERIOD
+                    BATCH_EXECUTION_ACTIVE = True
+                    BATCH_EXECUTION_PERIOD = current_period
+                    for candidate_rank, best in enumerate(ranked_candidates, start=1):
                         pair = best["pair"]
                         key = best["key"]
                         direction = best["direction"]
@@ -3142,48 +3131,39 @@ def run():
                         )
                         # El catálogo de pares abiertos se validó en este ciclo.
                         opened_now = set(PARES)
-                        if int(time.time()) // TIMEFRAME != current_period:
-                            logging.warning("SEÑALES M2 VENCIDAS | se detiene la selección de candidatas.")
-                            break
-                        if not (ENTRY_START <= (time.time() % TIMEFRAME) < ENTRY_END):
-                            logging.warning(
-                                "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
-                                "ventana_permitida=%.3f-<%.3f | par=%s",
-                                time.time() % TIMEFRAME, ENTRY_START, ENTRY_END, pair
-                            )
-                            break
                         if pair not in opened_now:
                             logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado_o_cerrado=%s", pair)
                             continue
-                        pending_count = count_pending_trades()
-                        if pending_count is None or pending_count > 0:
-                            logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
-                            break
                         if not claim_signal_once(key):
                             logging.warning("Señal duplicada o no reservada: %s", key)
                             continue
 
                         SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
                         trades_this_minute += 1
-                        accepted = ejecutar(
+                        order_accepted = ejecutar(
                             pair, direction, best["signal_direction"], force, strategy_name,
                             entry_reference_price=float(best["df"].iloc[-1]["close"]),
                             features=best.get("diag") or {}
                         )
                         SEÑAL = None
-                        if accepted:
+                        if order_accepted:
+                            accepted_count += 1
                             ULTIMA_VELA = current_period
                             logging.info(
-                                "ORDEN_ACEPTADA_CANDIDATA_M2 | rango=%s | par=%s | score=%.1f",
-                                candidate_rank, pair, force
+                                "ORDEN_ACEPTADA_CANDIDATA_M2 | rango=%s | par=%s | score=%.1f | total_aceptadas=%s",
+                                candidate_rank, pair, force, accepted_count
                             )
-                            break
-                        logging.warning(
-                            "CANDIDATA_M2_NO_ACEPTADA | rango=%s | par=%s | se_evalua_siguiente=%s",
-                            candidate_rank, pair, candidate_rank < max_candidate_attempts
-                        )
+                        else:
+                            logging.warning(
+                                "CANDIDATA_M2_NO_ACEPTADA | rango=%s | par=%s | se_evalua_siguiente=%s",
+                                candidate_rank, pair, candidate_rank < max_candidate_attempts
+                            )
+                    BATCH_EXECUTION_ACTIVE = False
+                    BATCH_EXECUTION_PERIOD = None
+                    logging.info("LOTE_CANDIDATAS_COMPLETADO | candidatas=%s | órdenes_aceptadas=%s",
+                                 len(ranked_candidates), accepted_count)
                 elif candidates_to_trade:
-                    logging.warning("Candidatas M2 vencidas antes de completar el análisis; no se ejecuta ninguna.")
+                    logging.warning("Candidatas M2 no ejecutadas por estado del lote.")
 
                 logging.info(
                     "CICLO M2 FINALIZADO | analizados=%s | señales=%s | "
