@@ -71,11 +71,12 @@ if _env_amount is not None:
 EXPIRATION = 5
 TIMEFRAME = 300
 ENTRY_START = 0
-# Ventana corta de apertura M5: permite completar el barrido de diez activos
-# y recibir el primer tick vivo sin perseguir entradas a mitad de vela.
-ENTRY_END = 5
-ANALYSIS_START = 0  # El análisis M5 comienza al abrir el minuto; no se inicia tarde.
-ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M5.
+# Ventana operativa ampliada dentro de la misma vela M5. El barrido de pares
+# puede tardar más que cinco segundos; la confirmación viva se exige justo antes
+# de comprar y la señal nunca puede pasar al siguiente periodo M5.
+ENTRY_END = 240
+ANALYSIS_START = 0  # Analizar desde la apertura del periodo M5.
+ENTRY_DEADLINE = 240  # Límite absoluto: no ejecutar en el siguiente periodo.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
 # Universo dinámico: hasta 30 pares OTC Forex abiertos en Binary/Turbo.
@@ -3167,8 +3168,8 @@ def run():
                     "STREAM" if stream_mode_this_cycle else "GET_CANDLES"
                 )
 
-                # El universo solo queda habilitado si los diez activos entregaron
-                # al menos 50 velas M5 válidas en este mismo ciclo.
+                # El universo solo queda habilitado si todos los pares seleccionados
+                # entregaron al menos 50 velas M5 válidas en este mismo ciclo.
                 if analyzed != len(ordered_pairs):
                     logging.error(
                         "OTC_PREFLIGHT_INCOMPLETO | requeridos=%s | pares_seleccionados=%s | "
