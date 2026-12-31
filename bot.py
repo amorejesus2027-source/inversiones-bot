@@ -78,15 +78,10 @@ ANALYSIS_START = 0  # El análisis M5 comienza al abrir el minuto; no se inicia 
 ENTRY_DEADLINE = 5  # El intento debe ocurrir dentro de los primeros cinco segundos M5.
 # No se aplica pausa automática por pérdidas consecutivas ni temporizador de cooldown.
 
-# Universo operativo: los nueve pares OTC de divisas confirmados por el
-# catálogo TURBO en Railway. Se exige que los nueve estén abiertos y reconocidos.
-# No se agregan sustitutos ni se reduce la validación individual de cada activo.
-OTC_REQUIRED_PAIRS = 9
-PARES_PREFERIDOS = [
-    "USDZAR-OTC", "USDSGD-OTC", "USDHKD-OTC",
-    "USDINR-OTC", "USDTRY-OTC", "USDARS-OTC",
-    "USDBDT-OTC", "USDBRL-OTC", "USDCOP-OTC",
-]
+# Universo dinámico: hasta 30 pares OTC Forex abiertos en Binary/Turbo.
+# Sin lista fija de nombres; se utilizan todos los disponibles hasta el máximo.
+OTC_REQUIRED_PAIRS = 30
+PARES_PREFERIDOS = []  # Compatibilidad; no interviene en la selección.
 OTC_CURRENCY_CODES = {
     "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "NZD", "CAD",
     "SGD", "HKD", "INR", "ZAR", "TRY", "BRL", "MXN", "PLN",
@@ -1659,10 +1654,9 @@ def start_candle_streams(pairs):
     if CANDLE_STREAM_API_ID == api_id and CANDLE_STREAM_MODE:
         return True
     required = list(pairs or [])
-    if len(required) != OTC_REQUIRED_PAIRS:
+    if not required:
         logging.warning(
-            "CANDLE_STREAM_DISABLED | pares=%s | requeridos=%s",
-            len(required), OTC_REQUIRED_PAIRS
+            "CANDLE_STREAM_DISABLED | no_hay_pares_disponibles"
         )
         return False
     if CANDLE_STREAM_ATTEMPTED_API_ID == api_id:
@@ -1708,10 +1702,10 @@ def start_candle_streams(pairs):
         CANDLE_STREAM_HISTORY = seeded
         CANDLE_STREAM_ACTIVE = set(started)
         CANDLE_STREAM_API_ID = api_id
-        CANDLE_STREAM_MODE = len(started) == OTC_REQUIRED_PAIRS
+        CANDLE_STREAM_MODE = len(started) == len(required)
     logging.info(
         "CANDLE_STREAM_READY | activos=%s/%s | timeframe=%ss | buffer=%s | modo=%s",
-        len(started), OTC_REQUIRED_PAIRS, TIMEFRAME, CANDLE_STREAM_MAXDICT,
+        len(started), len(required), TIMEFRAME, CANDLE_STREAM_MAXDICT,
         CANDLE_STREAM_MODE
     )
     return CANDLE_STREAM_MODE
@@ -2290,7 +2284,7 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Selecciona exclusivamente los once pares OTC solicitados, abiertos y compatibles."""
+    """Selecciona hasta 30 pares OTC Forex abiertos y compatibles, sin lista fija."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
@@ -2318,32 +2312,13 @@ def get_all_available_pairs():
     }
     # Solo se admiten pares OTC de divisas; commodities y criptomonedas quedan excluidos.
     eligible_otc = currency_otc
-    # No sustituir pares solicitados por otros instrumentos OTC.
-    compatible = [pair for pair in PARES_PREFERIDOS if pair in eligible_otc]
-    unsupported = sorted(opened_otc.difference(supported))
-    non_currency = sorted(compatible_api.difference(eligible_otc))
-    logging.info(
-        "UNIVERSO OTC DIVISAS | OTC_abiertos=%s | compatibles_api=%s | "
-        "pares_divisas=%s | no_reconocidos=%s | no_admitidos=%s",
-        len(opened_otc), len(compatible_api), len(currency_otc),
-        len(unsupported), len(non_currency)
-    )
-    if unsupported:
-        logging.info("OTC abiertos aún no reconocidos por iqoptionapi: %s", unsupported[:20])
-    if non_currency:
-        logging.info("OTC no admitidos excluidos del universo: %s", non_currency[:20])
-
-    # Fail closed: no analizar/operar con una cesta parcial ni sustituir por cripto/commodities.
-    if len(compatible) < OTC_REQUIRED_PAIRS:
+    # Selección dinámica: todos los pares elegibles hasta el máximo de 30.
+    compatible = sorted(eligible_otc)[:OTC_REQUIRED_PAIRS]
+    if not compatible:
         PARES = []
-        logging.error(
-            "OTC_ACTIVOS_INSUFICIENTES | requeridos=%s | disponibles=%s | "
-            "trading_bloqueado=true | símbolos=%s",
-            OTC_REQUIRED_PAIRS, len(compatible), compatible
-        )
+        logging.warning("OTC_FOREX_SIN_DISPONIBILIDAD | no hay pares Binary/Turbo abiertos.")
         return []
-
-    pares_seleccionados = compatible[:OTC_REQUIRED_PAIRS]
+    pares_seleccionados = compatible
     PARES = pares_seleccionados
     logging.info(
         "UNIVERSO OTC CONFIRMADO | requeridos=%s | seleccionados=%s | activos=%s",
@@ -2818,7 +2793,7 @@ def run():
     # apertura reutiliza un catálogo caliente y no espera la consulta de activos.
     logging.info("PRECALENTAMIENTO_UNIVERSO_OTC | inicio=true")
     warm_pairs = get_all_available_pairs()
-    if len(warm_pairs) == OTC_REQUIRED_PAIRS:
+    if warm_pairs:
         logging.info(
             "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s | pares=%s",
             len(warm_pairs), warm_pairs
@@ -2828,7 +2803,7 @@ def run():
             "PRECALENTAMIENTO_UNIVERSO_OTC | confirmado=%s/%s | se reintentará en el ciclo M5",
             len(warm_pairs), OTC_REQUIRED_PAIRS
         )
-    stream_ready = start_candle_streams(warm_pairs) if len(warm_pairs) == OTC_REQUIRED_PAIRS else False
+    stream_ready = start_candle_streams(warm_pairs) if warm_pairs else False
     logging.info("CANDLE_STREAM_PREWARM | activo=%s", stream_ready)
 
     threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
@@ -3178,7 +3153,7 @@ def run():
 
                 # El universo solo queda habilitado si los diez activos entregaron
                 # al menos 50 velas M5 válidas en este mismo ciclo.
-                if analyzed != len(ordered_pairs) or len(ordered_pairs) != OTC_REQUIRED_PAIRS:
+                if analyzed != len(ordered_pairs):
                     logging.error(
                         "OTC_PREFLIGHT_INCOMPLETO | requeridos=%s | pares_seleccionados=%s | "
                         "pares_con_velas_validas=%s | trading_bloqueado=true",
