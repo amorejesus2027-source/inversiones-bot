@@ -3168,50 +3168,67 @@ def run():
                     )
                     candidates_to_trade.clear()
 
-                # Se comparan todas las señales del universo antes de elegir una sola.
+                # Ordenar por puntuación y probar hasta tres candidatas. Una señal
+                # que falle la confirmación final no debe descartar automáticamente
+                # las demás señales válidas del mismo ciclo M2.
                 if candidates_to_trade and int(time.time()) // TIMEFRAME == current_period:
-                    best = max(candidates_to_trade, key=lambda item: item["score"])
-                    pair = best["pair"]
-                    key = best["key"]
-                    direction = best["direction"]
-                    force = best["score"]
-                    strategy_name = best["strategy"]
-                    logging.info(
-                        "MEJOR_OPORTUNIDAD_M2 | candidatas=%s | seleccionada=%s | %s | score=%.1f",
-                        len(candidates_to_trade), pair, direction.upper(), force
+                    ranked_candidates = sorted(
+                        candidates_to_trade, key=lambda item: item["score"], reverse=True
                     )
-                    # PARES se validó con el catálogo de este mismo ciclo;
-                    # no volver a consultar IQ Option justo antes de la ventana M2.
-                    opened_now = set(PARES)
-                    pending_count = count_pending_trades()
-                    if pair not in set(PARES):
-                        logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado=%s", pair)
-                    elif int(time.time()) // TIMEFRAME != current_period:
-                        logging.warning("SEÑAL VENCIDA | no se ejecuta en un minuto posterior.")
-                    elif not (ENTRY_START <= (time.time() % TIMEFRAME) < ENTRY_END):
-                        logging.warning(
-                            "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
-                            "ventana_permitida=%.3f-<%.3f | par=%s | no se envía tarde.",
-                            time.time() % TIMEFRAME, ENTRY_START, ENTRY_END, pair
+                    max_candidate_attempts = min(3, len(ranked_candidates))
+                    accepted = False
+                    for candidate_rank, best in enumerate(ranked_candidates[:max_candidate_attempts], start=1):
+                        pair = best["pair"]
+                        key = best["key"]
+                        direction = best["direction"]
+                        force = best["score"]
+                        strategy_name = best["strategy"]
+                        logging.info(
+                            "OPORTUNIDAD_M2_EVALUADA | rango=%s | candidatas=%s | par=%s | %s | score=%.1f",
+                            candidate_rank, len(candidates_to_trade), pair, direction.upper(), force
                         )
-                    elif opened_now is None or pair not in opened_now:
-                        logging.warning("MEJOR SEÑAL OMITIDA | %s ya no está confirmado abierto en TURBO.", pair)
-                    elif pending_count is None or pending_count > 0:
-                        logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
-                    elif not claim_signal_once(key):
-                        logging.warning("Señal duplicada o no reservada: %s", key)
-                    else:
+                        # El catálogo de pares abiertos se validó en este ciclo.
+                        opened_now = set(PARES)
+                        if int(time.time()) // TIMEFRAME != current_period:
+                            logging.warning("SEÑALES M2 VENCIDAS | se detiene la selección de candidatas.")
+                            break
+                        if not (ENTRY_START <= (time.time() % TIMEFRAME) < ENTRY_END):
+                            logging.warning(
+                                "VENTANA DE ENTRADA PERDIDA | segundo_actual=%.3f | "
+                                "ventana_permitida=%.3f-<%.3f | par=%s",
+                                time.time() % TIMEFRAME, ENTRY_START, ENTRY_END, pair
+                            )
+                            break
+                        if pair not in opened_now:
+                            logging.warning("PAIR_PROFILE_BLOCK | par_no_autorizado_o_cerrado=%s", pair)
+                            continue
+                        pending_count = count_pending_trades()
+                        if pending_count is None or pending_count > 0:
+                            logging.warning("ORDEN BLOQUEADA | operaciones pendientes=%s.", pending_count)
+                            break
+                        if not claim_signal_once(key):
+                            logging.warning("Señal duplicada o no reservada: %s", key)
+                            continue
+
                         SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
-                        ULTIMA_VELA = current_period
-                        trades_this_minute = 1
+                        trades_this_minute += 1
                         accepted = ejecutar(
                             pair, direction, best["signal_direction"], force, strategy_name,
                             entry_reference_price=float(best["df"].iloc[-1]["close"]),
                             features=best.get("diag") or {}
                         )
                         SEÑAL = None
-                        if not accepted:
-                            logging.warning("No se aceptó la orden para la mejor candidata %s.", pair)
+                        if accepted:
+                            ULTIMA_VELA = current_period
+                            logging.info(
+                                "ORDEN_ACEPTADA_CANDIDATA_M2 | rango=%s | par=%s | score=%.1f",
+                                candidate_rank, pair, force
+                            )
+                            break
+                        logging.warning(
+                            "CANDIDATA_M2_NO_ACEPTADA | rango=%s | par=%s | se_evalua_siguiente=%s",
+                            candidate_rank, pair, candidate_rank < max_candidate_attempts
+                        )
                 elif candidates_to_trade:
                     logging.warning("Candidatas M2 vencidas antes de completar el análisis; no se ejecuta ninguna.")
 
