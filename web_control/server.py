@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/worker/heartbeat":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if length < 1 or length > 16384:
+                if length < 1 or length > 262144:
                     self._json(400, {"error": "invalid_payload_size"})
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
