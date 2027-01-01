@@ -2917,14 +2917,14 @@ def run():
                         # más diagnóstico intravela asociado, para exportación y análisis.
                         if os.getenv("CANDLE_TELEMETRY_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}:
                             telemetry = {
-                                "schema": "m5_candle_telemetry_v1",
+                                "schema": "m2_pressure_reversal_telemetry_v2",
                                 "pair": pair,
                                 "candle_from": candle_from,
-                                "received_candles": len(diag.get("candle_observations") or []),
-                                "candles": diag.get("candle_observations") or [],
+                                "received_candles": int(len(df)),
+                                "candles": df.tail(5).to_dict("records"),
                                 "intrabar": intrabar_observation,
                                 "analysis": {
-                                    "strategy_mode": diag.get("strategy_mode", "CONTINUIDAD_TENDENCIA"),
+                                    "strategy_mode": diag.get("strategy_mode", "PRESION_DEBILIDAD_REVERSAL_M2"),
                                     "trend_direction": diag.get("trend_direction"),
                                     "trend_confirmed": diag.get("trend_confirmed", False),
                                     "continuity_confirmed": diag.get("continuity_confirmed", False),
