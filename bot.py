@@ -1376,13 +1376,45 @@ def schedule_daily_stats_check():
 
 
 def heartbeat_worker():
-    """Heartbeat independiente: confirma que el proceso sigue vivo aunque IQ se bloquee."""
+    """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
+    panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
+    panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
+        try:
+            iq_connected = bool(iq is not None and iq.check_connect())
+        except Exception:
+            iq_connected = False
+        if panel_url and panel_token:
+            payload = {
+                "process": "running",
+                "iq_connected": iq_connected,
+                "trading_enabled": bool(TRADING_ENABLED),
+                "account_mode": "PRACTICE",
+                "timeframe_seconds": int(TIMEFRAME),
+                "expiry_minutes": int(EXPIRATION),
+                "pair_count": len(PARES),
+                "pairs": list(PARES)[:30],
+            }
+            try:
+                response = requests.post(
+                    panel_url + "/api/worker/heartbeat",
+                    json=payload,
+                    headers={"Authorization": "Bearer " + panel_token},
+                    timeout=4,
+                )
+                if response.status_code == 200:
+                    logging.info("PANEL_HEARTBEAT | enviado=true | iq_connected=%s", iq_connected)
+                else:
+                    logging.warning("PANEL_HEARTBEAT | rechazado | http=%s", response.status_code)
+            except Exception as exc:
+                logging.warning("PANEL_HEARTBEAT | no disponible | tipo=%s", type(exc).__name__)
+        else:
+            logging.info("PANEL_HEARTBEAT | desactivado | faltan CONTROL_API_URL o CONTROL_API_TOKEN")
         logging.info(
-            "HEARTBEAT | proceso vivo | ciclo M2 independiente | hora_local_epoch=%s",
-            int(time.time())
+            "HEARTBEAT | proceso vivo | iq_connected=%s | hora_local_epoch=%s",
+            iq_connected, int(time.time())
         )
-        time.sleep(30)
+        time.sleep(20)
 
 
 def get_daily_statistics(report_date):
