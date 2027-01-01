@@ -35,6 +35,11 @@ def calculate_csi_components(df, period=14):
         "directional_bias": None,
         "activity_ratio": None,
         "confirmed": False,
+        "proxy_confirmed": False,
+        "signal": "unavailable",
+        "signal_source": "plus_di_vs_minus_di",
+        "classic_available": False,
+        "classic_unavailable_reason": "IQ Option Turbo no proporciona margen inicial, comisiones ni valor monetario del punto de un contrato de futuros.",
         "score_adjustment": 0.0,
         "use": "shadow_observation_only",
     }
@@ -124,6 +129,11 @@ def calculate_csi_components(df, period=14):
         "directional_bias": bias,
         "activity_ratio": round(activity_ratio, 4) if activity_ratio is not None else None,
         "confirmed": False,
+        "proxy_confirmed": True,
+        "signal": bias,
+        "signal_source": "plus_di_vs_minus_di",
+        "classic_available": False,
+        "classic_unavailable_reason": "IQ Option Turbo no proporciona margen inicial, comisiones ni valor monetario del punto de un contrato de futuros.",
         "score_adjustment": 0.0,
         "use": "shadow_observation_only",
     }
