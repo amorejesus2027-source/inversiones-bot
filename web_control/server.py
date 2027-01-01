@@ -8,6 +8,8 @@ import threading
 
 WORKER_STATE = None
 WORKER_LAST_SEEN = 0.0
+PENDING_COMMAND = None
+COMMAND_LOCK = threading.Lock()
 WORKER_LOCK = threading.Lock()
 
 ROOT = Path(__file__).resolve().parent
@@ -63,7 +65,8 @@ class Handler(BaseHTTPRequestHandler):
                 "web_api": "online",
                 "worker_connected": connected,
                 "worker_last_seen_seconds": round(age, 1) if age is not None else None,
-                "control_enabled": False,
+                "control_enabled": True,
+                "pending_command": bool(PENDING_COMMAND),
                 "worker": state if connected else None,
                 "message": (
                     "Worker conectado; estado recibido por canal privado de solo lectura."
@@ -107,14 +110,38 @@ class Handler(BaseHTTPRequestHandler):
                 with WORKER_LOCK:
                     WORKER_STATE = state
                     WORKER_LAST_SEEN = time.time()
-                self._json(200, {"accepted": True})
+                global PENDING_COMMAND
+            with COMMAND_LOCK:
+                command = PENDING_COMMAND
+                PENDING_COMMAND = None
+            self._json(200, {"accepted": True, "command": command})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
             return
-        self._json(503, {
-            "error": "read_only",
-            "message": "El canal está habilitado solo para reportar estado; no acepta comandos de trading."
-        })
+        if self.path == "/api/control":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 1024:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                action = payload.get("action") if isinstance(payload, dict) else None
+                if action not in {"pause", "resume", "trading_on", "trading_off"}:
+                    self._json(400, {"error": "invalid_action"})
+                    return
+                with WORKER_LOCK:
+                    age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                if age is None or age > 90:
+                    self._json(503, {"error": "worker_offline", "message": "Worker sin heartbeat reciente; no se envió el comando."})
+                    return
+                global PENDING_COMMAND
+                with COMMAND_LOCK:
+                    PENDING_COMMAND = {"action": action, "issued_at": int(time.time())}
+                self._json(202, {"accepted": True, "queued": True, "action": action})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json"})
+            return
+        self._json(404, {"error": "not_found"})
 
     def log_message(self, fmt, *args):
         # Avoid logging authorization headers or request bodies.
