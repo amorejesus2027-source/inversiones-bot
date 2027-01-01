@@ -165,6 +165,51 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
             return
+        if self.path == "/api/execute":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 2048:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                pair = str(payload.get("pair", "")).strip().upper()
+                direction = str(payload.get("direction", "")).strip().lower()
+                try:
+                    candle_from = int(payload.get("candle_from", 0))
+                except (TypeError, ValueError):
+                    candle_from = 0
+                if not pair or len(pair) > 20 or direction not in {"call", "put"} or candle_from <= 0:
+                    self._json(400, {"error": "invalid_signal"})
+                    return
+                with WORKER_LOCK:
+                    age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                    state = dict(WORKER_STATE) if WORKER_STATE else {}
+                if age is None or age > 30 or state.get("iq_connected") is not True:
+                    self._json(503, {"error": "worker_offline_or_iq_disconnected"})
+                    return
+                market_data = state.get("market_data") or {}
+                snapshot = market_data.get(pair) or {}
+                analysis = snapshot.get("last_analysis") or {}
+                if (analysis.get("signal_active") is not True
+                        or str(analysis.get("direction", "")).lower() != direction
+                        or int(analysis.get("signal_candle_from") or 0) != candle_from):
+                    self._json(409, {"error": "signal_not_current", "message": "La señal ya no está activa o no coincide con el análisis reciente del Worker."})
+                    return
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending"})
+                        return
+                    PENDING_COMMAND = {"action": "execute_signal", "request": {
+                        "pair": pair, "direction": direction, "candle_from": candle_from
+                    }, "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": "execute_signal", "status": "queued",
+                                           "pair": pair, "direction": direction,
+                                           "candle_from": candle_from, "issued_at": int(time.time())}
+                self._json(202, {"accepted": True, "queued": True,
+                                 "message": "Solicitud enviada al Worker para validación final. La solicitud no equivale a una orden aceptada."})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json"})
+            return
         if self.path == "/api/config":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
