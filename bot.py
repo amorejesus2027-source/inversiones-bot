@@ -3329,11 +3329,12 @@ def run():
                         diag["intrabar_observation"] = intrabar_observation
                         csi_log = diag.get("csi_metrics") or {}
                         logging.info(
-                            "CSI_ANALYSIS | par=%s | estado=%s | CSI_clasico=%s | CSI_proxy=%s | "
+                            "CSI_ANALYSIS | par=%s | estado=%s | CSI_clasico=%s | CSI_proxy=%s | señal=%s | proxy_confirmado=%s | "
                             "ADXR=%s | ATR=%s | ATR_pct=%s | actividad=%s | sesgo_DI=%s | "
                             "confirmado=%s | uso=%s",
                             pair, csi_log.get("status"), csi_log.get("csi_classic"),
-                            csi_log.get("csi_proxy"), csi_log.get("adxr"),
+                            csi_log.get("csi_proxy"), csi_log.get("signal"),
+                            csi_log.get("proxy_confirmed"), csi_log.get("adxr"),
                             csi_log.get("atr"), csi_log.get("atr_pct"),
                             csi_log.get("activity_ratio"), csi_log.get("directional_bias"),
                             csi_log.get("confirmed"), csi_log.get("use")
