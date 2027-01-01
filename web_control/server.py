@@ -3,6 +3,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
 import os
+import time
+import threading
+
+WORKER_STATE = None
+WORKER_LAST_SEEN = 0.0
+WORKER_LOCK = threading.Lock()
 
 ROOT = Path(__file__).resolve().parent
 TOKEN = os.environ.get("CONTROL_API_TOKEN", "")
@@ -37,21 +43,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/api/status", "/api/config"):
             self._json(404, {"error": "not_found"})
             return
-        if self.path == "/api/status":
-            self._json(200, {
-                "web_api": "online",
-                "worker_connected": False,
-                "control_enabled": False,
-                "message": "El panel web está disponible; el Worker de trading aún no está conectado."
-            })
-            return
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/api/status":
+            with WORKER_LOCK:
+                age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                state = dict(WORKER_STATE) if WORKER_STATE else None
+            connected = age is not None and age <= 90
+            self._json(200, {
+                "web_api": "online",
+                "worker_connected": connected,
+                "worker_last_seen_seconds": round(age, 1) if age is not None else None,
+                "control_enabled": False,
+                "worker": state if connected else None,
+                "message": (
+                    "Worker conectado; estado recibido por canal privado de solo lectura."
+                    if connected else
+                    "API web online; esperando el pulso autenticado del Worker."
+                )
+            })
             return
         if self.path == "/api/config":
             self._json(200, {
                 "editable": False,
-                "message": "Configuración en modo lectura hasta implementar un canal autenticado con el Worker.",
+                "message": "Configuración en modo lectura; los comandos operativos siguen deshabilitados.",
                 "worker_config": None
             })
 
@@ -59,9 +75,30 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
+        if self.path == "/api/worker/heartbeat":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 4096:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                allowed = ("process", "iq_connected", "trading_enabled", "account_mode",
+                           "timeframe_seconds", "expiry_minutes", "pair_count", "pairs")
+                state = {key: payload[key] for key in allowed if key in payload}
+                if state.get("process") != "running":
+                    self._json(400, {"error": "invalid_process_state"})
+                    return
+                global WORKER_STATE, WORKER_LAST_SEEN
+                with WORKER_LOCK:
+                    WORKER_STATE = state
+                    WORKER_LAST_SEEN = time.time()
+                self._json(200, {"accepted": True})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json"})
+            return
         self._json(503, {
-            "error": "worker_not_connected",
-            "message": "No se aceptan cambios: el Worker todavía no recibe comandos de este panel."
+            "error": "read_only",
+            "message": "El canal está habilitado solo para reportar estado; no acepta comandos de trading."
         })
 
     def log_message(self, fmt, *args):
