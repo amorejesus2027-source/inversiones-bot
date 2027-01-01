@@ -128,7 +128,17 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(command, dict):
                         action = command.get("action")
                         confirmed = False
-                        if action == "start":
+                        if action == "execute_signal":
+                            LAST_COMMAND_RESULT = {
+                                "action": action, "status": "delivered_to_worker",
+                                "delivered_at": int(time.time()),
+                                "pair": (command.get("request") or {}).get("pair"),
+                                "direction": (command.get("request") or {}).get("direction"),
+                                "candle_from": (command.get("request") or {}).get("candle_from"),
+                            }
+                            PENDING_COMMAND = None
+                            command = None
+                        elif action == "start":
                             confirmed = state.get("trading_enabled") is True and state.get("worker_paused") is False
                         elif action == "stop":
                             confirmed = state.get("trading_enabled") is False and state.get("worker_paused") is True
