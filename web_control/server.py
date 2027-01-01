@@ -83,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
     def do_POST(self):
+        global PENDING_COMMAND
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
@@ -93,9 +94,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(400, {"error": "invalid_payload_size"})
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                allowed = ("process", "iq_connected", "trading_enabled", "account_mode",
-                           "market_mode", "amount", "timeframe_seconds", "expiry_minutes",
-                           "pair_count", "pairs")
+                allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
+                           "account_mode", "market_mode", "amount", "timeframe_seconds",
+                           "expiry_minutes", "pair_count", "pairs")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
@@ -106,15 +107,13 @@ class Handler(BaseHTTPRequestHandler):
                 if "pairs" in state and (not isinstance(state["pairs"], list) or len(state["pairs"]) > 30):
                     self._json(400, {"error": "invalid_pairs"})
                     return
-                global WORKER_STATE, WORKER_LAST_SEEN
                 with WORKER_LOCK:
                     WORKER_STATE = state
                     WORKER_LAST_SEEN = time.time()
-                global PENDING_COMMAND
-            with COMMAND_LOCK:
-                command = PENDING_COMMAND
-                PENDING_COMMAND = None
-            self._json(200, {"accepted": True, "command": command})
+                with COMMAND_LOCK:
+                    command = PENDING_COMMAND
+                    PENDING_COMMAND = None
+                self._json(200, {"accepted": True, "command": command})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
             return
@@ -134,7 +133,6 @@ class Handler(BaseHTTPRequestHandler):
                 if age is None or age > 90:
                     self._json(503, {"error": "worker_offline", "message": "Worker sin heartbeat reciente; no se envió el comando."})
                     return
-                global PENDING_COMMAND
                 with COMMAND_LOCK:
                     PENDING_COMMAND = {"action": action, "issued_at": int(time.time())}
                 self._json(202, {"accepted": True, "queued": True, "action": action})
