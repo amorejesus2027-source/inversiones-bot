@@ -1413,7 +1413,13 @@ def heartbeat_worker():
                         command = panel_reply.get("command") if isinstance(panel_reply, dict) else None
                         if isinstance(command, dict):
                             action = command.get("action")
-                            if action == "pause":
+                            if action == "start":
+                                WORKER_PAUSED = False
+                                TRADING_ENABLED = True
+                            elif action == "stop":
+                                WORKER_PAUSED = True
+                                TRADING_ENABLED = False
+                            elif action == "pause":
                                 WORKER_PAUSED = True
                             elif action == "resume":
                                 WORKER_PAUSED = False
