@@ -94,9 +94,20 @@ def _analyze(df, config=None, intrabar_observation=None):
     up_move = pressure[-1]["close"] - pressure[0]["close"]
     prior_bodies = [c["body"] for c in pressure if c["direction"] != 0]
     avg_pressure_body = sum(prior_bodies) / len(prior_bodies) if prior_bodies else 0.0
+    pressure_reference_bodies = [
+        c["body"] for c in pressure[:-1]
+        if c["direction"] == pressure[-1]["direction"] and c["direction"] != 0
+    ]
+    reference_body = (
+        sum(pressure_reference_bodies) / len(pressure_reference_bodies)
+        if pressure_reference_bodies else avg_pressure_body
+    )
+    pressure_weakening = bool(
+        reference_body > 0 and pressure[-1]["body"] <= reference_body * 0.85
+    )
 
-    # Debilidad: el cuerpo de la vela de giro no necesita una mecha extrema.
-    # Se admite rechazo, recuperación del cierre previo o cuerpo de giro firme.
+    # La debilidad exige evidencia observable: rechazo por mecha o pérdida
+    # de tamaño de la última vela de presión acompañada de recuperación del cierre.
     bullish_rejection = reversal["lower_ratio"] >= 0.20
     bearish_rejection = reversal["upper_ratio"] >= 0.20
     bullish_close_reclaim = reversal["close"] > pressure[-1]["close"]
@@ -105,10 +116,10 @@ def _analyze(df, config=None, intrabar_observation=None):
 
     call_pressure = down_count >= 3 and down_move > 0
     put_pressure = up_count >= 3 and up_move > 0
-    call_weakness = bullish_rejection or bullish_close_reclaim
-    put_weakness = bearish_rejection or bearish_close_reclaim
-    call_confirmed = call_pressure and reversal["direction"] > 0 and call_weakness and (reversal_body_ok or bullish_rejection or bullish_close_reclaim)
-    put_confirmed = put_pressure and reversal["direction"] < 0 and put_weakness and (reversal_body_ok or bearish_rejection or bearish_close_reclaim)
+    call_weakness = bullish_rejection or (pressure_weakening and bullish_close_reclaim)
+    put_weakness = bearish_rejection or (pressure_weakening and bearish_close_reclaim)
+    call_confirmed = call_pressure and reversal["direction"] > 0 and call_weakness and reversal_body_ok
+    put_confirmed = put_pressure and reversal["direction"] < 0 and put_weakness and reversal_body_ok
 
     closes = [c["close"] for c in candles]
     ema100 = _ema(closes[-min(len(closes), 300):], 100)
@@ -134,6 +145,8 @@ def _analyze(df, config=None, intrabar_observation=None):
             "bullish_candles": up_count, "bearish_move": round(down_move, 8),
             "bullish_move": round(up_move, 8),
             "average_pressure_body": round(avg_pressure_body, 8),
+            "pressure_reference_body": round(reference_body, 8),
+            "pressure_weakening": pressure_weakening,
             "reversal_body_ratio": round(last["body_ratio"], 4),
             "bullish_rejection": bullish_rejection,
             "bearish_rejection": bearish_rejection,
@@ -172,7 +185,8 @@ def _analyze(df, config=None, intrabar_observation=None):
     score = min(95.0, 65.0 + pressure_count * 3.0 + min(12.0, rejection * 20.0) + last["body_ratio"] * 8.0)
     reason = (
         f"Reversión {direction.upper()} confirmada: presión previa de {pressure_count}/5 velas, "
-        f"debilidad/rechazo detectado y cierre de giro confirmado. EMA100/CCI20 no son filtros obligatorios."
+        f"debilidad verificada (rechazo o presión perdiendo fuerza), cuerpo de giro confirmado. "
+        f"EMA100/CCI20 son informativos, no filtros obligatorios."
     )
     candidate = {
         "logic": STRATEGY_MODE, "direction": direction,
