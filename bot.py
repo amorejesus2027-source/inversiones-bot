@@ -18,6 +18,7 @@ from iqoptionapi.stable_api import IQ_Option
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_analysis, history_guard_decision
 from csi import calculate_csi_components
+from local_learning import report_condition_learning
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -386,6 +387,14 @@ def init_database():
             """)
             local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_candles_pair_time ON m5_candle_observations(pair, candle_from)")
             local_conn.execute("CREATE INDEX IF NOT EXISTS idx_m5_analysis_time ON m5_analysis_runs(candle_from)")
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS condition_learning_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    settled_samples INTEGER NOT NULL,
+                    report_json TEXT NOT NULL
+                )
+            """)
             local_conn.commit()
         logging.info("LEDGER LOCAL ACTIVO | SQLite=%s | PostgreSQL deshabilitado | servicio=worker", LOCAL_DB_PATH)
         if REDIS_URL:
@@ -1293,6 +1302,14 @@ def settle_pending_trades():
                 int(pair_losses or 0), int(pair_draws or 0),
                 "N/D" if rate is None else f"{float(rate):.2f}", float(pair_profit or 0.0)
             )
+        try:
+            learning_report = report_condition_learning(local_conn, min_samples=5)
+            logging.info(
+                "APRENDIZAJE_CONDICIONES | %s",
+                json.dumps(learning_report, ensure_ascii=False, separators=(",", ":"), default=str)
+            )
+        except Exception:
+            logging.exception("No se pudo generar el informe de aprendizaje por condiciones.")
     except Exception:
         logging.exception("No se pudieron calcular estadísticas del ledger SQLite.")
 
