@@ -147,6 +147,8 @@ TG_MIN_INTERVAL = max(1.1, float(os.getenv("TG_MIN_INTERVAL", "1.2")))
 TG_STOP = threading.Event()
 
 iq = None
+LAST_BROKER_ACK = None
+LAST_MAINTENANCE_RESULT = None
 SEÑAL = None
 ULTIMA_VELA = None
 ULTIMA_VELA_ANALIZADA = None
@@ -417,7 +419,19 @@ def init_database():
                 logging.warning("CONTROL_STATE_RESTORED | paused=%s | trading_enabled=%s", WORKER_PAUSED, TRADING_ENABLED)
             if limit_row:
                 MAX_OPERATIONS = max(0, int(limit_row[0] or 0))
-                OPERATIONS_EXECUTED = max(0, int(limit_row[1] or 0))
+                # Reconcile the counter against broker-accepted rows in the persistent ledger.
+                accepted_count = int(local_conn.execute(
+                    "SELECT COUNT(*) FROM worker_trades WHERE status='accepted'"
+                ).fetchone()[0] or 0)
+                OPERATIONS_EXECUTED = accepted_count
+                if OPERATIONS_EXECUTED != int(limit_row[1] or 0):
+                    local_conn.execute(
+                        "UPDATE worker_operation_limit SET operations_executed=?, updated_at=? WHERE id=1",
+                        (OPERATIONS_EXECUTED, time.time())
+                    )
+                    local_conn.commit()
+                    logging.warning("OPERATION_COUNTER_RECONCILED | persisted=%s | ledger_accepted=%s",
+                                    int(limit_row[1] or 0), OPERATIONS_EXECUTED)
                 logging.warning("OPERATION_LIMIT_RESTORED | limit=%s | executed=%s",
                                 MAX_OPERATIONS or "UNLIMITED", OPERATIONS_EXECUTED)
             local_conn.execute("""
@@ -909,6 +923,34 @@ def save_trade(
     except Exception:
         logging.exception("No se pudo guardar la operación en SQLite local.")
         return False
+
+def clear_operation_history():
+    """Clear only the Worker trade ledger and reset its total counter; never touches IQ Option history."""
+    global MAX_OPERATIONS, OPERATIONS_EXECUTED, WORKER_PAUSED, TRADING_ENABLED
+    if local_conn is None:
+        return {"ok": False, "reason": "ledger_unavailable"}
+    try:
+        pending = _local_pending_count()
+        if pending is None or pending > 0:
+            return {"ok": False, "reason": "open_or_unverified_trades", "pending": pending}
+        with LOCAL_DB_LOCK:
+            local_conn.execute("DELETE FROM worker_trades")
+            local_conn.execute(
+                "UPDATE worker_operation_limit SET max_operations=0, operations_executed=0, updated_at=? WHERE id=1",
+                (time.time(),)
+            )
+            local_conn.commit()
+        MAX_OPERATIONS = 0
+        OPERATIONS_EXECUTED = 0
+        WORKER_PAUSED = True
+        TRADING_ENABLED = False
+        persist_worker_control_state()
+        logging.warning("PANEL_HISTORY_CLEARED | worker_ledger_rows=0 | counter=0 | limit=UNLIMITED | trading=STOPPED")
+        return {"ok": True, "cleared": True, "operations_executed": 0, "max_operations": 0}
+    except Exception:
+        logging.exception("PANEL_HISTORY_CLEAR_FAILED")
+        return {"ok": False, "reason": "database_error"}
+
 
 def get_operation_limit_state():
     global MAX_OPERATIONS, OPERATIONS_EXECUTED
@@ -1727,6 +1769,7 @@ def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
     global TRADING_ENABLED, WORKER_PAUSED, BASE_AMOUNT, EXPIRATION
     global MARKET_MODE, CONFIGURED_PAIRS, MAX_PARES, CANDLE_STREAM_MODE, PANEL_EXECUTION_REQUEST
+    global LAST_MAINTENANCE_RESULT
     panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
     panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
@@ -1747,6 +1790,8 @@ def heartbeat_worker():
                 "expiry_minutes": int(EXPIRATION),
                 "max_operations": int(MAX_OPERATIONS),
                 "operations_executed": int(OPERATIONS_EXECUTED),
+                "maintenance_result": LAST_MAINTENANCE_RESULT,
+                "last_broker_ack": LAST_BROKER_ACK,
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
                 "configured_pairs": list(CONFIGURED_PAIRS)[:30],
@@ -1810,6 +1855,14 @@ def heartbeat_worker():
                                     )
                                 else:
                                     logging.error("PANEL_CONFIG_REJECTED | configuración inválida; se conserva la anterior.")
+                            elif action == "clear_history":
+                                result = clear_operation_history()
+                                LAST_MAINTENANCE_RESULT = {
+                                    "action": "clear_history",
+                                    "status": "confirmed" if result.get("ok") else "rejected",
+                                    "at": int(time.time()),
+                                    **result,
+                                }
                             elif action == "start":
                                 WORKER_PAUSED = False
                                 TRADING_ENABLED = True
@@ -3239,7 +3292,13 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         )
         return False
 
-    if estado:
+    if estado and id_op is not None and str(id_op).strip():
+        global LAST_BROKER_ACK
+        LAST_BROKER_ACK = {
+            "order_id": str(id_op), "pair": str(par),
+            "direction": str(direccion).upper(), "amount": float(BASE_AMOUNT),
+            "accepted_at": int(time.time()), "source": "iq.buy_ack"
+        }
         opened_record = _socket_option_record("socket_option_opened", id_op)
         entry_found = _extract_named_broker_price(
             [opened_record], BROKER_ENTRY_PRICE_FIELDS
@@ -3285,8 +3344,9 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         )
         return True
     else:
-        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
-        rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
+        logging.error("Orden rechazada o sin acuse verificable | %s | %s | estado=%s | id=%s",
+                      direccion.upper(), par, estado, id_op)
+        rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden verificable."
         save_trade(
             None, par, signal_direction, direccion, fuerza, tipo, False,
             reject_reason=rejection_reason,
