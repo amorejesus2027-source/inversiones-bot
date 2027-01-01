@@ -212,3 +212,35 @@ def get_reversal_diagnostics(df, min_force_pct=None, config=None, intrabar_obser
 
 def get_reversal_signal(df, min_force_pct=None, config=None, intrabar_observation=None):
     return get_reversal_analysis(df, min_force_pct, config, intrabar_observation).get("signal")
+
+
+
+def csi_entry_filter(direction, metrics):
+    """Conservative confirmation for the normalized CSI proxy 70–80 zone.
+
+    The proxy is not classical futures CSI. Outside this zone it is informative;
+    inside it, a trade needs aligned DI, ADXR strength and non-extreme activity.
+    """
+    side = str(direction or "").lower()
+    if side not in {"call", "put"} or not isinstance(metrics, dict):
+        return {"allowed": False, "reason": "csi_data_unavailable"}
+    proxy = _num(metrics, "csi_proxy")
+    if not 70.0 <= proxy <= 80.0:
+        return {"allowed": True, "reason": "outside_csi_70_80_observation_band", "band": "other"}
+    bias = str(metrics.get("directional_bias") or "neutral").lower()
+    aligned = (side == "call" and bias == "bullish") or (side == "put" and bias == "bearish")
+    adxr = _num(metrics, "adxr")
+    activity = _num(metrics, "activity_ratio")
+    atr_pct = _num(metrics, "atr_pct")
+    checks = {
+        "di_aligned": aligned,
+        "adxr_at_least_15": adxr >= 15.0,
+        "activity_not_dead_or_extreme": 0.75 <= activity <= 1.80,
+        "atr_positive": atr_pct > 0.0,
+    }
+    failed = [name for name, ok in checks.items() if not ok]
+    return {
+        "allowed": not failed, "reason": "csi_confirmed" if not failed else "csi_confirmation_failed",
+        "band": "70_80", "checks": checks, "failed_checks": failed,
+        "proxy": round(proxy, 4), "direction": side,
+    }
