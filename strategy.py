@@ -36,7 +36,7 @@ def _ema(values, period=100):
     return current
 
 
-def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecutive_losses=4):
+def history_guard_decision(outcomes, min_samples=4, max_win_rate=0.40, consecutive_losses=4):
     values = [str(v).lower() for v in (outcomes or []) if str(v).lower() in {"win", "loss"}]
     wins = sum(v == "win" for v in values)
     streak = 0
