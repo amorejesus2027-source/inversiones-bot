@@ -1,10 +1,4 @@
-"""Estrategia M2 de presión, debilidad y reversión.
-
-La entrada se basa en presión direccional reciente (3 de las 5 velas previas),
-pérdida de fuerza y confirmación de giro en la última vela cerrada. EMA100 y
-CCI20 quedan como métricas informativas; ya no son filtros obligatorios.
-"""
-
+"""Estrategia M2: presión de cinco velas, debilidad observable y reversión confirmada."""
 MIN_CANDLES = 110
 STRATEGY_MODE = "PRESION_DEBILIDAD_REVERSAL_M2"
 
@@ -12,27 +6,25 @@ STRATEGY_MODE = "PRESION_DEBILIDAD_REVERSAL_M2"
 def _num(row, key):
     try:
         value = float(row[key])
-        if value == value and abs(value) != float("inf"):
-            return value
+        return value if value == value and abs(value) != float("inf") else 0.0
     except (KeyError, TypeError, ValueError, OverflowError):
-        pass
-    return 0.0
+        return 0.0
 
 
 def _candle(row):
-    opening, high, low, close = (_num(row, k) for k in ("open", "high", "low", "close"))
-    span = max(0.0, high - low)
-    body = abs(close - opening)
-    upper = max(0.0, high - max(opening, close))
-    lower = max(0.0, min(opening, close) - low)
+    o, h, l, c = (_num(row, k) for k in ("open", "high", "low", "close"))
+    span = max(0.0, h - l)
+    body = abs(c - o)
+    upper = max(0.0, h - max(o, c))
+    lower = max(0.0, min(o, c) - l)
     return {
-        "open": opening, "high": high, "low": low, "close": close,
-        "range": span, "body": body, "upper_wick": upper, "lower_wick": lower,
+        "open": o, "high": h, "low": l, "close": c, "range": span, "body": body,
+        "upper_wick": upper, "lower_wick": lower,
         "body_ratio": body / span if span else 0.0,
         "upper_ratio": upper / span if span else 0.0,
         "lower_ratio": lower / span if span else 0.0,
-        "close_location": (close - low) / span if span else 0.5,
-        "direction": 1 if close > opening else (-1 if close < opening else 0),
+        "close_location": (c - l) / span if span else 0.5,
+        "direction": 1 if c > o else (-1 if c < o else 0),
     }
 
 
@@ -54,12 +46,10 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
         streak += 1
     rate = wins / len(values) if values else 0.0
     blocked = len(values) >= min_samples and (rate <= max_win_rate or streak >= consecutive_losses)
-    return {
-        "blocked": bool(blocked), "samples": len(values), "wins": wins,
-        "losses": len(values) - wins, "win_rate_pct": round(rate * 100, 1),
-        "consecutive_losses": streak,
-        "reason": "historial_reciente_adverso" if blocked else "",
-    }
+    return {"blocked": bool(blocked), "samples": len(values), "wins": wins,
+            "losses": len(values) - wins, "win_rate_pct": round(rate * 100, 1),
+            "consecutive_losses": streak,
+            "reason": "historial_reciente_adverso" if blocked else ""}
 
 
 def _analyze(df, config=None, intrabar_observation=None):
@@ -70,148 +60,131 @@ def _analyze(df, config=None, intrabar_observation=None):
         "execution_ready": False, "execution_direction": None,
         "execution_block_reason": "no_confirmed_pressure_reversal",
         "trend_confirmed": False, "continuity_confirmed": False,
-        "intrabar_observation": intrabar_observation or {},
-        "intrabar_confirmed": True,
+        "intrabar_observation": intrabar_observation or {}, "intrabar_confirmed": True,
     }
     count = 0 if df is None else len(df)
     if count < MIN_CANDLES:
-        result["reasons"].append(
-            f"Se requieren {MIN_CANDLES} velas M2 cerradas; recibidas: {count}."
-        )
+        result["reasons"] = [f"Se requieren {MIN_CANDLES} velas M2 cerradas; recibidas: {count}."]
         return result
 
     candles = [_candle(row) for _, row in df.iterrows()]
     if any(c["range"] <= 0 for c in candles[-6:]):
-        result["reasons"].append("OHLC incompleto o rango cero en las últimas 6 velas.")
+        result["reasons"] = ["OHLC incompleto o rango cero en las últimas 6 velas."]
         return result
 
-    # Las cinco velas anteriores describen la presión; la última confirma el giro.
-    pressure = candles[-6:-1]
-    reversal = candles[-1]
-    down_count = sum(c["direction"] < 0 for c in pressure)
-    up_count = sum(c["direction"] > 0 for c in pressure)
+    pressure, reversal = candles[-6:-1], candles[-1]
+    down = sum(c["direction"] < 0 for c in pressure)
+    up = sum(c["direction"] > 0 for c in pressure)
     down_move = pressure[0]["close"] - pressure[-1]["close"]
     up_move = pressure[-1]["close"] - pressure[0]["close"]
-    prior_bodies = [c["body"] for c in pressure if c["direction"] != 0]
-    avg_pressure_body = sum(prior_bodies) / len(prior_bodies) if prior_bodies else 0.0
-    pressure_reference_bodies = [
-        c["body"] for c in pressure[:-1]
-        if c["direction"] == pressure[-1]["direction"] and c["direction"] != 0
-    ]
-    reference_body = (
-        sum(pressure_reference_bodies) / len(pressure_reference_bodies)
-        if pressure_reference_bodies else avg_pressure_body
-    )
-    pressure_weakening = bool(
-        reference_body > 0 and pressure[-1]["body"] <= reference_body * 0.85
-    )
+    pressure_direction = -1 if down >= 3 and down_move > 0 else (1 if up >= 3 and up_move > 0 else 0)
 
-    # La debilidad exige evidencia observable: rechazo por mecha o pérdida
-    # de tamaño de la última vela de presión acompañada de recuperación del cierre.
-    bullish_rejection = reversal["lower_ratio"] >= 0.20
-    bearish_rejection = reversal["upper_ratio"] >= 0.20
-    bullish_close_reclaim = reversal["close"] > pressure[-1]["close"]
-    bearish_close_reclaim = reversal["close"] < pressure[-1]["close"]
-    reversal_body_ok = reversal["body_ratio"] >= 0.25
+    directional_bodies = [c["body"] for c in pressure if c["direction"] == pressure_direction]
+    reference_bodies = directional_bodies[:-1]
+    reference_body = sum(reference_bodies) / len(reference_bodies) if reference_bodies else 0.0
+    last_pressure_body = pressure[-1]["body"] if pressure[-1]["direction"] == pressure_direction else 0.0
+    body_shrink = reference_body > 0 and last_pressure_body <= reference_body * 0.82
+    # Compare displacement in the last two pressure candles: weaker follow-through
+    # is additional evidence, but never enough without a reversal close.
+    first_leg = abs(pressure[-2]["close"] - pressure[-3]["close"])
+    last_leg = abs(pressure[-1]["close"] - pressure[-2]["close"])
+    momentum_fading = first_leg > 0 and last_leg <= first_leg * 0.75
+    pressure_weakening = bool(body_shrink or momentum_fading)
 
-    call_pressure = down_count >= 3 and down_move > 0
-    put_pressure = up_count >= 3 and up_move > 0
-    call_weakness = bullish_rejection or (pressure_weakening and bullish_close_reclaim)
-    put_weakness = bearish_rejection or (pressure_weakening and bearish_close_reclaim)
-    call_confirmed = call_pressure and reversal["direction"] > 0 and call_weakness and reversal_body_ok
-    put_confirmed = put_pressure and reversal["direction"] < 0 and put_weakness and reversal_body_ok
+    bullish_rejection = reversal["lower_ratio"] >= 0.22 and reversal["close_location"] >= 0.62
+    bearish_rejection = reversal["upper_ratio"] >= 0.22 and reversal["close_location"] <= 0.38
+    bullish_reclaim = reversal["close"] > pressure[-1]["high"]
+    bearish_reclaim = reversal["close"] < pressure[-1]["low"]
+    body_ok = reversal["body_ratio"] >= 0.30
+    call_weakness = bullish_rejection or (pressure_weakening and bullish_reclaim)
+    put_weakness = bearish_rejection or (pressure_weakening and bearish_reclaim)
+
+    # Reject abnormal impulse candles: a very large reversal bar is often late entry.
+    recent_ranges = sorted(c["range"] for c in candles[-21:-1] if c["range"] > 0)
+    median_range = recent_ranges[len(recent_ranges) // 2] if recent_ranges else 0.0
+    range_ok = median_range > 0 and reversal["range"] <= median_range * 2.2
+
+    call_ok = pressure_direction == -1 and reversal["direction"] > 0 and call_weakness and body_ok and range_ok
+    put_ok = pressure_direction == 1 and reversal["direction"] < 0 and put_weakness and body_ok and range_ok
+    direction = "call" if call_ok else ("put" if put_ok else None)
 
     closes = [c["close"] for c in candles]
     ema100 = _ema(closes[-min(len(closes), 300):], 100)
-    last = reversal
-    direction = "call" if call_confirmed else ("put" if put_confirmed else None)
+    pcount = down if pressure_direction == -1 else up
+    rejection = reversal["lower_ratio"] if pressure_direction == -1 else reversal["upper_ratio"]
+    close_quality = reversal["close_location"] if pressure_direction == -1 else 1.0 - reversal["close_location"]
+    weakness_strength = min(100.0, max(0.0, (rejection / 0.45) * 55.0 + (25.0 if pressure_weakening else 0.0) + (20.0 if (bullish_reclaim if pressure_direction == -1 else bearish_reclaim) else 0.0)))
+    score = min(94.0, 58.0 + pcount * 3.0 + min(10.0, rejection * 18.0) + reversal["body_ratio"] * 8.0 + max(0.0, close_quality - 0.5) * 12.0)
+
     result.update({
         "ema100": round(ema100, 8),
         "last_candle": {
-            "open": last["open"], "high": last["high"], "low": last["low"],
-            "close": last["close"], "body": round(last["body"], 8),
-            "upper_wick": round(last["upper_wick"], 8),
-            "lower_wick": round(last["lower_wick"], 8),
-            "body_ratio": round(last["body_ratio"], 4),
-            "upper_wick_ratio": round(last["upper_ratio"], 4),
-            "lower_wick_ratio": round(last["lower_ratio"], 4),
-            "close_location": round(last["close_location"], 4),
-            "direction": "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI"),
+            "open": reversal["open"], "high": reversal["high"], "low": reversal["low"],
+            "close": reversal["close"], "body": round(reversal["body"], 8),
+            "upper_wick": round(reversal["upper_wick"], 8), "lower_wick": round(reversal["lower_wick"], 8),
+            "body_ratio": round(reversal["body_ratio"], 4),
+            "upper_wick_ratio": round(reversal["upper_ratio"], 4),
+            "lower_wick_ratio": round(reversal["lower_ratio"], 4),
+            "close_location": round(reversal["close_location"], 4),
+            "direction": "ALCISTA" if reversal["direction"] > 0 else ("BAJISTA" if reversal["direction"] < 0 else "DOJI"),
         },
-        "market_structure": "REVERSIÓN ALCISTA" if call_confirmed else ("REVERSIÓN BAJISTA" if put_confirmed else "PRESIÓN SIN GIRO CONFIRMADO"),
-        "ema_filter": "above" if last["close"] > ema100 else ("below" if last["close"] < ema100 else "equal"),
+        "market_structure": "REVERSIÓN ALCISTA" if call_ok else ("REVERSIÓN BAJISTA" if put_ok else "PRESIÓN SIN GIRO CONFIRMADO"),
+        "ema_filter": "above" if reversal["close"] > ema100 else ("below" if reversal["close"] < ema100 else "equal"),
         "pressure_metrics": {
-            "lookback_candles": 5, "bearish_candles": down_count,
-            "bullish_candles": up_count, "bearish_move": round(down_move, 8),
-            "bullish_move": round(up_move, 8),
-            "average_pressure_body": round(avg_pressure_body, 8),
+            "lookback_candles": 5, "bearish_candles": down, "bullish_candles": up,
+            "bearish_move": round(down_move, 8), "bullish_move": round(up_move, 8),
+            "average_pressure_body": round(sum(c["body"] for c in pressure) / 5.0, 8),
             "pressure_reference_body": round(reference_body, 8),
-            "pressure_weakening": pressure_weakening,
-            "reversal_body_ratio": round(last["body_ratio"], 4),
-            "bullish_rejection": bullish_rejection,
-            "bearish_rejection": bearish_rejection,
-            "bullish_close_reclaim": bullish_close_reclaim,
-            "bearish_close_reclaim": bearish_close_reclaim,
+            "pressure_weakening": pressure_weakening, "body_shrink": bool(body_shrink),
+            "momentum_fading": bool(momentum_fading),
+            "reversal_body_ratio": round(reversal["body_ratio"], 4),
+            "bullish_rejection": bullish_rejection, "bearish_rejection": bearish_rejection,
+            "bullish_close_reclaim": bullish_reclaim, "bearish_close_reclaim": bearish_reclaim,
+            "median_range_20": round(median_range, 8), "reversal_range_multiple": round(reversal["range"] / median_range, 3) if median_range else None,
+            "range_ok": range_ok,
         },
-        "divergences": {
-            "indicator": "CCI20_INFORMATIVO",
-            "bearish_divergence": False, "bullish_divergence": False,
-            "bearish_convergence": False, "bullish_convergence": False,
-        },
+        "divergences": {"indicator": "CCI20_INFORMATIVO", "bearish_divergence": False,
+                        "bullish_divergence": False, "bearish_convergence": False, "bullish_convergence": False},
     })
 
     if not direction:
         reasons = []
-        if down_count < 3 and up_count < 3:
-            reasons.append(f"Sin presión clara: bajistas={down_count}/5, alcistas={up_count}/5.")
-        elif down_count >= 3 and last["direction"] <= 0:
-            reasons.append("Presión bajista detectada, pero falta vela alcista de reversión.")
-        elif up_count >= 3 and last["direction"] >= 0:
-            reasons.append("Presión alcista detectada, pero falta vela bajista de reversión.")
-        elif down_count >= 3 and not call_weakness:
-            reasons.append("Presión bajista detectada, pero no hay señal suficiente de debilidad.")
-        elif up_count >= 3 and not put_weakness:
-            reasons.append("Presión alcista detectada, pero no hay señal suficiente de debilidad.")
+        if pressure_direction == 0:
+            reasons.append(f"Sin presión direccional suficiente: bajistas={down}/5, alcistas={up}/5.")
+        elif reversal["direction"] == 0 or (pressure_direction == -1 and reversal["direction"] < 0) or (pressure_direction == 1 and reversal["direction"] > 0):
+            reasons.append("Presión detectada, pero la última vela cerrada no gira en sentido contrario.")
+        elif not (call_weakness if pressure_direction == -1 else put_weakness):
+            reasons.append("Falta debilidad verificable: rechazo con cierre favorable o pérdida de impulso con recuperación.")
+        elif not body_ok:
+            reasons.append("Cuerpo de reversión débil: no alcanza el 30% del rango.")
+        elif not range_ok:
+            reasons.append("Vela de reversión demasiado amplia frente a la mediana reciente; posible entrada tardía.")
         else:
-            reasons.append("La presión y el giro no coinciden; entrada descartada.")
-        result["reasons"] = reasons
-        result["execution_block_reason"] = reasons[0] if reasons else "no_confirmed_pressure_reversal"
-        result["candidate_direction"] = "call" if down_count >= 3 else ("put" if up_count >= 3 else None)
-        result["weakness_confirmed"] = bool(call_weakness if down_count >= 3 else put_weakness if up_count >= 3 else False)
+            reasons.append("La estructura no confirma una reversión operable.")
+        result.update({"reasons": reasons, "execution_block_reason": reasons[0],
+                       "candidate_direction": "call" if pressure_direction == -1 else ("put" if pressure_direction == 1 else None),
+                       "weakness_confirmed": bool(call_weakness if pressure_direction == -1 else put_weakness)})
         return result
 
-    rejection = last["lower_ratio"] if direction == "call" else last["upper_ratio"]
-    pressure_count = down_count if direction == "call" else up_count
-    score = min(95.0, 65.0 + pressure_count * 3.0 + min(12.0, rejection * 20.0) + last["body_ratio"] * 8.0)
-    reason = (
-        f"Reversión {direction.upper()} confirmada: presión previa de {pressure_count}/5 velas, "
-        f"debilidad verificada (rechazo o presión perdiendo fuerza), cuerpo de giro confirmado. "
-        f"EMA100/CCI20 son informativos, no filtros obligatorios."
-    )
-    candidate = {
-        "logic": STRATEGY_MODE, "direction": direction,
-        "score": round(score, 1), "reason": reason,
-        "weakness_score": round(max(rejection, 1.0 if (bullish_close_reclaim if direction == "call" else bearish_close_reclaim) else 0.0) * 100.0, 1),
-    }
+    reason = (f"Reversión {direction.upper()} confirmada: presión {pcount}/5, debilidad observable, "
+              f"cuerpo y cierre de giro válidos; rango no extendido.")
+    candidate = {"logic": STRATEGY_MODE, "direction": direction, "score": round(score, 1),
+                 "reason": reason, "weakness_score": round(weakness_strength, 1)}
     result.update({
-        "signal": (direction, round(score, 1), STRATEGY_MODE),
-        "candidates": [candidate], "candidate_direction": direction,
-        "candidate_logic": STRATEGY_MODE, "selected_logic": STRATEGY_MODE,
-        "score": round(score, 1), "force_pct": round(score, 1),
-        "confidence": round(score, 1), "reason": reason, "reasons": [reason],
-        "weakness_confirmed": True, "reversal_confirmed": True,
-        "execution_ready": True, "execution_direction": direction,
-        "execution_block_reason": "",
-        "trend_confirmed": True, "continuity_confirmed": True,
+        "signal": (direction, round(score, 1), STRATEGY_MODE), "candidates": [candidate],
+        "candidate_direction": direction, "candidate_logic": STRATEGY_MODE, "selected_logic": STRATEGY_MODE,
+        "score": round(score, 1), "force_pct": round(score, 1), "confidence": round(score, 1),
+        "reason": reason, "reasons": [reason], "weakness_confirmed": True,
+        "reversal_confirmed": True, "execution_ready": True, "execution_direction": direction,
+        "execution_block_reason": "", "trend_confirmed": True, "continuity_confirmed": True,
         "intrabar_confirmed": True,
         "entry_structure": {
-            "open": last["open"], "close": last["close"],
-            "upper_wick": last["upper_wick"], "lower_wick": last["lower_wick"],
-            "body_ratio": last["body_ratio"], "close_location": last["close_location"],
+            "open": reversal["open"], "close": reversal["close"],
+            "upper_wick": reversal["upper_wick"], "lower_wick": reversal["lower_wick"],
+            "body_ratio": reversal["body_ratio"], "close_location": reversal["close_location"],
             "market_structure": result["market_structure"],
-            "lower_wick_ratio": last["lower_ratio"], "upper_wick_ratio": last["upper_ratio"],
-            "pressure_metrics": result["pressure_metrics"],
-            "ema100": ema100,
+            "lower_wick_ratio": reversal["lower_ratio"], "upper_wick_ratio": reversal["upper_ratio"],
+            "pressure_metrics": result["pressure_metrics"], "ema100": ema100,
         },
         "market_report": {"ema_100": ema100, "pressure_metrics": result["pressure_metrics"]},
     })
