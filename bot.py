@@ -48,9 +48,9 @@ if not getattr(WebsocketClient, "_bot_options_history_patch", False):
     WebsocketClient._bot_options_history_patch = True
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_analysis, history_guard_decision
+from strategy import get_reversal_analysis, history_guard_decision, csi_entry_filter
 from csi import calculate_csi_components
-from local_learning import report_condition_learning
+from local_learning import report_condition_learning, csi_history_policy
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -3462,7 +3462,33 @@ def run():
                                 "score_adjustment": 0.0,
                                 "use": "shadow_observation_only",
                             }
-                        # Telemetría visual; no interviene en decisiones de trading.
+                        # La zona CSI proxy 70–80 requiere confirmación de DI/ADXR/actividad.
+                        # El historial por par/dirección solo bloquea con al menos 5 trades reales liquidados.
+                        if signal:
+                            csi_filter = csi_entry_filter(signal[0], diag.get("csi_metrics") or {})
+                            csi_history = csi_history_policy(
+                                local_conn, pair, signal[0], diag.get("csi_metrics") or {}, min_samples=5
+                            )
+                            diag["csi_entry_filter"] = csi_filter
+                            diag["csi_history_policy"] = csi_history
+                            if not csi_filter.get("allowed") or csi_history.get("blocked"):
+                                reason = (csi_filter.get("reason") if not csi_filter.get("allowed")
+                                          else "csi_group_adverse_history")
+                                diag["execution_ready"] = False
+                                diag["execution_block_reason"] = reason
+                                diag["csi_blocked"] = True
+                                diag["reasons"] = list(diag.get("reasons") or []) + [reason]
+                                logging.info(
+                                    "CSI_ENTRY_BLOCKED | pair=%s | side=%s | filter=%s | history=%s",
+                                    pair, str(signal[0]).upper(), csi_filter, csi_history
+                                )
+                                signal = None
+                            else:
+                                logging.info(
+                                    "CSI_ENTRY_CONFIRMED | pair=%s | side=%s | filter=%s | history=%s",
+                                    pair, str(signal[0]).upper(), csi_filter, csi_history
+                                )
+                        # Telemetría visual; refleja la señal después del filtro CSI.
                         try:
                             rows = df.tail(120)[["from", "open", "high", "low", "close"]].to_dict("records")
                             live_candle = None
