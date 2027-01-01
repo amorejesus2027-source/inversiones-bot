@@ -1378,6 +1378,7 @@ def schedule_daily_stats_check():
 
 def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
+    global TRADING_ENABLED, WORKER_PAUSED
     panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
     panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
@@ -1412,7 +1413,6 @@ def heartbeat_worker():
                         command = panel_reply.get("command") if isinstance(panel_reply, dict) else None
                         if isinstance(command, dict):
                             action = command.get("action")
-                            global TRADING_ENABLED, WORKER_PAUSED
                             if action == "pause":
                                 WORKER_PAUSED = True
                             elif action == "resume":
