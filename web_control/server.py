@@ -83,10 +83,14 @@ class Handler(BaseHTTPRequestHandler):
             })
             return
         if self.path == "/api/config":
+            with WORKER_LOCK:
+                age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                state = dict(WORKER_STATE) if WORKER_STATE else {}
             self._json(200, {
-                "editable": False,
-                "message": "Configuración en modo lectura; los controles INICIAR y DETENER se gestionan por comandos autenticados.",
-                "worker_config": None
+                "editable": age is not None and age <= 90,
+                "worker_connected": age is not None and age <= 90,
+                "message": "Configuración editable; los cambios esperan confirmación del Worker." if age is not None and age <= 90 else "Worker sin conexión reciente.",
+                "worker_config": {key: state.get(key) for key in ("market_mode", "amount", "expiry_minutes", "pairs")}
             })
 
     def do_POST(self):
@@ -123,6 +127,50 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"accepted": True, "command": command})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
+            return
+        if self.path == "/api/config":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 8192:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                market = str(payload.get("market_mode", "")).upper()
+                amount = float(payload.get("amount", 0))
+                expiry = int(payload.get("expiry_minutes", 0))
+                pairs = payload.get("pairs")
+                if market not in {"OTC", "REAL"}:
+                    self._json(400, {"error": "invalid_market_mode"})
+                    return
+                if not (1 <= amount <= 100) or not (amount == amount):
+                    self._json(400, {"error": "invalid_amount"})
+                    return
+                if expiry not in {1, 2, 3, 5}:
+                    self._json(400, {"error": "invalid_expiry"})
+                    return
+                if not isinstance(pairs, list) or len(pairs) > 30 or any(
+                    not isinstance(pair, str) or not pair.strip() or len(pair.strip()) > 20
+                    for pair in pairs
+                ):
+                    self._json(400, {"error": "invalid_pairs"})
+                    return
+                pairs = list(dict.fromkeys(pair.strip().upper() for pair in pairs))
+                with WORKER_LOCK:
+                    age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                if age is None or age > 90:
+                    self._json(503, {"error": "worker_offline", "message": "Worker sin heartbeat reciente; no se guardó la configuración."})
+                    return
+                config = {"market_mode": market, "amount": amount,
+                          "expiry_minutes": expiry, "pairs": pairs,
+                          "account_mode": "PRACTICE"}
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending", "message": "Hay otro comando pendiente de confirmación."})
+                        return
+                    PENDING_COMMAND = {"action": "configure", "config": config, "issued_at": int(time.time())}
+                self._json(202, {"accepted": True, "queued": True, "config": config})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json_or_values"})
             return
         if self.path == "/api/control":
             try:
