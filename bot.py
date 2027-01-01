@@ -135,7 +135,9 @@ OTC_CURRENCY_CODES = {
     "GEL", "KZT", "UZS", "LKR",
 }
 MAX_PARES = OTC_REQUIRED_PAIRS  # Once pares OTC solicitados; nunca activos normales.
-MAX_TRADES_PER_PERIOD = 1  # Prueba controlada: máximo una operación pendiente en el lote M2.
+MAX_TRADES_PER_PERIOD = 1  # Máximo de operaciones pendientes simultáneas.
+MAX_OPERATIONS = 0  # 0 = sin límite total; el panel permite 1 a 1000.
+OPERATIONS_EXECUTED = 0
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
@@ -389,13 +391,33 @@ def init_database():
                 "INSERT OR IGNORE INTO worker_control(id,paused,trading_enabled,updated_at) VALUES (1,?,?,?)",
                 (int(WORKER_PAUSED), int(TRADING_ENABLED), time.time()),
             )
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_operation_limit (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    max_operations INTEGER NOT NULL DEFAULT 0,
+                    operations_executed INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                )
+            """)
+            local_conn.execute(
+                "INSERT OR IGNORE INTO worker_operation_limit(id,max_operations,operations_executed,updated_at) VALUES (1,0,0,?)",
+                (time.time(),),
+            )
             control_row = local_conn.execute(
                 "SELECT paused,trading_enabled FROM worker_control WHERE id=1"
+            ).fetchone()
+            limit_row = local_conn.execute(
+                "SELECT max_operations,operations_executed FROM worker_operation_limit WHERE id=1"
             ).fetchone()
             if control_row:
                 WORKER_PAUSED = bool(control_row[0])
                 TRADING_ENABLED = bool(control_row[1])
                 logging.warning("CONTROL_STATE_RESTORED | paused=%s | trading_enabled=%s", WORKER_PAUSED, TRADING_ENABLED)
+            if limit_row:
+                MAX_OPERATIONS = max(0, int(limit_row[0] or 0))
+                OPERATIONS_EXECUTED = max(0, int(limit_row[1] or 0))
+                logging.warning("OPERATION_LIMIT_RESTORED | limit=%s | executed=%s",
+                                MAX_OPERATIONS or "UNLIMITED", OPERATIONS_EXECUTED)
             local_conn.execute("""
                 CREATE TABLE IF NOT EXISTS worker_signals (
                     signal_key TEXT PRIMARY KEY,
@@ -827,7 +849,7 @@ def save_trade(
     actual_entry_price=None, entry_price_source=None
 ):
     """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
-    global LOCAL_PENDING_UNTIL, LAST_ORDER_AT
+    global LOCAL_PENDING_UNTIL, LAST_ORDER_AT, OPERATIONS_EXECUTED
     now = time.time()
     if accepted:
         # Fallback en memoria: protege incluso si SQLite falla después de aceptar IQ Option.
@@ -858,11 +880,77 @@ def save_trade(
                  float(actual_entry_price) if actual_entry_price is not None else None,
                  str(entry_price_source)[:120] if entry_price_source else None),
             )
+            if accepted:
+                local_conn.execute(
+                    "UPDATE worker_operation_limit SET operations_executed=operations_executed+1, updated_at=? WHERE id=1",
+                    (time.time(),),
+                )
             local_conn.commit()
+            if accepted:
+                limit_row = local_conn.execute(
+                    "SELECT max_operations,operations_executed FROM worker_operation_limit WHERE id=1"
+                ).fetchone()
+                if limit_row:
+                    MAX_OPERATIONS = max(0, int(limit_row[0] or 0))
+                    OPERATIONS_EXECUTED = max(0, int(limit_row[1] or 0))
+                if MAX_OPERATIONS and OPERATIONS_EXECUTED >= MAX_OPERATIONS:
+                    global WORKER_PAUSED, TRADING_ENABLED
+                    WORKER_PAUSED = True
+                    TRADING_ENABLED = False
+                    persist_worker_control_state()
+                    logging.warning("OPERATION_LIMIT_REACHED | executed=%s | limit=%s | bot_auto_stopped=true",
+                                    OPERATIONS_EXECUTED, MAX_OPERATIONS)
+                else:
+                    logging.info("OPERATION_LIMIT_PROGRESS | executed=%s | limit=%s",
+                                 OPERATIONS_EXECUTED, MAX_OPERATIONS or "UNLIMITED")
         return True
     except Exception:
         logging.exception("No se pudo guardar la operación en SQLite local.")
         return False
+
+def get_operation_limit_state():
+    global MAX_OPERATIONS, OPERATIONS_EXECUTED
+    if local_conn is not None:
+        try:
+            with LOCAL_DB_LOCK:
+                row = local_conn.execute(
+                    "SELECT max_operations,operations_executed FROM worker_operation_limit WHERE id=1"
+                ).fetchone()
+            if row:
+                MAX_OPERATIONS = max(0, int(row[0] or 0))
+                OPERATIONS_EXECUTED = max(0, int(row[1] or 0))
+        except Exception:
+            logging.exception("OPERATION_LIMIT_READ_FAILED")
+    return {"max_operations": MAX_OPERATIONS, "operations_executed": OPERATIONS_EXECUTED}
+
+
+def set_operation_limit(max_operations, reset_count=True):
+    global MAX_OPERATIONS, OPERATIONS_EXECUTED
+    if local_conn is None:
+        return False
+    try:
+        with LOCAL_DB_LOCK:
+            local_conn.execute(
+                """INSERT INTO worker_operation_limit(id,max_operations,operations_executed,updated_at)
+                   VALUES (1,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   max_operations=excluded.max_operations,
+                   operations_executed=CASE WHEN ? THEN 0 ELSE worker_operation_limit.operations_executed END,
+                   updated_at=excluded.updated_at""",
+                (int(max_operations), 0 if reset_count else OPERATIONS_EXECUTED,
+                 time.time(), 1 if reset_count else 0),
+            )
+            local_conn.commit()
+        MAX_OPERATIONS = int(max_operations)
+        if reset_count:
+            OPERATIONS_EXECUTED = 0
+        logging.warning("OPERATION_LIMIT_CONFIGURED | limit=%s | executed=%s",
+                        MAX_OPERATIONS or "UNLIMITED", OPERATIONS_EXECUTED)
+        return True
+    except Exception:
+        logging.exception("OPERATION_LIMIT_CONFIG_FAILED")
+        return False
+
 
 def get_recent_panel_trades(limit=8):
     """Compact ledger snapshot that fits the private heartbeat payload."""
@@ -1616,6 +1704,8 @@ def heartbeat_worker():
                 "amount": float(BASE_AMOUNT),
                 "timeframe_seconds": int(TIMEFRAME),
                 "expiry_minutes": int(EXPIRATION),
+                "max_operations": int(MAX_OPERATIONS),
+                "operations_executed": int(OPERATIONS_EXECUTED),
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
                 "configured_pairs": list(CONFIGURED_PAIRS)[:30],
@@ -1640,6 +1730,7 @@ def heartbeat_worker():
                                 market = str(config.get("market_mode", "")).upper()
                                 amount = float(config.get("amount", 0))
                                 expiry = int(config.get("expiry_minutes", 0))
+                                max_operations = int(config.get("max_operations", 0))
                                 pairs = config.get("pairs", [])
                                 valid_pairs = (
                                     isinstance(pairs, list) and len(pairs) <= 30
@@ -1647,7 +1738,10 @@ def heartbeat_worker():
                                 )
                                 if (market in {"OTC", "REAL"} and math.isfinite(amount)
                                         and 1 <= amount <= 100 and expiry in {1, 2, 3, 5}
+                                        and 0 <= max_operations <= 1000
                                         and valid_pairs and config.get("account_mode") == "PRACTICE"):
+                                    if not set_operation_limit(max_operations, reset_count=True):
+                                        raise RuntimeError("No se pudo guardar el límite de operaciones en SQLite.")
                                     BASE_AMOUNT = amount
                                     EXPIRATION = expiry
                                     MARKET_MODE = market
@@ -2884,7 +2978,17 @@ def send_pair_analysis(pair, df, resultado, diagnostico=None):
 
 
 def risk_guard():
-    """Protección local: ledger verificable y máximo diez operaciones en el lote M2."""
+    """Protección local: ledger verificable, concurrencia y límite total configurado."""
+    limit_state = get_operation_limit_state()
+    maximum = int(limit_state.get("max_operations", 0) or 0)
+    executed = int(limit_state.get("operations_executed", 0) or 0)
+    if maximum and executed >= maximum:
+        global WORKER_PAUSED, TRADING_ENABLED
+        WORKER_PAUSED = True
+        TRADING_ENABLED = False
+        persist_worker_control_state()
+        logging.warning("OPERATION_LIMIT_REACHED | executed=%s | limit=%s | bot_auto_stopped=true", executed, maximum)
+        return False, f"Límite total alcanzado ({executed}/{maximum}); bot detenido automáticamente."
     if local_conn is None:
         return False, "El ledger SQLite del Worker no está disponible."
     if time.monotonic() - PROCESS_STARTED_AT < EXPIRATION * 60:
@@ -3103,19 +3207,29 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
             entry_reference_price=entry_reference_price, features=features,
             actual_entry_price=actual_entry_price, entry_price_source=entry_price_source
         )
-        # Prueba de liquidación: detener y persistir el control inmediatamente tras la primera aceptación.
-        WORKER_PAUSED = True
-        TRADING_ENABLED = False
-        control_saved = persist_worker_control_state()
-        logging.warning(
-            "SINGLE_TRADE_TEST_AUTO_STOP | id=%s | control_persistido=%s | paused=%s | trading_enabled=%s",
-            id_op, control_saved, WORKER_PAUSED, TRADING_ENABLED
-        )
+        limit_state = get_operation_limit_state()
+        max_operations = int(limit_state.get("max_operations", 0) or 0)
+        operations_executed = int(limit_state.get("operations_executed", 0) or 0)
+        limit_reached = bool(max_operations and operations_executed >= max_operations)
         tg(
-            "🛑 PRUEBA ÚNICA ACEPTADA; BOT DETENIDO AUTOMÁTICAMENTE\n"
-            f"ID: {id_op}\n"
-            "No se enviarán más operaciones durante esta prueba.\n\n"
-            "✅ ENTRADA EJECUTADA\n"
+            ("🛑 LÍMITE DE OPERACIONES ALCANZADO; BOT DETENIDO AUTOMÁTICAMENTE\n"
+             if limit_reached else "✅ ENTRADA EJECUTADA\n")
+            + f"ID: {id_op}\n"
+            + f"Operaciones aceptadas: {operations_executed}/"
+            + (str(max_operations) if max_operations else "sin límite")
+            + "\n\n"
+            + f"Par: {par}\n"
+            + f"Dirección ejecutada: {direccion.upper()}\n"
+            + f"Señal original: {signal_direction.upper()}\n"
+            + f"Importe: {BASE_AMOUNT}\n"
+            + f"Expiración: {EXPIRATION} minuto(s)\n"
+            + f"Índice del análisis: {float(fuerza):.0f}/100\n"
+            + f"Estrategia: {tipo}\n"
+            + f"ID: {id_op}"
+        )
+        return True
+    else:
+        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
             f"Par: {par}\n"
             f"Dirección ejecutada: {direccion.upper()}\n"
             f"Señal original: {signal_direction.upper()}\n"
