@@ -174,7 +174,7 @@ def _analyze(df, config=None, intrabar_observation=None):
     candidate = {
         "logic": STRATEGY_MODE, "direction": direction,
         "score": round(score, 1), "reason": reason,
-        "weakness_score": round(max(rejection, 1.0 if (bullish_close_reclaim if direction == "call" else bearish_close_reclaim)) * 100.0, 1),
+        "weakness_score": round(max(rejection, 1.0 if (bullish_close_reclaim if direction == "call" else bearish_close_reclaim) else 0.0) * 100.0, 1),
     }
     result.update({
         "signal": (direction, round(score, 1), STRATEGY_MODE),
