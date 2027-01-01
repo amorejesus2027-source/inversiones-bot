@@ -1618,6 +1618,7 @@ def heartbeat_worker():
                 "expiry_minutes": int(EXPIRATION),
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
+                "configured_pairs": list(CONFIGURED_PAIRS)[:30],
                 "recent_trades": get_recent_panel_trades(8),
                 "market_data": get_panel_market_state(),
             }
