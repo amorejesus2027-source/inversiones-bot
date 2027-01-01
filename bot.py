@@ -786,6 +786,28 @@ def save_trade(
         logging.exception("No se pudo guardar la operación en SQLite local.")
         return False
 
+def get_recent_panel_trades(limit=20):
+    """Snapshot compacto del ledger local para el panel; no altera resultados."""
+    if local_conn is None:
+        return []
+    try:
+        with LOCAL_DB_LOCK:
+            rows = local_conn.execute(
+                """SELECT id, order_id, pair, direction, amount, expiry_seconds,
+                          score, strategy, status, created_at, outcome,
+                          result_profit, closed_at, reject_reason
+                   FROM worker_trades ORDER BY id DESC LIMIT ?""",
+                (max(1, min(int(limit), 20)),)
+            ).fetchall()
+        keys = ("id", "order_id", "pair", "direction", "amount", "expiry_seconds",
+                "score", "strategy", "status", "created_at", "outcome",
+                "result_profit", "closed_at", "reject_reason")
+        return [dict(zip(keys, row)) for row in rows]
+    except Exception:
+        logging.exception("PANEL_TRADES_READ_FAILED | no se pudo leer el ledger")
+        return []
+
+
 def get_pair_win_rate(pair):
     """Win rate calculated only from resolved accepted trades in PostgreSQL."""
     if not db_connect():
@@ -1399,6 +1421,7 @@ def heartbeat_worker():
                 "expiry_minutes": int(EXPIRATION),
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
+                "recent_trades": get_recent_panel_trades(20),
             }
             try:
                 response = requests.post(
