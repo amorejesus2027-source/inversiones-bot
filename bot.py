@@ -15,6 +15,29 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 from iqoptionapi.stable_api import IQ_Option
+from iqoptionapi.ws.client import WebsocketClient
+from iqoptionapi.ws.received.options import option as _handle_options_history
+
+
+# Fix upstream iqoptionapi dispatch: get_options_v2 sends a "get-options"
+# request and receives an "options" message, but WebsocketClient.on_message
+# does not dispatch that message to received.options.option in this fork.
+# Install the handler before creating IQ_Option so every websocket instance
+# can populate api.get_options_v2_data.
+if not getattr(WebsocketClient, "_bot_options_history_patch", False):
+    _original_ws_on_message = WebsocketClient.on_message
+
+    def _ws_on_message_with_options_history(self, raw_message):
+        _original_ws_on_message(self, raw_message)
+        try:
+            _history_message = json.loads(str(raw_message))
+            if isinstance(_history_message, dict) and _history_message.get("name") == "options":
+                _handle_options_history(self.api, _history_message)
+        except Exception:
+            logging.exception("IQOPTION_OPTIONS_HISTORY_DISPATCH_ERROR")
+
+    WebsocketClient.on_message = _ws_on_message_with_options_history
+    WebsocketClient._bot_options_history_patch = True
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_analysis, history_guard_decision
