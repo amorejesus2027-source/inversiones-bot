@@ -1675,8 +1675,16 @@ def heartbeat_worker():
                             elif action == "trading_off":
                                 TRADING_ENABLED = False
                             if action in {"start", "stop", "pause", "resume", "trading_on", "trading_off"}:
-                                persist_worker_control_state()
-                            logging.warning("PANEL_COMMAND_APPLIED | action=%s | paused=%s | trading_enabled=%s", action, WORKER_PAUSED, TRADING_ENABLED)
+                                previous_state = (WORKER_PAUSED, TRADING_ENABLED)
+                                persisted = persist_worker_control_state()
+                                if not persisted:
+                                    WORKER_PAUSED, TRADING_ENABLED = previous_state
+                                    logging.error("PANEL_COMMAND_REJECTED | action=%s | reason=control_state_not_persisted", action)
+                                else:
+                                    logging.warning(
+                                        "PANEL_COMMAND_APPLIED | action=%s | paused=%s | trading_enabled=%s | persisted=true",
+                                        action, WORKER_PAUSED, TRADING_ENABLED
+                                    )
                     except (ValueError, TypeError):
                         logging.warning("PANEL_COMMAND_INVALID | respuesta_no_json=true")
                     logging.info("PANEL_HEARTBEAT | enviado=true | iq_connected=%s", iq_connected)
