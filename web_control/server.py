@@ -109,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "max_operations", "operations_executed", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data", "ai_learning")
+                           "expiry_minutes", "max_operations", "operations_executed", "maintenance_result", "last_broker_ack", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data", "ai_learning")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
@@ -150,6 +150,14 @@ class Handler(BaseHTTPRequestHandler):
                             confirmed = state.get("trading_enabled") is True
                         elif action == "trading_off":
                             confirmed = state.get("trading_enabled") is False
+                        elif action == "clear_history":
+                            maintenance = state.get("maintenance_result") or {}
+                            confirmed = (
+                                maintenance.get("action") == "clear_history"
+                                and maintenance.get("status") == "confirmed"
+                                and maintenance.get("operations_executed") == 0
+                                and maintenance.get("cleared") is True
+                            )
                         elif action == "configure":
                             cfg = command.get("config") or {}
                             confirmed = (
@@ -268,6 +276,35 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(202, {"accepted": True, "queued": True, "config": config})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json_or_values"})
+            return
+        if self.path == "/api/maintenance":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 1024:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                action = payload.get("action") if isinstance(payload, dict) else None
+                if action != "clear_history":
+                    self._json(400, {"error": "invalid_action"})
+                    return
+                with WORKER_LOCK:
+                    age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                    current_state = dict(WORKER_STATE) if WORKER_STATE else {}
+                if age is None or age > 30 or current_state.get("iq_connected") is not True:
+                    self._json(503, {"error": "worker_offline_or_iq_disconnected",
+                                     "message": "Se requiere Worker reciente e IQ Option conectado."})
+                    return
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending", "message": "Hay otro comando pendiente."})
+                        return
+                    PENDING_COMMAND = {"action": "clear_history", "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": "clear_history", "status": "queued", "issued_at": int(time.time())}
+                self._json(202, {"accepted": True, "queued": True,
+                                 "message": "Limpieza solicitada; se confirmará cuando el Worker responda."})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json"})
             return
         if self.path == "/api/control":
             try:
