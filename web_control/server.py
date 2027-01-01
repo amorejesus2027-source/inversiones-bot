@@ -83,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
     def do_POST(self):
-        global PENDING_COMMAND
+        global PENDING_COMMAND, WORKER_STATE, WORKER_LAST_SEEN
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
