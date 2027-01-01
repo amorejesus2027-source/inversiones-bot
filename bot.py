@@ -298,7 +298,7 @@ def db_execute(query, params=None, many=None):
 
 def init_database():
     """Inicializa el ledger SQLite persistente dentro del volumen de Railway."""
-    global local_conn
+    global local_conn, TRADING_ENABLED, WORKER_PAUSED
     try:
         os.makedirs(os.path.dirname(os.path.abspath(LOCAL_DB_PATH)), exist_ok=True)
         legacy_path = os.path.abspath("worker_state.sqlite3")
@@ -342,6 +342,25 @@ def init_database():
             ):
                 if column not in trade_columns:
                     local_conn.execute(f"ALTER TABLE worker_trades ADD COLUMN {column} {sql_type}")
+            local_conn.execute("""
+                CREATE TABLE IF NOT EXISTS worker_control (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    paused INTEGER NOT NULL,
+                    trading_enabled INTEGER NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+            """)
+            local_conn.execute(
+                "INSERT OR IGNORE INTO worker_control(id,paused,trading_enabled,updated_at) VALUES (1,?,?,?)",
+                (int(WORKER_PAUSED), int(TRADING_ENABLED), time.time()),
+            )
+            control_row = local_conn.execute(
+                "SELECT paused,trading_enabled FROM worker_control WHERE id=1"
+            ).fetchone()
+            if control_row:
+                WORKER_PAUSED = bool(control_row[0])
+                TRADING_ENABLED = bool(control_row[1])
+                logging.warning("CONTROL_STATE_RESTORED | paused=%s | trading_enabled=%s", WORKER_PAUSED, TRADING_ENABLED)
             local_conn.execute("""
                 CREATE TABLE IF NOT EXISTS worker_signals (
                     signal_key TEXT PRIMARY KEY,
@@ -411,6 +430,30 @@ def init_database():
     except Exception:
         logging.exception("No se pudo inicializar el ledger SQLite del Worker; las órdenes permanecerán bloqueadas.")
         local_conn = None
+        return False
+
+
+
+def persist_worker_control_state():
+    """Persist remote pause/trading flags so a Worker restart cannot re-enable orders."""
+    if local_conn is None:
+        logging.error("CONTROL_STATE_PERSIST_FAILED | ledger_sqlite=no_disponible")
+        return False
+    try:
+        with LOCAL_DB_LOCK:
+            local_conn.execute(
+                """INSERT INTO worker_control(id,paused,trading_enabled,updated_at)
+                   VALUES (1,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                   paused=excluded.paused,
+                   trading_enabled=excluded.trading_enabled,
+                   updated_at=excluded.updated_at""",
+                (int(WORKER_PAUSED), int(TRADING_ENABLED), time.time()),
+            )
+            local_conn.commit()
+        return True
+    except Exception:
+        logging.exception("CONTROL_STATE_PERSIST_FAILED")
         return False
 
 
@@ -1448,6 +1491,8 @@ def heartbeat_worker():
                                 TRADING_ENABLED = True
                             elif action == "trading_off":
                                 TRADING_ENABLED = False
+                            if action in {"start", "stop", "pause", "resume", "trading_on", "trading_off"}:
+                                persist_worker_control_state()
                             logging.warning("PANEL_COMMAND_APPLIED | action=%s | paused=%s | trading_enabled=%s", action, WORKER_PAUSED, TRADING_ENABLED)
                     except (ValueError, TypeError):
                         logging.warning("PANEL_COMMAND_INVALID | respuesta_no_json=true")
