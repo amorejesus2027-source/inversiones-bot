@@ -43,6 +43,7 @@ def _conditions(features, direction):
         "atr_pct": _bucket(csi.get("atr_pct"), [(0.02, "lt0.02"), (0.05, "0.02_0.05"), (0.10, "0.05_0.10"), (float("inf"), "gte0.10")]),
         "di_alignment": "aligned" if aligned else ("opposed" if bias in {"bullish", "bearish"} else "unknown"),
         "activity": _bucket(csi.get("activity_ratio"), [(0.8, "lt0.8"), (1.2, "0.8_1.2"), (1.8, "1.2_1.8"), (float("inf"), "gte1.8")]),
+        "csi_proxy": _bucket(csi.get("csi_proxy"), [(70, "lt70"), (80, "70_80"), (float("inf"), "gt80")]),
         "score": _bucket(features.get("score"), [(85, "lt85"), (90, "85_90"), (95, "90_95"), (float("inf"), "gte95")]),
     }
 
@@ -89,7 +90,7 @@ def report_condition_learning(conn, min_samples=5):
         "minimum_samples_per_condition": int(min_samples),
         "eligible_conditions": len(eligible),
         "best_observed_conditions": eligible[:12],
-        "warning": "Descriptivo; no prueba causalidad ni cambia la estrategia activa.",
+        "warning": "Aprendizaje por operaciones liquidadas; el grupo CSI 70–80 puede bloquear entradas con historial adverso tras 5 muestras. No garantiza resultados.",
     }
     conn.execute(
         "INSERT INTO condition_learning_reports(created_at,settled_samples,report_json) VALUES (?,?,?)",
