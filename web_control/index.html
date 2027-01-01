@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101827">
+<title>Control del bot</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1220;color:#e7edf7}
+*{box-sizing:border-box}body{margin:0;padding:20px;max-width:760px;margin-inline:auto}
+header{padding:18px 0 12px}h1{font-size:1.6rem;margin:0 0 6px}.muted{color:#9aa9bd}
+.card{background:#131f31;border:1px solid #29394f;border-radius:16px;padding:18px;margin:14px 0}
+.status{display:flex;gap:10px;align-items:center;font-weight:650}.dot{width:10px;height:10px;border-radius:50%;background:#d99b35}
+label{display:block;margin:12px 0 6px;color:#b8c6d9}input,button{font:inherit;border-radius:10px;padding:11px;border:1px solid #34465f;background:#0c1727;color:#eef4ff;width:100%}
+button{margin-top:12px;background:#263b58;cursor:pointer}button:disabled,input:disabled{opacity:.55;cursor:not-allowed}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.notice{border-left:3px solid #d99b35;padding:10px 12px;background:#1c2736;border-radius:6px;color:#d8e0eb}
+small{display:block;margin-top:14px;color:#8fa0b7}
+@media(max-width:520px){body{padding:14px}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><h1>Panel de control del bot</h1><div class="muted">IQ Option · Worker Railway</div></header>
+<section class="card">
+  <div class="status"><span class="dot"></span><span id="state">Worker no conectado</span></div>
+  <p id="detail" class="muted">El panel todavía no tiene un canal de comunicación con el Worker.</p>
+  <div class="notice">Modo seguro: este panel no puede iniciar, detener ni modificar operaciones mientras no se valide la conexión privada con el Worker.</div>
+</section>
+<section class="card">
+  <h2>Acceso privado</h2>
+  <label for="token">Token de acceso del panel</label>
+  <input id="token" type="password" autocomplete="off" placeholder="Introduce el token configurado en Railway">
+  <button id="connect">Consultar estado</button>
+  <p id="result" class="muted" aria-live="polite">El token solo se conserva en memoria mientras esta página permanezca abierta.</p>
+</section>
+<section class="card">
+  <h2>Configuración</h2>
+  <div class="grid">
+    <div><label>Mercado</label><input value="Sin sincronizar" disabled></div>
+    <div><label>Monto</label><input value="Sin sincronizar" disabled></div>
+    <div><label>Temporalidad</label><input value="Sin sincronizar" disabled></div>
+    <div><label>Pares</label><input value="Sin sincronizar" disabled></div>
+  </div>
+  <button disabled>Guardar configuración</button>
+  <small>Los controles de escritura se habilitarán únicamente después de implementar y probar la sincronización real con el Worker.</small>
+</section>
+<script>
+let accessToken = "";
+const result = document.getElementById("result");
+document.getElementById("connect").addEventListener("click", async () => {
+  accessToken = document.getElementById("token").value.trim();
+  if (!accessToken) { result.textContent = "Introduce el token para consultar el estado."; return; }
+  result.textContent = "Consultando API privada…";
+  try {
+    const response = await fetch("/api/status", {headers:{Authorization:"Bearer " + accessToken}});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Error de acceso");
+    document.getElementById("state").textContent = data.worker_connected ? "Worker conectado" : "Worker no conectado";
+    document.getElementById("detail").textContent = data.message;
+    result.textContent = "API web: " + data.web_api + ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
+  } catch (error) {
+    result.textContent = "No se pudo consultar: " + error.message;
+  }
+});
+</script>
+</body>
+</html>
