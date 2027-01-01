@@ -36,7 +36,7 @@ def _ema(values, period=100):
     return current
 
 
-def history_guard_decision(outcomes, min_samples=4, max_win_rate=0.40, consecutive_losses=4):
+def history_guard_decision(outcomes, min_samples=4, max_win_rate=0.55, consecutive_losses=4):
     values = [str(v).lower() for v in (outcomes or []) if str(v).lower() in {"win", "loss"}]
     wins = sum(v == "win" for v in values)
     streak = 0
@@ -80,10 +80,19 @@ def _analyze(df, config=None, intrabar_observation=None):
     pressure_direction = -1 if down >= 3 and down_move > 0 else (1 if up >= 3 and up_move > 0 else 0)
 
     directional_bodies = [c["body"] for c in pressure if c["direction"] == pressure_direction]
-    reference_bodies = directional_bodies[:-1]
+    last_pressure_is_directional = pressure[-1]["direction"] == pressure_direction
+    # A countertrend last pressure candle is not a zero-sized pressure candle.
+    # Only compare body shrink when the final candle still belongs to the pressure leg.
+    reference_bodies = (
+        directional_bodies[:-1] if last_pressure_is_directional else directional_bodies
+    )
     reference_body = sum(reference_bodies) / len(reference_bodies) if reference_bodies else 0.0
-    last_pressure_body = pressure[-1]["body"] if pressure[-1]["direction"] == pressure_direction else 0.0
-    body_shrink = reference_body > 0 and last_pressure_body <= reference_body * 0.82
+    last_pressure_body = pressure[-1]["body"] if last_pressure_is_directional else 0.0
+    body_shrink = bool(
+        last_pressure_is_directional
+        and reference_body > 0
+        and last_pressure_body <= reference_body * 0.82
+    )
     # Compare displacement in the last two pressure candles: weaker follow-through
     # is additional evidence, but never enough without a reversal close.
     first_leg = abs(pressure[-2]["close"] - pressure[-3]["close"])
