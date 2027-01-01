@@ -2912,6 +2912,9 @@ def run():
     if REDIS_URL:
         redis_connect()
 
+    # El panel debe recibir estado y comandos incluso si IQ tarda en precalentar activos.
+    threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
+
     # Resolver el universo OTC antes del primer límite M2. Así el ciclo de
     # apertura reutiliza un catálogo caliente y no espera la consulta de activos.
     logging.info("PRECALENTAMIENTO_UNIVERSO_OTC | inicio=true")
@@ -2929,7 +2932,6 @@ def run():
     stream_ready = start_candle_streams(warm_pairs) if warm_pairs else False
     logging.info("CANDLE_STREAM_PREWARM | activo=%s", stream_ready)
 
-    threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
     threading.Thread(target=intrabar_worker, name="intrabar-sampler", daemon=True).start()
     logging.info(
         "Bot listo | OTC TURBO | pares requeridos=%s | máximo %s orden(es) por minuto | "
