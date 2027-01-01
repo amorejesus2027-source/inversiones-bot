@@ -9,6 +9,7 @@ import threading
 WORKER_STATE = None
 WORKER_LAST_SEEN = 0.0
 PENDING_COMMAND = None
+LAST_COMMAND_RESULT = None
 COMMAND_LOCK = threading.Lock()
 WORKER_LOCK = threading.Lock()
 
@@ -74,6 +75,7 @@ class Handler(BaseHTTPRequestHandler):
                 "worker_last_seen_seconds": round(age, 1) if age is not None else None,
                 "control_enabled": True,
                 "pending_command": bool(PENDING_COMMAND),
+                "last_command_result": LAST_COMMAND_RESULT,
                 "worker": state if connected else None,
                 "message": (
                     "Worker conectado; estado y controles remotos disponibles."
@@ -94,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
     def do_POST(self):
-        global PENDING_COMMAND, WORKER_STATE, WORKER_LAST_SEEN
+        global PENDING_COMMAND, WORKER_STATE, WORKER_LAST_SEEN, LAST_COMMAND_RESULT
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
@@ -123,7 +125,40 @@ class Handler(BaseHTTPRequestHandler):
                     WORKER_LAST_SEEN = time.time()
                 with COMMAND_LOCK:
                     command = PENDING_COMMAND
-                    PENDING_COMMAND = None
+                    if isinstance(command, dict):
+                        action = command.get("action")
+                        confirmed = False
+                        if action == "start":
+                            confirmed = state.get("trading_enabled") is True and state.get("worker_paused") is False
+                        elif action == "stop":
+                            confirmed = state.get("trading_enabled") is False and state.get("worker_paused") is True
+                        elif action == "pause":
+                            confirmed = state.get("worker_paused") is True
+                        elif action == "resume":
+                            confirmed = state.get("worker_paused") is False
+                        elif action == "trading_on":
+                            confirmed = state.get("trading_enabled") is True
+                        elif action == "trading_off":
+                            confirmed = state.get("trading_enabled") is False
+                        elif action == "configure":
+                            cfg = command.get("config") or {}
+                            confirmed = (
+                                state.get("market_mode") == cfg.get("market_mode")
+                                and state.get("amount") == cfg.get("amount")
+                                and state.get("expiry_minutes") == cfg.get("expiry_minutes")
+                                and state.get("configured_pairs") == cfg.get("pairs")
+                            )
+                        if confirmed:
+                            LAST_COMMAND_RESULT = {
+                                "action": action, "status": "confirmed",
+                                "confirmed_at": int(time.time()),
+                                "trading_enabled": state.get("trading_enabled"),
+                                "worker_paused": state.get("worker_paused")
+                            }
+                            PENDING_COMMAND = None
+                            command = None
+                    elif LAST_COMMAND_RESULT is None:
+                        LAST_COMMAND_RESULT = {"status": "idle"}
                 self._json(200, {"accepted": True, "command": command})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
