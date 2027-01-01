@@ -17,6 +17,7 @@ from iqoptionapi.stable_api import IQ_Option
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
 from strategy import get_reversal_analysis, history_guard_decision
+from csi import calculate_csi_components
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
 from evolution import init_evolution, active_config, record_features, run_evolution
 from candle_memory import init_candle_memory, record_candle_sequence
@@ -2946,6 +2947,21 @@ def run():
                         ) or {}
                         signal = analysis_result.pop("signal", None)
                         diag = analysis_result
+                        # CSI clásico requiere margen, comisión y valor monetario del punto.
+                        # IQ Option Turbo no expone esos datos; registramos componentes
+                        # Wilder y un proxy normalizado, solo en observación, sin alterar score.
+                        try:
+                            diag["csi_metrics"] = calculate_csi_components(df, period=14)
+                        except Exception:
+                            logging.exception("No se pudo calcular CSI/ADXR/ATR para %s", pair)
+                            diag["csi_metrics"] = {
+                                "status": "calculation_error", "csi": None,
+                                "csi_classic": None, "csi_proxy": None,
+                                "adxr": None, "atr": None, "atr_pct": None,
+                                "directional_bias": None, "confirmed": False,
+                                "score_adjustment": 0.0,
+                                "use": "shadow_observation_only",
+                            }
                         if diag.get("candidate_logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
                             logging.info(
                                 "BREAKOUT_EXHAUSTION_FILTER | par=%s | dirección=%s | bloqueada=%s | "
@@ -2967,12 +2983,14 @@ def run():
                         diag["intrabar_observation"] = intrabar_observation
                         csi_log = diag.get("csi_metrics") or {}
                         logging.info(
-                            "CSI_ANALYSIS | par=%s | estado=%s | CSI=%s | ADXR=%s | ATR_pct=%s | "
-                            "relación=%s | sesgo_DI=%s | confirmado=%s | ajuste_score=%s",
-                            pair, csi_log.get("status"), csi_log.get("csi"),
-                            csi_log.get("adxr"), csi_log.get("atr_pct"),
+                            "CSI_ANALYSIS | par=%s | estado=%s | CSI_clasico=%s | CSI_proxy=%s | "
+                            "ADXR=%s | ATR=%s | ATR_pct=%s | actividad=%s | sesgo_DI=%s | "
+                            "confirmado=%s | uso=%s",
+                            pair, csi_log.get("status"), csi_log.get("csi_classic"),
+                            csi_log.get("csi_proxy"), csi_log.get("adxr"),
+                            csi_log.get("atr"), csi_log.get("atr_pct"),
                             csi_log.get("activity_ratio"), csi_log.get("directional_bias"),
-                            csi_log.get("confirmed"), csi_log.get("score_adjustment")
+                            csi_log.get("confirmed"), csi_log.get("use")
                         )
                         save_m5_telemetry(pair, candle_from, diag)
                         # Una línea JSON por par y vela: historial M2 completo recibido
