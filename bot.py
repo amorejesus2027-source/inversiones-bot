@@ -3459,20 +3459,53 @@ def run():
                             }
                         # Telemetría visual; no interviene en decisiones de trading.
                         try:
-                            rows = df.tail(24)[["from", "open", "high", "low", "close"]].to_dict("records")
+                            rows = df.tail(120)[["from", "open", "high", "low", "close"]].to_dict("records")
+                            live_candle = None
+                            try:
+                                live_feed = iq.get_realtime_candles(pair, TIMEFRAME) if iq is not None else {}
+                                if isinstance(live_feed, dict) and live_feed:
+                                    live_items = []
+                                    for live_key, live_value in live_feed.items():
+                                        if not isinstance(live_value, dict):
+                                            continue
+                                        live_from = int(float(live_value.get("from", live_key)))
+                                        if live_from > 10**12:
+                                            live_from //= 1000
+                                        live_items.append({
+                                            "from": live_from,
+                                            "open": float(live_value["open"]),
+                                            "high": float(live_value.get("max", live_value.get("high"))),
+                                            "low": float(live_value.get("min", live_value.get("low"))),
+                                            "close": float(live_value["close"]),
+                                            "forming": live_from + TIMEFRAME > int(time.time()),
+                                        })
+                                    if live_items:
+                                        live_candle = max(live_items, key=lambda item: item["from"])
+                            except Exception:
+                                logging.debug("PANEL_LIVE_CANDLE_UNAVAILABLE | par=%s", pair)
+                            chart_rows = list(rows)
+                            if live_candle and (not chart_rows or int(chart_rows[-1]["from"]) != live_candle["from"]):
+                                chart_rows.append(live_candle)
+                            elif live_candle and chart_rows:
+                                chart_rows[-1] = live_candle
                             snapshot = {
-                                "updated_at": int(time.time()),
-                                "csi_metrics": diag.get("csi_metrics") or {},
+                                "updated_at": time.time(),
+                                "data_source": "IQ_OPTION_WORKER_REALTIME_CANDLES",
+                                "timeframe_seconds": int(TIMEFRAME),
                                 "candles": [
                                     {"from": int(row["from"]), "open": float(row["open"]),
                                      "high": float(row["high"]), "low": float(row["low"]),
-                                     "close": float(row["close"])} for row in rows
+                                     "close": float(row["close"]),
+                                     **({"forming": bool(row.get("forming", False))} if "forming" in row else {})}
+                                    for row in chart_rows
                                 ],
+                                "csi_metrics": diag.get("csi_metrics") or {},
                                 "last_analysis": {
                                     "direction": (signal[0] if signal else diag.get("candidate_direction")),
                                     "candidate_direction": diag.get("candidate_direction"),
                                     "signal_active": bool(signal),
                                     "signal_type": ("CALL" if signal and str(signal[0]).lower() == "call" else "PUT" if signal else "NONE"),
+                                    "signal_candle_from": int(candle_from) if signal else None,
                                     "score": diag.get("score"),
                                     "structure": diag.get("market_structure"),
                                     "reasons": (diag.get("reasons") or [])[:4],
