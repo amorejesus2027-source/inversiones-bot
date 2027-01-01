@@ -3431,7 +3431,10 @@ def run():
                                      "close": float(row["close"])} for row in rows
                                 ],
                                 "last_analysis": {
-                                    "direction": diag.get("candidate_direction"),
+                                    "direction": (signal[0] if signal else diag.get("candidate_direction")),
+                                    "candidate_direction": diag.get("candidate_direction"),
+                                    "signal_active": bool(signal),
+                                    "signal_type": ("CALL" if signal and str(signal[0]).lower() == "call" else "PUT" if signal else "NONE"),
                                     "score": diag.get("score"),
                                     "structure": diag.get("market_structure"),
                                     "reasons": (diag.get("reasons") or [])[:4],
