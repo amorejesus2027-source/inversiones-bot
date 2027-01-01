@@ -994,6 +994,25 @@ def _get_betinfo_bounded(order_id, timeout=None):
             payload = getattr(game_betinfo, "dict", None)
             if state is not None:
                 result["value"] = (state, payload)
+            else:
+                # Registrar solo metadatos de diagnóstico; nunca el contenido del payload.
+                try:
+                    payload_keys = list(payload.keys())[:12] if isinstance(payload, dict) else []
+                    requested_id_present = (
+                        isinstance(payload, dict)
+                        and any(str(key) == str(order_id) for key in payload.keys())
+                    )
+                except Exception:
+                    payload_keys = []
+                    requested_id_present = False
+                logging.warning(
+                    "BETINFO_NO_SUCCESS_STATE | id=%s | state_type=%s | payload_type=%s | payload_keys=%s | id_match=%s",
+                    order_id,
+                    type(state).__name__,
+                    type(payload).__name__,
+                    payload_keys,
+                    requested_id_present,
+                )
         except Exception as exc:
             result["error"] = exc
         finally:
