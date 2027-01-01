@@ -1016,8 +1016,12 @@ def _get_betinfo_bounded(order_id, timeout=None):
 
 
 def settle_pending_trades():
-    """Liquida operaciones aceptadas usando exclusivamente el ledger SQLite local."""
-    global LAST_RESULT_CHECK
+    """Liquida operaciones aceptadas usando exclusivamente el ledger SQLite local.
+
+    El cursor rota el lote para que una orden antigua sin respuesta del broker
+    no monopolice los cuatro espacios de consulta ni retrase las operaciones nuevas.
+    """
+    global LAST_RESULT_CHECK, LAST_SETTLEMENT_ROW_ID
     now = time.time()
     if now - LAST_RESULT_CHECK < RESULT_CHECK_INTERVAL:
         return
@@ -1030,22 +1034,35 @@ def settle_pending_trades():
 
     try:
         with LOCAL_DB_LOCK:
+            select_sql = """SELECT id, order_id, pair, direction, amount, created_at,
+                                   expires_at, entry_reference_price, score, strategy, features_json,
+                                   actual_entry_price, entry_price_source
+                            FROM worker_trades
+                            WHERE status='accepted'
+                              AND outcome IS NULL
+                              AND order_id IS NOT NULL
+                              AND expires_at <= ?
+                              AND id > ?
+                            ORDER BY id ASC
+                            LIMIT ?"""
             pending = local_conn.execute(
-                """SELECT id, order_id, pair, direction, amount, created_at,
-                          expires_at, entry_reference_price, score, strategy, features_json,
-                          actual_entry_price, entry_price_source
-                   FROM worker_trades
-                   WHERE status='accepted'
-                     AND outcome IS NULL
-                     AND order_id IS NOT NULL
-                     AND expires_at <= ?
-                   ORDER BY created_at ASC
-                   LIMIT ?""",
-                (now - 5.0, MAX_SETTLEMENTS_PER_PASS),
+                select_sql, (now - 5.0, int(LAST_SETTLEMENT_ROW_ID), MAX_SETTLEMENTS_PER_PASS)
             ).fetchall()
+            # Al llegar al final, vuelve al inicio para reintentar pendientes antiguos.
+            # Las nuevas filas siempre quedan por delante del cursor y no se atascan
+            # detrás de un ID cuya consulta al broker no responde.
+            if not pending and LAST_SETTLEMENT_ROW_ID:
+                pending = local_conn.execute(
+                    select_sql, (now - 5.0, 0, MAX_SETTLEMENTS_PER_PASS)
+                ).fetchall()
+            if pending:
+                LAST_SETTLEMENT_ROW_ID = int(pending[-1][0])
         if not pending:
             return
-        logging.info("LIQUIDACION_LOCAL | pendientes_vencidas=%s | lote=%s", len(pending), len(pending))
+        logging.info(
+            "LIQUIDACION_LOCAL | pendientes_vencidas=%s | lote=%s | cursor_fila=%s",
+            len(pending), len(pending), LAST_SETTLEMENT_ROW_ID
+        )
     except Exception:
         logging.exception("No se pudieron leer operaciones vencidas del ledger SQLite.")
         return
