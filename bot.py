@@ -3066,7 +3066,7 @@ def run():
                                 ).fetchall()
                             history_guard = history_guard_decision(
                                 [row[0] for row in recent_rows],
-                                min_samples=6, max_win_rate=0.35, consecutive_losses=4
+                                min_samples=4, max_win_rate=0.35, consecutive_losses=4
                             )
                         diag["history_guard"] = history_guard
                         if history_guard.get("blocked"):
