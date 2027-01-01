@@ -1390,6 +1390,8 @@ def heartbeat_worker():
                 "iq_connected": iq_connected,
                 "trading_enabled": bool(TRADING_ENABLED),
                 "account_mode": "PRACTICE",
+                "market_mode": "OTC",
+                "amount": float(BASE_AMOUNT),
                 "timeframe_seconds": int(TIMEFRAME),
                 "expiry_minutes": int(EXPIRATION),
                 "pair_count": len(PARES),
