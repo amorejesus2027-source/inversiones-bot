@@ -97,3 +97,42 @@ def report_condition_learning(conn, min_samples=5):
     )
     conn.commit()
     return report
+
+
+
+def csi_history_policy(conn, pair, direction, metrics, min_samples=5):
+    """Use only broker-settled trades in the same pair/side/CSI 70–80 bucket.
+
+    A poor group is blocked only after the minimum sample; small groups remain
+    observational and never get treated as proof of a profitable edge.
+    """
+    proxy = _number((metrics or {}).get("csi_proxy"))
+    if conn is None or proxy is None or not 70.0 <= proxy <= 80.0:
+        return {"blocked": False, "status": "not_applicable", "samples": 0}
+    rows = conn.execute(
+        """SELECT outcome, result_profit, features_json FROM worker_trades
+           WHERE status='accepted' AND outcome IN ('win','loss')
+             AND result_profit IS NOT NULL AND pair=? AND LOWER(direction)=LOWER(?)
+           ORDER BY closed_at DESC LIMIT 300""",
+        (str(pair), str(direction)),
+    ).fetchall()
+    matching = []
+    for outcome, profit, raw in rows:
+        try:
+            saved = json.loads(raw or "{}")
+            old = _number(((saved.get("csi_metrics") or {}).get("csi_proxy")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if old is not None and 70.0 <= old <= 80.0:
+            matching.append((str(outcome).lower(), float(profit or 0.0)))
+    n = len(matching)
+    wins = sum(1 for outcome, _ in matching if outcome == "win")
+    net = sum(profit for _, profit in matching)
+    rate = 100.0 * wins / n if n else 0.0
+    blocked = n >= int(min_samples) and (rate < 55.0 or net <= 0.0)
+    return {
+        "blocked": blocked, "status": "blocked_adverse_history" if blocked else ("evidence_positive" if n >= int(min_samples) else "collecting_samples"),
+        "samples": n, "wins": wins, "losses": n-wins,
+        "win_rate_pct": round(rate, 2), "net_profit": round(net, 2),
+        "minimum_samples": int(min_samples), "band": "70_80",
+    }
