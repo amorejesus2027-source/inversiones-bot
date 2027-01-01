@@ -3,124 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#101827">
-<title>Control del bot</title>
+<meta name="theme-color" content="#07111f">
+<title>AI Trading Desk · IQ Option</title>
 <style>
-:root{color-scheme:dark;font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#0b1220;color:#e7edf7}
-*{box-sizing:border-box}body{margin:0;padding:20px;max-width:760px;margin-inline:auto}
-header{padding:18px 0 12px}h1{font-size:1.6rem;margin:0 0 6px}.muted{color:#9aa9bd}
-.card{background:#131f31;border:1px solid #29394f;border-radius:16px;padding:18px;margin:14px 0}
-.status{display:flex;gap:10px;align-items:center;font-weight:650}.dot{width:10px;height:10px;border-radius:50%;background:#d99b35}
-label{display:block;margin:12px 0 6px;color:#b8c6d9}input,button{font:inherit;border-radius:10px;padding:11px;border:1px solid #34465f;background:#0c1727;color:#eef4ff;width:100%}
-button{margin-top:12px;background:#263b58;cursor:pointer}button:disabled,input:disabled{opacity:.55;cursor:not-allowed}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.notice{border-left:3px solid #d99b35;padding:10px 12px;background:#1c2736;border-radius:6px;color:#d8e0eb}
-small{display:block;margin-top:14px;color:#8fa0b7}
-@media(max-width:520px){body{padding:14px}.grid{grid-template-columns:1fr}}
+:root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:#07111f;color:#e8f1ff;--panel:#0d1b2d;--line:#1d3854;--muted:#91a8c2;--cyan:#39d9ff;--blue:#438cff;--green:#39e6aa;--amber:#ffc66b;--red:#ff6b82}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -20%,#163a5b 0,transparent 48%),linear-gradient(145deg,#07111f,#08182a 55%,#07111f);padding:24px}
+main{max-width:1240px;margin:auto}header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0 24px}h1{font-size:clamp(1.55rem,3vw,2.2rem);letter-spacing:.04em;margin:0}.eyebrow{font-size:.72rem;letter-spacing:.2em;color:var(--cyan);font-weight:800;margin-bottom:7px}.subtitle{color:var(--muted);margin-top:7px}.top-right{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}.pill{border:1px solid var(--line);background:#0c2034;border-radius:99px;padding:8px 12px;color:#c4d8ed;font-size:.82rem}.pill b{color:var(--green)}
+.layout{display:grid;grid-template-columns:1.25fr .75fr;gap:16px}.card{background:linear-gradient(145deg,rgba(17,37,59,.96),rgba(10,25,43,.96));border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:0 14px 45px #0004,inset 0 1px #ffffff08}.card h2{font-size:1rem;margin:0 0 16px;letter-spacing:.03em}.wide{grid-column:1/-1}.muted{color:var(--muted)}.small{font-size:.82rem}.statusline{display:flex;align-items:center;gap:10px;font-weight:750}.dot{width:10px;height:10px;border-radius:50%;background:var(--amber);box-shadow:0 0 14px currentColor}.dot.online{background:var(--green);color:var(--green)}.dot.offline{background:var(--amber);color:var(--amber)}
+.hero{display:grid;grid-template-columns:180px 1fr;gap:22px;align-items:center}.orb{width:164px;height:164px;border-radius:50%;display:grid;place-items:center;position:relative;background:radial-gradient(circle,#102d48 0 48%,transparent 49%),conic-gradient(var(--cyan) 0deg,#235b86 95deg,#17304a 180deg,#1b6b83 280deg,var(--cyan) 360deg);box-shadow:0 0 28px #20cfff35,inset 0 0 20px #07111f}.orb:before{content:"";position:absolute;inset:8px;border:1px solid #69e6ff66;border-radius:50%;box-shadow:0 0 18px #2ddcff44}.orb-inner{text-align:center;z-index:1}.orb strong{display:block;font-size:1.15rem}.orb span{font-size:.72rem;color:var(--muted)}.metric-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.metric{background:#081728;border:1px solid #1a344e;border-radius:12px;padding:13px}.metric label{display:block;color:var(--muted);font-size:.75rem;margin-bottom:7px}.metric strong{font-size:1.02rem}.actions{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}button,input{font:inherit;border-radius:11px;padding:12px 14px;border:1px solid #2a4968;background:#0a1b2e;color:#eef7ff;width:100%}button{cursor:pointer;font-weight:800;letter-spacing:.03em;transition:.18s}button:hover:not(:disabled){transform:translateY(-1px);filter:brightness(1.15)}button:disabled{opacity:.4;cursor:not-allowed}.start{background:linear-gradient(110deg,#087d79,#12b88d);border-color:#28d5b0;color:#041b1b}.stop{background:linear-gradient(110deg,#783449,#b84a61);border-color:#ec7990}.notice{margin-top:14px;padding:12px 14px;border-left:3px solid var(--amber);background:#18283a;border-radius:8px;color:#cbd8e8;font-size:.85rem}.chartbox{height:210px;border:1px dashed #2a4968;border-radius:14px;background:repeating-linear-gradient(0deg,transparent 0 41px,#1a3046 42px),repeating-linear-gradient(90deg,transparent 0 70px,#142b41 71px);display:grid;place-items:center;text-align:center;padding:20px;color:var(--muted)}.chartbox strong{display:block;color:#dcecff;margin-bottom:7px}.csi-value{font-size:2rem;font-weight:850;color:#dcecff}.csi-track{height:8px;border-radius:9px;background:#1a3047;overflow:hidden;margin:12px 0}.csi-track span{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--blue),var(--cyan))}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:620px;font-size:.88rem}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid #1b334b}th{color:#8faac6;font-size:.74rem;text-transform:uppercase;letter-spacing:.08em}td{color:#dbe9f7}.positive{color:var(--green)}.negative{color:var(--red)}.auth{display:grid;grid-template-columns:1fr auto;gap:10px}.auth button{width:auto}.footer{color:#718ba6;text-align:center;font-size:.75rem;padding:22px}
+@media(max-width:800px){body{padding:14px}.layout{grid-template-columns:1fr}.wide{grid-column:auto}.hero{grid-template-columns:1fr;text-align:center}.orb{margin:auto}.metric-grid{max-width:500px;margin:auto}.top-right{justify-content:flex-start}header{align-items:flex-start;flex-direction:column}.actions{grid-template-columns:1fr 1fr}}
+@media(max-width:420px){.actions{grid-template-columns:1fr}.auth{grid-template-columns:1fr}.auth button{width:100%}.metric-grid{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
-<header><h1>Panel de control del bot</h1><div class="muted">IQ Option · Worker Railway</div></header>
+<main>
+<header><div><div class="eyebrow">INTELLIGENT EXECUTION TERMINAL</div><h1>AI TRADING DESK</h1><div class="subtitle">IQ Option · Railway Worker · Panel privado</div></div><div class="top-right"><span class="pill">WEB <b id="web-status">ONLINE</b></span><span class="pill">WORKER <b id="worker-pill">SIN CONECTAR</b></span></div></header>
+<div class="layout">
 <section class="card">
-  <div class="status"><span class="dot"></span><span id="state">Worker no conectado</span></div>
-  <p id="detail" class="muted">El panel todavía no tiene un canal de comunicación con el Worker.</p>
-  <div class="notice">Control remoto protegido. Los comandos se aplican cuando el Worker confirma el siguiente heartbeat; si pierde conexión, no se envían órdenes nuevas.</div>
-  <div class="grid">
-    <button id="stop">DETENER bot</button><button id="start">INICIAR bot</button>
-  </div>
-  <p id="control-result" class="muted" aria-live="polite">Los controles requieren conexión autenticada con el Worker.</p>
+<h2>ESTADO DEL SISTEMA</h2>
+<div class="hero"><div class="orb"><div class="orb-inner"><strong id="activity">ESPERA</strong><span>ACTIVIDAD DEL BOT</span></div></div>
+<div><div class="statusline"><span id="worker-dot" class="dot offline"></span><span id="state">Worker esperando conexión</span></div><p id="detail" class="muted small">Introduce el token privado y consulta el estado para conectar el panel.</p>
+<div class="metric-grid"><div class="metric"><label>IQ OPTION</label><strong id="iq-status">Sin confirmar</strong></div><div class="metric"><label>TRADING</label><strong id="trade-status">Sin confirmar</strong></div><div class="metric"><label>ÚLTIMO HEARTBEAT</label><strong id="last-seen">—</strong></div><div class="metric"><label>CUENTA</label><strong id="account">—</strong></div></div></div></div>
+<div class="actions"><button class="stop" id="stop" disabled>DETENER BOT</button><button class="start" id="start" disabled>INICIAR BOT</button></div>
+<div class="notice">Los controles requieren autenticación y un heartbeat reciente. Cada comando espera confirmación del Worker; si no hay conexión, no se envía.</div><p id="control-result" class="muted small" aria-live="polite">Controles bloqueados hasta confirmar la conexión.</p>
 </section>
-<section class="card">
-  <h2>Últimas operaciones</h2>
-  <p class="muted">Datos del ledger del Worker. Los resultados solo aparecen cuando IQ Option confirma el cierre.</p>
-  <div style="overflow-x:auto">
-    <table style="width:100%;border-collapse:collapse;font-size:.9rem">
-      <thead><tr><th>Hora</th><th>Par</th><th>Dirección</th><th>Estado</th><th>Resultado</th></tr></thead>
-      <tbody id="trades-body"><tr><td colspan="5" class="muted">Esperando datos del Worker.</td></tr></tbody>
-    </table>
-  </div>
-</section>
-<section class="card">
-  <h2>Acceso privado</h2>
-  <label for="token">Token de acceso del panel</label>
-  <input id="token" type="password" autocomplete="off" placeholder="Introduce el token configurado en Railway">
-  <button id="connect">Consultar estado</button>
-  <p id="result" class="muted" aria-live="polite">El token solo se conserva en memoria mientras esta página permanezca abierta.</p>
-</section>
-<section class="card">
-  <h2>Configuración</h2>
-  <div class="grid">
-    <div><label>Mercado</label><input id="cfg-market" value="Esperando Worker" disabled></div>
-    <div><label>Cuenta</label><input id="cfg-account" value="Esperando Worker" disabled></div>
-    <div><label>Monto por operación</label><input id="cfg-amount" value="Esperando Worker" disabled></div>
-    <div><label>Temporalidad</label><input id="cfg-timeframe" value="Esperando Worker" disabled></div>
-    <div><label>Vencimiento</label><input id="cfg-expiry" value="Esperando Worker" disabled></div>
-    <div><label>Pares detectados</label><input id="cfg-count" value="Esperando Worker" disabled></div>
-  </div>
-  <label for="cfg-pairs">Lista de pares reportados por el Worker</label>
-  <textarea id="cfg-pairs" rows="4" disabled placeholder="Esperando datos del Worker"></textarea>
-  <button disabled>Guardar configuración (aún no disponible)</button>
-  <small>Estos datos son de solo lectura y reflejan la configuración activa reportada por el Worker. Los cambios desde el panel todavía no están habilitados.</small>
-</section>
+<section class="card"><h2>CSI · COMMODITY SELECTION INDEX</h2><div class="csi-value" id="csi-value">N/D</div><div class="muted small" id="csi-state">El Worker aún no publica el valor CSI en el estado del panel.</div><div class="csi-track"><span id="csi-bar"></span></div><div class="metric-grid"><div class="metric"><label>SEÑAL CSI</label><strong id="csi-signal">No disponible</strong></div><div class="metric"><label>CONFIRMACIÓN</label><strong id="csi-confirm">Pendiente</strong></div></div><p class="muted small">No se inventan valores: el indicador se mostrará cuando la API reciba sus datos reales.</p></section>
+<section class="card wide"><h2>PRECIO Y SEÑALES · VELAS</h2><div class="chartbox"><div><strong>Gráfico en espera de datos</strong>El Worker todavía no expone las velas al panel. La conexión de datos se añadirá sin alterar las reglas de entrada.</div></div><p class="muted small">Estructura · continuidad · ruptura · confirmación de vela</p></section>
+<section class="card wide"><h2>ÚLTIMAS OPERACIONES</h2><p class="muted small">Ledger del Worker. Ganancias, pérdidas y empates solo se muestran cuando IQ Option confirma la liquidación.</p><div class="table-wrap"><table><thead><tr><th>Hora</th><th>Par</th><th>Dirección</th><th>Estado</th><th>Resultado</th></tr></thead><tbody id="trades-body"><tr><td colspan="5" class="muted">Esperando datos autenticados del Worker.</td></tr></tbody></table></div></section>
+<section class="card wide"><h2>CONEXIÓN PRIVADA</h2><label for="token" class="muted small">Token de acceso configurado en Railway</label><div class="auth"><input id="token" type="password" autocomplete="off" placeholder="Pega aquí tu token privado"><button id="connect">CONECTAR / CONSULTAR</button></div><p id="result" class="muted small" aria-live="polite">El token se conserva solo en memoria mientras esta página permanezca abierta.</p></section>
+<section class="card wide"><h2>CONFIGURACIÓN ACTIVA · SOLO LECTURA</h2><div class="metric-grid"><div class="metric"><label>MERCADO</label><strong id="market">—</strong></div><div class="metric"><label>IMPORTE</label><strong id="amount">—</strong></div><div class="metric"><label>TEMPORALIDAD</label><strong id="timeframe">—</strong></div><div class="metric"><label>VENCIMIENTO</label><strong id="expiry">—</strong></div><div class="metric"><label>PARES</label><strong id="pair-count">—</strong></div><div class="metric"><label>UMBRAL</label><strong>85 · SIN CAMBIOS</strong></div></div><p id="pairs" class="muted small">Pares: esperando Worker.</p></section>
+</div><div class="footer">AI TRADING DESK · Interfaz de supervisión · La interfaz no modifica la estrategia</div>
+</main>
 <script>
-let accessToken = "";
-const result = document.getElementById("result");
-document.getElementById("connect").addEventListener("click", async () => {
-  accessToken = document.getElementById("token").value.trim();
-  if (!accessToken) { result.textContent = "Introduce el token para consultar el estado."; return; }
-  result.textContent = "Consultando API privada…";
-  try {
-    const response = await fetch("/api/status", {headers:{Authorization:"Bearer " + accessToken}});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "Error de acceso");
-    document.getElementById("state").textContent = data.worker_connected ? "Worker conectado" : "Worker no conectado";
-    const worker = data.worker || null;
-    document.getElementById("start").disabled = !data.worker_connected;
-    document.getElementById("stop").disabled = !data.worker_connected;
-    document.getElementById("detail").textContent = worker
-      ? data.message + " IQ Option: " + (worker.iq_connected ? "conectado" : "desconectado") +
-        ". Bot: " + (worker.worker_paused ? "pausado" : "en ejecución") + ". Compras: " + (worker.trading_enabled ? "habilitadas" : "deshabilitadas") + "."
-      : data.message;
-    document.getElementById("cfg-market").value = worker ? (worker.market_mode || "N/D") : "Sin conexión";
-    document.getElementById("cfg-account").value = worker ? (worker.account_mode || "N/D") : "Sin conexión";
-    document.getElementById("cfg-amount").value = worker && worker.amount != null ? String(worker.amount) + " USD" : "N/D";
-    document.getElementById("cfg-timeframe").value = worker && worker.timeframe_seconds ? String(worker.timeframe_seconds / 60) + " minutos" : "N/D";
-    document.getElementById("cfg-expiry").value = worker && worker.expiry_minutes ? String(worker.expiry_minutes) + " minutos" : "N/D";
-    document.getElementById("cfg-count").value = worker ? String(worker.pair_count ?? 0) : "Sin conexión";
-    document.getElementById("cfg-pairs").value = worker && Array.isArray(worker.pairs) ? worker.pairs.join(", ") : "Sin datos";
-    if (worker && Array.isArray(worker.recent_trades)) {
-      const rows = worker.recent_trades;
-      document.getElementById("trades-body").innerHTML = rows.length ? rows.map(t => {
-        const when = t.created_at ? new Date(Number(t.created_at) * 1000).toLocaleTimeString("es-CO", {hour:"2-digit",minute:"2-digit"}) : "—";
-        const status = t.outcome ? (t.outcome === "win" ? "Ganada" : t.outcome === "loss" ? "Perdida" : "Empate") : (t.status === "accepted" ? "Aceptada · pendiente" : t.status === "rejected" ? "Rechazada" : (t.status || "Pendiente"));
-        const result = t.result_profit == null ? "Sin confirmar" : ((Number(t.result_profit) > 0 ? "+" : "") + Number(t.result_profit).toFixed(2) + " USD");
-        return "<tr><td>" + when + "</td><td>" + (t.pair || "—") + "</td><td>" + (t.direction || "—") + "</td><td>" + status + "</td><td>" + result + "</td></tr>";
-      }).join("") : '<tr><td colspan="5" class="muted">Todavía no hay operaciones registradas.</td></tr>';
-    } else {
-      document.getElementById("trades-body").innerHTML = '<tr><td colspan="5" class="muted">Worker desconectado o sin datos recientes.</td></tr>';
-    }
-    result.textContent = "API web: " + data.web_api +
-      ". Worker: " + (data.worker_connected ? "conectado" : "no conectado") +
-      ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
-  } catch (error) {
-    result.textContent = "No se pudo consultar: " + error.message;
-  }
-});
-async function sendControl(action) {
-  if (!accessToken) { result.textContent = "Primero consulta el estado con tu token."; return; }
-  const label = {start:"INICIAR bot y habilitar operaciones",stop:"DETENER bot y bloquear nuevas operaciones"}[action];
-  if (!confirm("¿Confirmas: " + label + "?")) return;
-  const output = document.getElementById("control-result");
-  output.textContent = "Enviando comando autenticado…";
-  try {
-    const response = await fetch("/api/control", {method:"POST",headers:{"Authorization":"Bearer " + accessToken,"Content-Type":"application/json"},body:JSON.stringify({action})});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.message || data.error || "No se pudo enviar");
-    output.textContent = "Comando recibido por el panel. Esperando confirmación del Worker; consulta el estado para verificar el cambio.";
-  } catch (error) { output.textContent = "Comando no aplicado: " + error.message; }
-}
-for (const [id,action] of [["start","start"],["stop","stop"]]) {
-  document.getElementById(id).addEventListener("click", () => sendControl(action));
-}
+let accessToken="", pollHandle=null;
+const $=id=>document.getElementById(id);
+const esc=value=>String(value??"—").replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+function setConnection(connected){$("worker-dot").className="dot "+(connected?"online":"offline");$("worker-pill").textContent=connected?"CONECTADO":"SIN CONECTAR";$("state").textContent=connected?"Worker conectado":"Worker esperando conexión";$("activity").textContent=connected?"ACTIVO":"ESPERA";$("start").disabled=!connected;$("stop").disabled=!connected;}
+function renderTrades(rows){const body=$("trades-body");body.replaceChildren();if(!Array.isArray(rows)||!rows.length){const tr=document.createElement("tr"),td=document.createElement("td");td.colSpan=5;td.className="muted";td.textContent="Todavía no hay operaciones registradas.";tr.append(td);body.append(tr);return;}for(const t of rows){const tr=document.createElement("tr");const stamp=Number(t.created_at);const when=Number.isFinite(stamp)&&stamp>0?new Date(stamp*1000).toLocaleTimeString("es-CO",{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"—";const status=t.outcome?(t.outcome==="win"?"Ganada":t.outcome==="loss"?"Perdida":"Empate"):(t.status==="accepted"?"Aceptada · pendiente":t.status==="rejected"?"Rechazada":t.status||"Pendiente");const profit=t.result_profit==null?"Sin confirmar":(Number(t.result_profit)>0?"+":"")+Number(t.result_profit).toFixed(2)+" USD";[when,t.pair,t.direction,status,profit].forEach((v,i)=>{const td=document.createElement("td");td.textContent=v??"—";if(i===4&&t.result_profit!=null)td.className=Number(t.result_profit)>=0?"positive":"negative";tr.append(td);});body.append(tr);}}
+async function refresh(){if(!accessToken)return;try{const response=await fetch("/api/status",{headers:{Authorization:"Bearer "+accessToken},cache:"no-store"});const data=await response.json();if(!response.ok)throw new Error(data.error||"Error de acceso");const worker=data.worker||null,connected=!!data.worker_connected;setConnection(connected);$("web-status").textContent=data.web_api||"ONLINE";$("detail").textContent=data.message||"Estado recibido.";if(worker){$("iq-status").textContent=worker.iq_connected?"Conectado":"Desconectado";$("trade-status").textContent=worker.trading_enabled?"Habilitado":"Deshabilitado";$("account").textContent=worker.account_mode||"N/D";$("last-seen").textContent=data.worker_last_seen_seconds!=null?Math.round(data.worker_last_seen_seconds)+" s":"Ahora";$("market").textContent=worker.market_mode||"N/D";$("amount").textContent=worker.amount!=null?worker.amount+" USD":"N/D";$("timeframe").textContent=worker.timeframe_seconds?worker.timeframe_seconds/60+" min":"N/D";$("expiry").textContent=worker.expiry_minutes?worker.expiry_minutes+" min":"N/D";$("pair-count").textContent=worker.pair_count??0;$("pairs").textContent="Pares: "+(Array.isArray(worker.pairs)?worker.pairs.join(", "):"N/D");renderTrades(worker.recent_trades);}else{$("iq-status").textContent="Sin confirmar";$("trade-status").textContent="Sin confirmar";$("last-seen").textContent=data.worker_last_seen_seconds!=null?Math.round(data.worker_last_seen_seconds)+" s":"Sin heartbeat";$("account").textContent="—";renderTrades([]);}const csi=worker&&worker.csi_value;if(typeof csi==="number"&&Number.isFinite(csi)){$("csi-value").textContent=csi.toFixed(2);$("csi-state").textContent="Valor recibido del Worker";$("csi-bar").style.width=Math.max(0,Math.min(100,csi))+"%";$("csi-signal").textContent=worker.csi_signal||"Sin etiqueta";$("csi-confirm").textContent=worker.csi_confirmed?"Confirmado":"No confirmado";}else{$("csi-value").textContent="N/D";$("csi-state").textContent="El Worker aún no publica el valor CSI en el estado del panel.";$("csi-bar").style.width="0%";$("csi-signal").textContent="No disponible";$("csi-confirm").textContent="Pendiente";}$("result").textContent="Consulta correcta · API web: "+data.web_api+" · Worker: "+(connected?"conectado":"sin heartbeat reciente")+" · Control habilitado: "+(data.control_enabled?"sí":"no")+".";}catch(error){setConnection(false);$("result").textContent="No se pudo consultar: "+error.message;}}
+$("connect").addEventListener("click",()=>{accessToken=$("token").value.trim();if(!accessToken){$("result").textContent="Introduce el token privado.";return;}refresh();if(pollHandle)clearInterval(pollHandle);pollHandle=setInterval(refresh,10000);});
+async function sendControl(action){if(!accessToken){$("control-result").textContent="Primero conecta con tu token.";return;}const label=action==="start"?"INICIAR el bot y habilitar operaciones":"DETENER el bot y bloquear nuevas operaciones";if(!confirm("¿Confirmas "+label+"?"))return;const output=$("control-result");output.textContent="Enviando comando autenticado…";$("start").disabled=true;$("stop").disabled=true;try{const response=await fetch("/api/control",{method:"POST",headers:{Authorization:"Bearer "+accessToken,"Content-Type":"application/json"},body:JSON.stringify({action})});const data=await response.json();if(!response.ok)throw new Error(data.message||data.error||"No se pudo enviar");output.textContent="Comando en cola. Esperando confirmación del Worker; el estado se actualizará automáticamente.";setTimeout(refresh,1500);}catch(error){output.textContent="Comando no aplicado: "+error.message;refresh();}}
+$("start").addEventListener("click",()=>sendControl("start"));$("stop").addEventListener("click",()=>sendControl("stop"));
 </script>
 </body>
 </html>
