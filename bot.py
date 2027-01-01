@@ -952,6 +952,43 @@ def set_operation_limit(max_operations, reset_count=True):
         return False
 
 
+
+def get_panel_learning_state():
+    """Último informe descriptivo de aprendizaje basado en trades aceptados y liquidados."""
+    if local_conn is None:
+        return {"status": "unavailable", "settled_samples": 0, "eligible_conditions": 0,
+                "best_observed_conditions": [], "warning": "Ledger local no disponible."}
+    try:
+        with LOCAL_DB_LOCK:
+            row = local_conn.execute(
+                "SELECT created_at, report_json FROM condition_learning_reports ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            count_row = local_conn.execute(
+                """SELECT COUNT(*) FROM worker_trades
+                   WHERE status='accepted' AND outcome IN ('win','loss')
+                     AND result_profit IS NOT NULL AND features_json IS NOT NULL"""
+            ).fetchone()
+        samples = int(count_row[0] or 0) if count_row else 0
+        if not row:
+            return {"status": "collecting_samples", "settled_samples": samples,
+                    "eligible_conditions": 0, "best_observed_conditions": [],
+                    "warning": "La IA necesita operaciones aceptadas y liquidadas para encontrar patrones."}
+        report = json.loads(row[1] or "{}")
+        return {
+            "status": str(report.get("status", "collecting_samples")),
+            "settled_samples": samples,
+            "eligible_conditions": int(report.get("eligible_conditions", 0) or 0),
+            "minimum_samples_per_condition": int(report.get("minimum_samples_per_condition", 5) or 5),
+            "best_observed_conditions": report.get("best_observed_conditions", [])[:12],
+            "warning": str(report.get("warning", "Análisis descriptivo; no modifica la estrategia.")),
+            "updated_at": float(row[0]) if row[0] is not None else None,
+        }
+    except Exception:
+        logging.exception("PANEL_LEARNING_READ_FAILED | no se pudo leer el informe de IA")
+        return {"status": "unavailable", "settled_samples": 0, "eligible_conditions": 0,
+                "best_observed_conditions": [], "warning": "No se pudo leer el informe de aprendizaje."}
+
+
 def get_recent_panel_trades(limit=50):
     """Compact ledger snapshot that fits the private heartbeat payload."""
     if local_conn is None:
@@ -1710,6 +1747,7 @@ def heartbeat_worker():
                 "pairs": list(PARES)[:30],
                 "configured_pairs": list(CONFIGURED_PAIRS)[:30],
                 "recent_trades": get_recent_panel_trades(50),
+                "ai_learning": get_panel_learning_state(),
                 "market_data": get_panel_market_state(),
             }
             try:
