@@ -162,6 +162,8 @@ LAST_AI_FEATURES = {}
 LAST_AI_CANDLE = None
 PANEL_MARKET_STATE = {}
 PANEL_MARKET_STATE_LOCK = threading.RLock()
+PANEL_EXECUTION_REQUEST = None
+PANEL_EXECUTION_LOCK = threading.Lock()
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
@@ -1724,7 +1726,7 @@ def get_panel_market_state():
 def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
     global TRADING_ENABLED, WORKER_PAUSED, BASE_AMOUNT, EXPIRATION
-    global MARKET_MODE, CONFIGURED_PAIRS, MAX_PARES, CANDLE_STREAM_MODE
+    global MARKET_MODE, CONFIGURED_PAIRS, MAX_PARES, CANDLE_STREAM_MODE, PANEL_EXECUTION_REQUEST
     panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
     panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
@@ -1765,7 +1767,21 @@ def heartbeat_worker():
                         command = panel_reply.get("command") if isinstance(panel_reply, dict) else None
                         if isinstance(command, dict):
                             action = command.get("action")
-                            if action == "configure":
+                            if action == "execute_signal":
+                                request = command.get("request") or {}
+                                pair = str(request.get("pair") or "").upper()
+                                direction = str(request.get("direction") or "").lower()
+                                try:
+                                    candle_from = int(request.get("candle_from"))
+                                except (TypeError, ValueError):
+                                    candle_from = 0
+                                if pair and direction in {"call", "put"} and candle_from > 0:
+                                    with PANEL_EXECUTION_LOCK:
+                                        PANEL_EXECUTION_REQUEST = {"pair": pair, "direction": direction, "candle_from": candle_from, "requested_at": time.time()}
+                                    logging.warning("PANEL_EXECUTION_REQUEST_RECEIVED | par=%s | dirección=%s | vela=%s | final_validation=worker", pair, direction.upper(), candle_from)
+                                else:
+                                    logging.warning("PANEL_EXECUTION_REQUEST_REJECTED | motivo=payload_invalido")
+                            elif action == "configure":
                                 config = command.get("config") or {}
                                 market = str(config.get("market_mode", "")).upper()
                                 amount = float(config.get("amount", 0))
@@ -3829,6 +3845,14 @@ def run():
                     for candidate_rank, best in enumerate(ranked_candidates, start=1):
                         pair = best["pair"]
                         key = best["key"]
+                        with PANEL_EXECUTION_LOCK:
+                            panel_request = dict(PANEL_EXECUTION_REQUEST) if PANEL_EXECUTION_REQUEST else None
+                        if panel_request and time.time() - float(panel_request.get("requested_at", 0)) > 30:
+                            with PANEL_EXECUTION_LOCK:
+                                PANEL_EXECUTION_REQUEST = None
+                            panel_request = None
+                        if panel_request and (str(panel_request.get("pair")) != str(pair).upper() or str(panel_request.get("direction")) != str(best["direction"]).lower() or int(panel_request.get("candle_from", 0)) != int(best["candle_from"])):
+                            logging.info("PANEL_EXECUTION_REQUEST_NOT_MATCHED | par=%s | vela=%s | validación Worker conservada", pair, best["candle_from"])
                         direction = best["direction"]
                         force = best["score"]
                         strategy_name = best["strategy"]
@@ -3846,6 +3870,10 @@ def run():
                             continue
 
                         SEÑAL = (pair, direction, force, strategy_name, best["df"], key)
+                        with PANEL_EXECUTION_LOCK:
+                            if PANEL_EXECUTION_REQUEST and str(PANEL_EXECUTION_REQUEST.get("pair")) == str(pair).upper() and str(PANEL_EXECUTION_REQUEST.get("direction")) == str(direction).lower() and int(PANEL_EXECUTION_REQUEST.get("candle_from", 0)) == int(best["candle_from"]):
+                                logging.warning("PANEL_REQUEST_MATCHED_WORKER_CANDIDATE | par=%s | dirección=%s | vela=%s", pair, direction.upper(), best["candle_from"])
+                                PANEL_EXECUTION_REQUEST = None
                         trades_this_minute += 1
                         order_accepted = ejecutar(
                             pair, direction, best["signal_direction"], force, strategy_name,
