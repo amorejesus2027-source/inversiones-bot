@@ -35,13 +35,17 @@ small{display:block;margin-top:14px;color:#8fa0b7}
 <section class="card">
   <h2>Configuración</h2>
   <div class="grid">
-    <div><label>Mercado</label><input value="Sin sincronizar" disabled></div>
-    <div><label>Monto</label><input value="Sin sincronizar" disabled></div>
-    <div><label>Temporalidad</label><input value="Sin sincronizar" disabled></div>
-    <div><label>Pares</label><input value="Sin sincronizar" disabled></div>
+    <div><label>Mercado</label><input id="cfg-market" value="Esperando Worker" disabled></div>
+    <div><label>Cuenta</label><input id="cfg-account" value="Esperando Worker" disabled></div>
+    <div><label>Monto por operación</label><input id="cfg-amount" value="Esperando Worker" disabled></div>
+    <div><label>Temporalidad</label><input id="cfg-timeframe" value="Esperando Worker" disabled></div>
+    <div><label>Vencimiento</label><input id="cfg-expiry" value="Esperando Worker" disabled></div>
+    <div><label>Pares detectados</label><input id="cfg-count" value="Esperando Worker" disabled></div>
   </div>
-  <button disabled>Guardar configuración</button>
-  <small>Los controles de escritura se habilitarán únicamente después de implementar y probar la sincronización real con el Worker.</small>
+  <label for="cfg-pairs">Lista de pares reportados por el Worker</label>
+  <textarea id="cfg-pairs" rows="4" disabled placeholder="Esperando datos del Worker"></textarea>
+  <button disabled>Guardar configuración (aún no disponible)</button>
+  <small>Estos datos son de solo lectura y reflejan la configuración activa reportada por el Worker. Los cambios desde el panel todavía no están habilitados.</small>
 </section>
 <script>
 let accessToken = "";
@@ -58,12 +62,15 @@ document.getElementById("connect").addEventListener("click", async () => {
     const worker = data.worker || null;
     document.getElementById("detail").textContent = worker
       ? data.message + " IQ Option: " + (worker.iq_connected ? "conectado" : "desconectado") +
-        ". Cuenta: " + (worker.account_mode || "N/D") +
-        ". Trading: " + (worker.trading_enabled ? "habilitado" : "deshabilitado") +
-        ". Temporalidad: " + (worker.timeframe_seconds || "N/D") + " segundos" +
-        ". Expiración: " + (worker.expiry_minutes || "N/D") + " minutos" +
-        ". Pares detectados: " + (worker.pair_count ?? "N/D") + "."
+        ". Trading: " + (worker.trading_enabled ? "habilitado" : "deshabilitado") + "."
       : data.message;
+    document.getElementById("cfg-market").value = worker ? (worker.market_mode || "N/D") : "Sin conexión";
+    document.getElementById("cfg-account").value = worker ? (worker.account_mode || "N/D") : "Sin conexión";
+    document.getElementById("cfg-amount").value = worker && worker.amount != null ? String(worker.amount) + " USD" : "N/D";
+    document.getElementById("cfg-timeframe").value = worker && worker.timeframe_seconds ? String(worker.timeframe_seconds / 60) + " minutos" : "N/D";
+    document.getElementById("cfg-expiry").value = worker && worker.expiry_minutes ? String(worker.expiry_minutes) + " minutos" : "N/D";
+    document.getElementById("cfg-count").value = worker ? String(worker.pair_count ?? 0) : "Sin conexión";
+    document.getElementById("cfg-pairs").value = worker && Array.isArray(worker.pairs) ? worker.pairs.join(", ") : "Sin datos";
     result.textContent = "API web: " + data.web_api +
       ". Worker: " + (data.worker_connected ? "conectado" : "no conectado") +
       ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
