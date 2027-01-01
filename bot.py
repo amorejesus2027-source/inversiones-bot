@@ -335,7 +335,7 @@ def db_execute(query, params=None, many=None):
 
 def init_database():
     """Inicializa el ledger SQLite persistente dentro del volumen de Railway."""
-    global local_conn, TRADING_ENABLED, WORKER_PAUSED
+    global local_conn, TRADING_ENABLED, WORKER_PAUSED, MAX_OPERATIONS, OPERATIONS_EXECUTED
     try:
         os.makedirs(os.path.dirname(os.path.abspath(LOCAL_DB_PATH)), exist_ok=True)
         legacy_path = os.path.abspath("worker_state.sqlite3")
@@ -849,7 +849,7 @@ def save_trade(
     actual_entry_price=None, entry_price_source=None
 ):
     """Registra intentos y órdenes aceptadas en SQLite local del Worker."""
-    global LOCAL_PENDING_UNTIL, LAST_ORDER_AT, OPERATIONS_EXECUTED
+    global LOCAL_PENDING_UNTIL, LAST_ORDER_AT, OPERATIONS_EXECUTED, MAX_OPERATIONS
     now = time.time()
     if accepted:
         # Fallback en memoria: protege incluso si SQLite falla después de aceptar IQ Option.
