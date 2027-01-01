@@ -3431,6 +3431,29 @@ def run():
 
                 candidates_to_trade = []
                 analysis_started_at = time.monotonic()
+                # El stream ya mantiene OHLC en memoria: preparar snapshots de todos
+                # los pares en paralelo reduce la latencia de lectura sin hacer
+                # llamadas concurrentes de red ni tocar el orden de validación/órdenes.
+                stream_candle_cache = {}
+                if stream_mode_this_cycle:
+                    prefetch_started = time.monotonic()
+                    prefetch_workers = min(12, max(2, len(ordered_pairs)))
+                    with ThreadPoolExecutor(max_workers=prefetch_workers, thread_name_prefix="m2-stream-read") as pool:
+                        futures = {
+                            pair: pool.submit(get_stream_df, pair, int(time.time()))
+                            for pair in ordered_pairs
+                        }
+                        for pair in ordered_pairs:
+                            try:
+                                stream_candle_cache[pair] = futures[pair].result(timeout=2.5)
+                            except Exception as exc:
+                                logging.warning("M2_STREAM_PREFETCH_FAILED | par=%s | error=%s", pair, str(exc)[:160])
+                                stream_candle_cache[pair] = pd.DataFrame()
+                    logging.info(
+                        "M2_STREAM_PREFETCH | pares=%s | workers=%s | duracion_ms=%.1f",
+                        len(ordered_pairs), prefetch_workers,
+                        (time.monotonic() - prefetch_started) * 1000.0
+                    )
                 for index, pair in enumerate(ordered_pairs, start=1):
                     now = int(time.time())
                     if now // TIMEFRAME != current_period:
@@ -3442,7 +3465,7 @@ def run():
 
                     logging.info("LECTURA M2 | par=%s | progreso=%s/%s", pair, index, len(ordered_pairs))
                     try:
-                        df = get_stream_df(pair, now) if stream_mode_this_cycle else get_df(pair, now)
+                        df = stream_candle_cache.get(pair, pd.DataFrame()) if stream_mode_this_cycle else get_df(pair, now)
                         if df is None or len(df) < 110:
                             received = 0 if df is None else len(df)
                             reason = f"Se requieren 110 velas M2 cerradas para calcular EMA100 y RSI14; recibidas: {received}."
