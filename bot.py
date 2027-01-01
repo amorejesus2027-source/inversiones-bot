@@ -3230,18 +3230,6 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return True
     else:
         logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
-            f"Par: {par}\n"
-            f"Dirección ejecutada: {direccion.upper()}\n"
-            f"Señal original: {signal_direction.upper()}\n"
-            f"Importe: {BASE_AMOUNT}\n"
-            f"Expiración: {EXPIRATION} periodo de dos minutos\n"
-            f"Índice del análisis: {float(fuerza):.0f}/100\n"
-            f"Estrategia: {tipo}\n"
-            f"ID: {id_op}"
-        )
-        return True
-    else:
-        logging.error("Orden rechazada | %s | %s", direccion.upper(), par)
         rejection_reason = str(id_op) if id_op is not None else "IQ Option no devolvió un ID de orden."
         save_trade(
             None, par, signal_direction, direccion, fuerza, tipo, False,
