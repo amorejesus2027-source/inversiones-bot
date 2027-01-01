@@ -54,6 +54,9 @@ TELEGRAM_API = (
 # Importe fijo solicitado por el usuario: 12 USD por operación en PRACTICE.
 # No existe progresión ni martingala; el importe se mantiene fijo.
 BASE_AMOUNT = 12.0
+# Umbral calibrado con el historial M2: score >=85 obtuvo 11W/8L y neto +$11.28.
+# Se mantiene como filtro conservador de PRACTICE y se recalibrará con nuevas muestras.
+MIN_EXECUTION_SCORE = 85.0
 
 # Ejecución habilitada por defecto en PRACTICE; Railway puede detenerla con TRADING_ENABLED=false.
 # La cuenta se fija explícitamente a PRACTICE en connect(); nunca se usa REAL.
@@ -2655,7 +2658,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         and features.get("reversal_confirmed") is True
         and market_structure == expected_structure
         and math.isfinite(price_close) and price_close > 0.0
-        and math.isfinite(strategy_score) and strategy_score >= 65.0
+        and math.isfinite(strategy_score) and strategy_score >= MIN_EXECUTION_SCORE
     )
     if not strategy_signal_valid:
         logging.warning(
@@ -3090,7 +3093,7 @@ def run():
                                 ).fetchall()
                             history_guard = history_guard_decision(
                                 [row[0] for row in recent_rows],
-                                min_samples=4, max_win_rate=0.35, consecutive_losses=4
+                                min_samples=6, max_win_rate=0.50, consecutive_losses=4
                             )
                         diag["history_guard"] = history_guard
                         if history_guard.get("blocked"):
@@ -3108,6 +3111,18 @@ def run():
                         diag["local_history_adjustment"] = history_adjustment
                         diag["local_history_samples"] = history_samples
                         diag["local_history_smoothed_win_rate"] = history_rate
+                        diag["score"] = round(force, 1)
+                        diag["force_pct"] = round(force, 1)
+                        diag["confidence"] = round(force, 1)
+                        if force < MIN_EXECUTION_SCORE:
+                            logging.info(
+                                "HISTORIAL_SCORE_FILTRA_ENTRADA | par=%s | dirección=%s | "
+                                "score_base=%.1f | ajuste=%+.2f | score_final=%.1f | mínimo=%.1f",
+                                pair, direction.upper(), base_force, history_adjustment,
+                                force, MIN_EXECUTION_SCORE
+                            )
+                            send_pair_analysis(pair, df, None, diag)
+                            continue
                         if history_samples >= 3:
                             logging.info(
                                 "ADAPTIVE_LOCAL_SCORE | par=%s | dirección=%s | muestras=%s | "
