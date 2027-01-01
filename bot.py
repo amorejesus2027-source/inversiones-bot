@@ -4,6 +4,7 @@ import logging
 import math
 import json
 import sqlite3
+import shutil
 import queue
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +44,7 @@ logging.basicConfig(
 EMAIL = os.getenv("IQ_EMAIL")
 PASSWORD = os.getenv("IQ_PASSWORD")
 DATABASE_URL = None  # PostgreSQL eliminado: el Worker usa SQLite local.
-LOCAL_DB_PATH = os.getenv("WORKER_STATE_DB", "worker_state.sqlite3")
+LOCAL_DB_PATH = os.getenv("WORKER_STATE_DB") or os.path.join(os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "/data"), "worker_state.sqlite3")
 REDIS_URL = os.getenv("REDIS_URL")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -295,9 +296,15 @@ def db_execute(query, params=None, many=None):
 
 
 def init_database():
-    """Inicializa un ledger SQLite privado dentro del único servicio Worker."""
+    """Inicializa el ledger SQLite persistente dentro del volumen de Railway."""
     global local_conn
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(LOCAL_DB_PATH)), exist_ok=True)
+        legacy_path = os.path.abspath("worker_state.sqlite3")
+        target_path = os.path.abspath(LOCAL_DB_PATH)
+        if legacy_path != target_path and os.path.isfile(legacy_path) and not os.path.exists(target_path):
+            shutil.copy2(legacy_path, target_path)
+            logging.info("LEDGER_MIGRATED_TO_VOLUME | origen=worker_state.sqlite3 | destino=%s", target_path)
         with LOCAL_DB_LOCK:
             local_conn = sqlite3.connect(LOCAL_DB_PATH, timeout=5, check_same_thread=False)
             local_conn.execute("PRAGMA journal_mode=WAL")
