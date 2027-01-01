@@ -2920,6 +2920,7 @@ def live_entry_open_confirmation(pair, direction, now=None):
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
+    global WORKER_PAUSED, TRADING_ENABLED
     if WORKER_PAUSED:
         logging.info("MODO PAUSA: señal %s %s descartada; Worker pausado desde el panel.", par, direccion.upper())
         return False
@@ -3054,7 +3055,18 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
             entry_reference_price=entry_reference_price, features=features,
             actual_entry_price=actual_entry_price, entry_price_source=entry_price_source
         )
+        # Prueba de liquidación: detener y persistir el control inmediatamente tras la primera aceptación.
+        WORKER_PAUSED = True
+        TRADING_ENABLED = False
+        control_saved = persist_worker_control_state()
+        logging.warning(
+            "SINGLE_TRADE_TEST_AUTO_STOP | id=%s | control_persistido=%s | paused=%s | trading_enabled=%s",
+            id_op, control_saved, WORKER_PAUSED, TRADING_ENABLED
+        )
         tg(
+            "🛑 PRUEBA ÚNICA ACEPTADA; BOT DETENIDO AUTOMÁTICAMENTE\n"
+            f"ID: {id_op}\n"
+            "No se enviarán más operaciones durante esta prueba.\n\n"
             "✅ ENTRADA EJECUTADA\n"
             f"Par: {par}\n"
             f"Dirección ejecutada: {direccion.upper()}\n"
