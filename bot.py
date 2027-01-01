@@ -2588,44 +2588,50 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
         return False
 
     features = dict(features or {})
-    # La estrategia activa valida estructura OHLC, EMA100 y RSI14.
-    # No se exigen CSI, Bollinger ni confirmación intravela heredada.
     entry_structure = features.get("entry_structure") if isinstance(features.get("entry_structure"), dict) else {}
-    ema100 = features.get("ema100")
-    rsi14 = features.get("rsi14")
+    strategy_mode = str(features.get("strategy_mode") or features.get("strategy") or "").upper()
+    candidate_direction = str(features.get("candidate_direction") or "").lower()
+    execution_direction = str(features.get("execution_direction") or "").lower()
+    expected_structure = "REVERSIÓN ALCISTA" if str(direccion).lower() == "call" else "REVERSIÓN BAJISTA"
+    market_structure = str(entry_structure.get("market_structure") or "").upper()
+
     try:
-        ema100 = float(ema100)
-        rsi14 = float(rsi14)
-    except (TypeError, ValueError):
-        logging.warning("BLOQUEO_FINAL_EMA_RSI | par=%s | EMA100/RSI14 no disponibles.", par)
-        return False
-    price_close = float(entry_structure.get("close", 0.0) or 0.0)
-    if str(direccion).lower() == "call":
-        valid_direction = (
-            price_close > ema100 and rsi14 > 70.0
-            and entry_structure.get("market_structure") == "ALCISTA"
-            and float(entry_structure.get("lower_wick_ratio", 0.0) or 0.0) > 0.76
-            and entry_structure.get("cci_bearish_divergence") is True
-        )
-    else:
-        valid_direction = (
-            price_close < ema100 and rsi14 < 30.0
-            and entry_structure.get("market_structure") == "BAJISTA"
-            and float(entry_structure.get("upper_wick_ratio", 0.0) or 0.0) > 0.76
-            and entry_structure.get("cci_bullish_divergence") is True
-        )
-    if not valid_direction:
+        price_close = float(entry_structure.get("close", 0.0) or 0.0)
+        strategy_score = float(features.get("score", fuerza))
+    except (TypeError, ValueError, OverflowError):
         logging.warning(
-            "BLOQUEO_FINAL_ESTRUCTURA_EMA_RSI_CCI | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | estructura=%s",
-            par, str(direccion).upper(), price_close, ema100, rsi14,
-            entry_structure.get("market_structure")
+            "BLOQUEO_FINAL_ESTRATEGIA | par=%s | motivo=datos_de_señal_no_numéricos",
+            par
         )
         return False
+
+    strategy_signal_valid = (
+        features.get("execution_ready") is True
+        and strategy_mode == "PRESION_DEBILIDAD_REVERSAL_M2"
+        and candidate_direction == str(direccion).lower()
+        and execution_direction == str(direccion).lower()
+        and features.get("weakness_confirmed") is True
+        and features.get("reversal_confirmed") is True
+        and market_structure == expected_structure
+        and math.isfinite(price_close) and price_close > 0.0
+        and math.isfinite(strategy_score) and strategy_score >= 65.0
+    )
+    if not strategy_signal_valid:
+        logging.warning(
+            "BLOQUEO_FINAL_ESTRATEGIA | par=%s | dirección=%s | lista=%s | "
+            "modo=%s | candidata=%s | dirección_ejecución=%s | score=%s | "
+            "estructura=%s | motivo=%s",
+            par, str(direccion).upper(), features.get("execution_ready"),
+            strategy_mode, candidate_direction, execution_direction,
+            strategy_score, market_structure,
+            features.get("execution_block_reason", "validación_de_señal_no_superada")
+        )
+        return False
+
     logging.info(
-        "ENTRY_CANDLE_STRUCTURE_CONFIRMED | par=%s | dirección=%s | cierre=%s | EMA100=%s | RSI14=%s | CCI20=%s | cuerpo=%s | mecha_sup=%s | mecha_inf=%s",
-        par, str(direccion).upper(), price_close, ema100, rsi14,
-        entry_structure.get("cci20"), entry_structure.get("body_ratio"), entry_structure.get("upper_wick"),
-        entry_structure.get("lower_wick")
+        "ENTRY_STRATEGY_CONFIRMED | par=%s | dirección=%s | score=%.1f | "
+        "estructura=%s | EMA100_CCI20=informativos | RSI14=no_requerido",
+        par, str(direccion).upper(), strategy_score, market_structure
     )
 
     opening_valid, opening_details = live_entry_open_confirmation(par, direccion)
