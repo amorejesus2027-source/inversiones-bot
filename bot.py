@@ -17,6 +17,7 @@ import requests
 from iqoptionapi.stable_api import IQ_Option
 from iqoptionapi.ws.client import WebsocketClient
 from iqoptionapi.ws.received.options import option as _handle_options_history
+from iqoptionapi.ws.received.api_game_betinfo_result import api_game_betinfo_result as _handle_betinfo_result
 
 
 # Fix upstream iqoptionapi dispatch: get_options_v2 sends a "get-options"
@@ -31,8 +32,15 @@ if not getattr(WebsocketClient, "_bot_options_history_patch", False):
         _original_ws_on_message(self, raw_message)
         try:
             _history_message = json.loads(str(raw_message))
-            if isinstance(_history_message, dict) and _history_message.get("name") == "options":
-                _handle_options_history(self.api, _history_message)
+            if isinstance(_history_message, dict):
+                _history_name = _history_message.get("name")
+                if _history_name == "options":
+                    _handle_options_history(self.api, _history_message)
+                elif _history_name == "api_game_betinfo_result":
+                    # Some iqoptionapi builds import this handler but omit its
+                    # dispatch in WebsocketClient.on_message. Dispatch explicitly
+                    # so the bounded settlement reader receives the broker reply.
+                    _handle_betinfo_result(self.api, _history_message)
         except Exception:
             logging.exception("IQOPTION_OPTIONS_HISTORY_DISPATCH_ERROR")
 
