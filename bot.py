@@ -88,6 +88,8 @@ TELEGRAM_API = (
 # Importe fijo solicitado por el usuario: 12 USD por operación en PRACTICE.
 # No existe progresión ni martingala; el importe se mantiene fijo.
 BASE_AMOUNT = 12.0
+MARKET_MODE = "OTC"  # Mercado configurable desde el panel; la cuenta permanece PRACTICE.
+CONFIGURED_PAIRS = []  # Lista vacía significa todos los pares abiertos del mercado elegido.
 # Umbral calibrado con el historial M2: score >=85 obtuvo 11W/8L y neto +$11.28.
 # Se mantiene como filtro conservador de PRACTICE y se recalibrará con nuevas muestras.
 MIN_EXECUTION_SCORE = 85.0
@@ -1594,7 +1596,8 @@ def get_panel_market_state():
 
 def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
-    global TRADING_ENABLED, WORKER_PAUSED
+    global TRADING_ENABLED, WORKER_PAUSED, BASE_AMOUNT, EXPIRATION
+    global MARKET_MODE, CONFIGURED_PAIRS, MAX_PARES, CANDLE_STREAM_MODE
     panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
     panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
@@ -1609,7 +1612,7 @@ def heartbeat_worker():
                 "trading_enabled": bool(TRADING_ENABLED),
                 "worker_paused": bool(WORKER_PAUSED),
                 "account_mode": "PRACTICE",
-                "market_mode": "OTC",
+                "market_mode": MARKET_MODE,
                 "amount": float(BASE_AMOUNT),
                 "timeframe_seconds": int(TIMEFRAME),
                 "expiry_minutes": int(EXPIRATION),
@@ -1631,7 +1634,32 @@ def heartbeat_worker():
                         command = panel_reply.get("command") if isinstance(panel_reply, dict) else None
                         if isinstance(command, dict):
                             action = command.get("action")
-                            if action == "start":
+                            if action == "configure":
+                                config = command.get("config") or {}
+                                market = str(config.get("market_mode", "")).upper()
+                                amount = float(config.get("amount", 0))
+                                expiry = int(config.get("expiry_minutes", 0))
+                                pairs = config.get("pairs", [])
+                                valid_pairs = (
+                                    isinstance(pairs, list) and len(pairs) <= 30
+                                    and all(isinstance(pair, str) and pair.strip() for pair in pairs)
+                                )
+                                if (market in {"OTC", "REAL"} and math.isfinite(amount)
+                                        and 1 <= amount <= 100 and expiry in {1, 2, 3, 5}
+                                        and valid_pairs and config.get("account_mode") == "PRACTICE"):
+                                    BASE_AMOUNT = amount
+                                    EXPIRATION = expiry
+                                    MARKET_MODE = market
+                                    CONFIGURED_PAIRS = list(dict.fromkeys(pair.strip().upper() for pair in pairs))
+                                    MAX_PARES = len(CONFIGURED_PAIRS) if CONFIGURED_PAIRS else OTC_REQUIRED_PAIRS
+                                    CANDLE_STREAM_MODE = False
+                                    logging.warning(
+                                        "PANEL_CONFIG_APPLIED | market=%s | amount=%.2f | expiry=%s | pairs=%s | account=PRACTICE",
+                                        MARKET_MODE, BASE_AMOUNT, EXPIRATION, CONFIGURED_PAIRS or "ALL_AVAILABLE"
+                                    )
+                                else:
+                                    logging.error("PANEL_CONFIG_REJECTED | configuración inválida; se conserva la anterior.")
+                            elif action == "start":
                                 WORKER_PAUSED = False
                                 TRADING_ENABLED = True
                             elif action == "stop":
@@ -2661,47 +2689,42 @@ def get_supported_const_pairs():
 
 
 def get_all_available_pairs():
-    """Selecciona hasta 30 pares OTC Forex abiertos y compatibles, sin lista fija."""
+    """Selecciona pares Forex abiertos del mercado elegido y aplica la selección del panel."""
     global PARES
     opened = get_open_turbo_assets()
     if opened is None:
         logging.error("No se pudo confirmar disponibilidad TURBO; se omite este ciclo.")
         PARES = []
         return []
-
-    opened_otc = {
-        str(x).strip().upper().removeprefix("FRONT.")
-        for x in opened
-        if str(x).strip().upper().removeprefix("FRONT.").endswith("-OTC")
-        and len(str(x).strip().upper().removeprefix("FRONT.")[:-4]) == 6
-        and str(x).strip().upper().removeprefix("FRONT.")[:-4].isalpha()
-    }
+    symbols = {str(x).strip().upper().removeprefix("FRONT.") for x in opened}
     supported = get_supported_const_pairs()
     if supported is None:
         logging.error("No se pudo verificar el catálogo ACTIVES; se bloquea la selección de pares.")
         PARES = []
         return []
-
-    compatible_api = opened_otc.intersection(supported)
-    currency_otc = {
-        pair for pair in compatible_api
-        if pair[:3] in OTC_CURRENCY_CODES and pair[3:6] in OTC_CURRENCY_CODES
+    market_symbols = {
+        pair for pair in symbols.intersection(supported)
+        if len(pair.removesuffix("-OTC")) == 6
+        and pair.removesuffix("-OTC").isalpha()
+        and pair.removesuffix("-OTC")[:3] in OTC_CURRENCY_CODES
+        and pair.removesuffix("-OTC")[3:6] in OTC_CURRENCY_CODES
+        and ((MARKET_MODE == "OTC" and pair.endswith("-OTC"))
+             or (MARKET_MODE == "REAL" and not pair.endswith("-OTC")))
     }
-    # Solo se admiten pares OTC de divisas; commodities y criptomonedas quedan excluidos.
-    eligible_otc = currency_otc
-    # Selección dinámica: todos los pares elegibles hasta el máximo de 30.
-    compatible = sorted(eligible_otc)[:OTC_REQUIRED_PAIRS]
-    if not compatible:
-        PARES = []
-        logging.warning("OTC_FOREX_SIN_DISPONIBILIDAD | no hay pares Binary/Turbo abiertos.")
-        return []
-    pares_seleccionados = compatible
-    PARES = pares_seleccionados
+    if CONFIGURED_PAIRS:
+        requested = set(CONFIGURED_PAIRS)
+        compatible = sorted(market_symbols.intersection(requested))
+        missing = sorted(requested.difference(market_symbols))
+        if missing:
+            logging.warning("PANEL_PAIRS_NOT_OPEN | mercado=%s | no_disponibles=%s", MARKET_MODE, missing)
+    else:
+        compatible = sorted(market_symbols)[:OTC_REQUIRED_PAIRS]
+    PARES = compatible
     logging.info(
-        "UNIVERSO OTC CONFIRMADO | requeridos=%s | seleccionados=%s | activos=%s",
-        OTC_REQUIRED_PAIRS, len(pares_seleccionados), pares_seleccionados
+        "UNIVERSO %s CONFIRMADO | seleccionados=%s | activos=%s",
+        MARKET_MODE, len(compatible), compatible
     )
-    return pares_seleccionados
+    return compatible
 
 
 def candle_metrics(row):
