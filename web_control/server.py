@@ -91,10 +91,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "account_mode",
-                           "timeframe_seconds", "expiry_minutes", "pair_count", "pairs")
+                           "market_mode", "amount", "timeframe_seconds", "expiry_minutes",
+                           "pair_count", "pairs")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
+                    return
+                if "amount" in state and (not isinstance(state["amount"], (int, float)) or state["amount"] <= 0):
+                    self._json(400, {"error": "invalid_amount"})
+                    return
+                if "pairs" in state and (not isinstance(state["pairs"], list) or len(state["pairs"]) > 30):
+                    self._json(400, {"error": "invalid_pairs"})
                     return
                 global WORKER_STATE, WORKER_LAST_SEEN
                 with WORKER_LOCK:
