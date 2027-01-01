@@ -40,6 +40,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(page)
             return
+        if self.path == "/api/health":
+            with WORKER_LOCK:
+                age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+            self._json(200, {
+                "web_api": "online",
+                "worker_connected": age is not None and age <= 90
+            })
+            return
         if self.path not in ("/api/status", "/api/config"):
             self._json(404, {"error": "not_found"})
             return
