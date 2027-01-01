@@ -3303,7 +3303,7 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
 def run():
     """Analiza exclusivamente diez activos OTC M2 con reloj sincronizado."""
-    global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
+    global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX, PANEL_EXECUTION_REQUEST
 
     start_telegram()
 
