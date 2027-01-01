@@ -952,7 +952,7 @@ def set_operation_limit(max_operations, reset_count=True):
         return False
 
 
-def get_recent_panel_trades(limit=8):
+def get_recent_panel_trades(limit=50):
     """Compact ledger snapshot that fits the private heartbeat payload."""
     if local_conn is None:
         return []
@@ -962,7 +962,7 @@ def get_recent_panel_trades(limit=8):
                 """SELECT id, order_id, pair, direction, amount, status,
                           created_at, outcome, result_profit
                    FROM worker_trades ORDER BY id DESC LIMIT ?""",
-                (max(1, min(int(limit), 8)),)
+                (max(1, min(int(limit), 50)),)
             ).fetchall()
         keys = ("id", "order_id", "pair", "direction", "amount", "status",
                 "created_at", "outcome", "result_profit")
@@ -1709,7 +1709,7 @@ def heartbeat_worker():
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
                 "configured_pairs": list(CONFIGURED_PAIRS)[:30],
-                "recent_trades": get_recent_panel_trades(8),
+                "recent_trades": get_recent_panel_trades(50),
                 "market_data": get_panel_market_state(),
             }
             try:
