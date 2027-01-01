@@ -1192,6 +1192,30 @@ def settle_pending_trades():
                 structure = saved_features.get("entry_structure") or {}
                 intrabar = saved_features.get("intrabar_observation") or {}
                 history = saved_features.get("historical_candles") or {}
+                pressure = structure.get("pressure_metrics") or {}
+                intrabar_summary = {
+                    key: intrabar.get(key)
+                    for key in (
+                        "status", "samples", "coverage_pct", "path_efficiency",
+                        "direction_changes", "net_change_pct", "range_pct",
+                        "pullback_from_high_pct", "rebound_from_low_pct"
+                    )
+                    if key in intrabar
+                }
+                linked_diagnostics = {
+                    "entry_structure": structure,
+                    "pressure_metrics": pressure,
+                    "entry_timing": saved_features.get("entry_timing") or {},
+                    "intrabar_summary": intrabar_summary,
+                    "market_report": market,
+                }
+                logging.info(
+                    "DIAGNOSTICO_ESTRUCTURA_LIQUIDADA | id=%s | par=%s | dirección=%s | "
+                    "resultado=%s | beneficio=%.2f | score=%.1f | estrategia=%s | datos=%s",
+                    order_id, pair, str(direction).upper(), outcome, float(profit or 0.0),
+                    float(score or 0.0), strategy_name or "N/D",
+                    json.dumps(linked_diagnostics, ensure_ascii=False, default=str, separators=(",", ":"))
+                )
                 logging.info(
                     "DIAGNOSTICO_POST_OPERACION | id=%s | resultado=%s | velas_m5_previas=%s | "
                     "contexto20=%s | contexto50=%s | soporte=%s | resistencia=%s | "
