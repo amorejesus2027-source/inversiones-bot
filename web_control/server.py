@@ -220,11 +220,22 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with WORKER_LOCK:
                     age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                    current_state = dict(WORKER_STATE) if WORKER_STATE else {}
                 if age is None or age > 90:
                     self._json(503, {"error": "worker_offline", "message": "Worker sin heartbeat reciente; no se envió el comando."})
                     return
                 with COMMAND_LOCK:
+                    if action == "start" and current_state.get("trading_enabled") is True and current_state.get("worker_paused") is False:
+                        self._json(200, {"accepted": False, "already_started": True, "message": "Ya está iniciado."})
+                        return
+                    if PENDING_COMMAND is not None:
+                        if action == "start" and PENDING_COMMAND.get("action") == "start":
+                            self._json(200, {"accepted": False, "already_started": True, "starting": True, "message": "El inicio ya fue solicitado; no se puede iniciar dos veces."})
+                            return
+                        self._json(409, {"error": "command_pending", "message": "Hay otro comando esperando confirmación del Worker."})
+                        return
                     PENDING_COMMAND = {"action": action, "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": action, "status": "queued", "issued_at": int(time.time())}
                 self._json(202, {"accepted": True, "queued": True, "action": action})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
