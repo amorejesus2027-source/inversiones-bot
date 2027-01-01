@@ -125,7 +125,7 @@ OTC_CURRENCY_CODES = {
     "GEL", "KZT", "UZS", "LKR",
 }
 MAX_PARES = OTC_REQUIRED_PAIRS  # Once pares OTC solicitados; nunca activos normales.
-MAX_TRADES_PER_PERIOD = 30  # Ejecutar todas las candidatas válidas del universo OTC (máximo 30).
+MAX_TRADES_PER_PERIOD = 1  # Prueba controlada: máximo una operación pendiente en el lote M2.
 PAIR_ROTATION_INDEX = 0  # Rotación round-robin para repartir primero los pares.
 PARES = []  # Se actualiza con los activos abiertos detectados.
 
