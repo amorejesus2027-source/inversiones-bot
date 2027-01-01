@@ -1,4 +1,4 @@
-"""Private web-control scaffold. It intentionally does not control the trading worker yet."""
+"""Private authenticated control API for the IQ Option Worker."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import json
@@ -69,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pending_command": bool(PENDING_COMMAND),
                 "worker": state if connected else None,
                 "message": (
-                    "Worker conectado; estado recibido por canal privado de solo lectura."
+                    "Worker conectado; estado y controles remotos disponibles."
                     if connected else
                     "API web online; esperando el pulso autenticado del Worker."
                 )
@@ -125,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 action = payload.get("action") if isinstance(payload, dict) else None
-                if action not in {"pause", "resume", "trading_on", "trading_off"}:
+                if action not in {"start", "stop", "pause", "resume", "trading_on", "trading_off"}:
                     self._json(400, {"error": "invalid_action"})
                     return
                 with WORKER_LOCK:
