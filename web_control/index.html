@@ -55,8 +55,18 @@ document.getElementById("connect").addEventListener("click", async () => {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Error de acceso");
     document.getElementById("state").textContent = data.worker_connected ? "Worker conectado" : "Worker no conectado";
-    document.getElementById("detail").textContent = data.message;
-    result.textContent = "API web: " + data.web_api + ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
+    const worker = data.worker || null;
+    document.getElementById("detail").textContent = worker
+      ? data.message + " IQ Option: " + (worker.iq_connected ? "conectado" : "desconectado") +
+        ". Cuenta: " + (worker.account_mode || "N/D") +
+        ". Trading: " + (worker.trading_enabled ? "habilitado" : "deshabilitado") +
+        ". Temporalidad: " + (worker.timeframe_seconds || "N/D") + " segundos" +
+        ". Expiración: " + (worker.expiry_minutes || "N/D") + " minutos" +
+        ". Pares detectados: " + (worker.pair_count ?? "N/D") + "."
+      : data.message;
+    result.textContent = "API web: " + data.web_api +
+      ". Worker: " + (data.worker_connected ? "conectado" : "no conectado") +
+      ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
   } catch (error) {
     result.textContent = "No se pudo consultar: " + error.message;
   }
