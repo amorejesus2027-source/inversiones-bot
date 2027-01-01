@@ -1043,6 +1043,105 @@ def _extract_betinfo_profit(response, order_id):
         return None
 
 
+def _matching_closed_option_record(response, order_id):
+    """Find a terminal closed-option record only when its broker ID matches exactly."""
+    target = str(order_id)
+    stack = [response]
+    visited = set()
+    terminal = {"win", "loose", "lose", "loss", "equal", "draw"}
+    while stack:
+        value = stack.pop()
+        if id(value) in visited:
+            continue
+        if isinstance(value, dict):
+            visited.add(id(value))
+            raw_id = value.get("id")
+            ids = []
+            pending_ids = [raw_id]
+            while pending_ids:
+                item = pending_ids.pop()
+                if isinstance(item, (list, tuple, set)):
+                    pending_ids.extend(item)
+                elif item is not None:
+                    ids.append(str(item))
+            state = str(value.get("win", value.get("status", ""))).strip().lower()
+            if target in ids and state in terminal:
+                return value
+            stack.extend(item for item in value.values() if isinstance(item, (dict, list, tuple)))
+        elif isinstance(value, (list, tuple)):
+            visited.add(id(value))
+            stack.extend(value)
+    return None
+
+
+def _extract_closed_option_profit(record):
+    """Calculate net P&L from an exact terminal broker history record."""
+    if not isinstance(record, dict):
+        return None
+    state = str(record.get("win", record.get("status", ""))).strip().lower()
+    if state in {"equal", "draw"}:
+        return 0.0
+    try:
+        amount = abs(float(record.get("amount", record.get("deposit", 0)) or 0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(amount) or amount <= 0:
+        return None
+    if state in {"loose", "lose", "loss"}:
+        return -amount
+    if state == "win":
+        try:
+            payout = float(record.get("win_amount"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        net = payout - amount
+        return net if math.isfinite(net) and net > 0 else None
+    return None
+
+
+def _get_closed_options_bounded(order_id, timeout=None):
+    """Fallback query to the broker's closed binary/turbo history, with bounded wait."""
+    timeout = float(timeout or BETINFO_TIMEOUT_SECONDS)
+    api = getattr(iq, "api", None)
+    request = getattr(api, "get_options_v2", None)
+    if api is None or not callable(request) or not hasattr(api, "get_options_v2_data"):
+        logging.error("CLOSED_OPTIONS_UNAVAILABLE | api.get_options_v2 no disponible")
+        return None
+    if not BETINFO_REQUEST_LOCK.acquire(timeout=min(0.25, timeout)):
+        logging.warning("CLOSED_OPTIONS_BUSY | id=%s | consulta_anterior_activa", order_id)
+        return None
+    completed = threading.Event()
+    result = {"value": None, "error": None}
+
+    def request_worker():
+        try:
+            api.get_options_v2_data = None
+            request(20, "binary,turbo")
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                payload = getattr(api, "get_options_v2_data", None)
+                if payload is not None:
+                    result["value"] = payload
+                    break
+                time.sleep(0.05)
+            if result["value"] is None:
+                logging.warning("CLOSED_OPTIONS_RESPONSE_TIMEOUT | id=%s | espera=%.1fs", order_id, timeout)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            completed.set()
+            BETINFO_REQUEST_LOCK.release()
+
+    threading.Thread(target=request_worker, name=f"closed-options-{order_id}", daemon=True).start()
+    if not completed.wait(timeout + 0.5):
+        logging.warning("CLOSED_OPTIONS_TIMEOUT | id=%s | se conserva pendiente", order_id)
+        return None
+    if result["error"] is not None:
+        logging.error("CLOSED_OPTIONS_ERROR | id=%s | tipo=%s", order_id, type(result["error"]).__name__)
+        return None
+    return result["value"]
+
+
 def _get_betinfo_bounded(order_id, timeout=None):
     """Consulta betinfo con espera acotada sin bloquear el hilo M2.
 
@@ -1203,14 +1302,30 @@ def settle_pending_trades():
                 profit = _extract_iqoption_profit(raw_result)
             else:
                 response = _get_betinfo_bounded(int(order_id))
-                if response is None:
-                    logging.warning(
-                        "LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | se conserva pendiente",
-                        order_id
-                    )
-                    continue
-                profit = _extract_betinfo_profit(response, order_id)
-                betinfo_record = _matching_betinfo_record(response, order_id)
+                if response is not None:
+                    profit = _extract_betinfo_profit(response, order_id)
+                    betinfo_record = _matching_betinfo_record(response, order_id)
+
+                # Fallback: historial de opciones cerradas si betinfo no responde
+                # o no trae un resultado terminal interpretable.
+                if profit is None:
+                    history_response = _get_closed_options_bounded(int(order_id))
+                    history_record = _matching_closed_option_record(history_response, order_id)
+                    history_profit = _extract_closed_option_profit(history_record)
+                    if history_profit is not None:
+                        profit = history_profit
+                        if closed_record is None:
+                            closed_record = history_record
+                        logging.info(
+                            "LIQUIDACION_FALLBACK_HISTORIAL | id=%s | resultado_terminal_confirmado=true",
+                            order_id
+                        )
+                    else:
+                        logging.warning(
+                            "LIQUIDACION_SIN_RESPUESTA_BROKER | id=%s | betinfo_sin_resultado_y_historial_sin_coincidencia | se_conserva_pendiente",
+                            order_id
+                        )
+                        continue
 
             if closed_record is None:
                 closed_record = _socket_option_record("socket_option_closed", order_id)
