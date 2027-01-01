@@ -64,6 +64,7 @@ MIN_EXECUTION_SCORE = 85.0
 # Ejecución habilitada por defecto en PRACTICE; Railway puede detenerla con TRADING_ENABLED=false.
 # La cuenta se fija explícitamente a PRACTICE en connect(); nunca se usa REAL.
 TRADING_ENABLED = os.getenv("TRADING_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+WORKER_PAUSED = False  # Pausa operativa remota; no termina el proceso ni la conexión IQ.
 # Los registros antiguos sin resultado se conservan, pero no bloquean indefinidamente
 # nuevas entradas una vez superado el margen máximo de liquidación.
 PENDING_BLOCK_SECONDS = max(180, int(os.getenv("PENDING_BLOCK_SECONDS", "300")))
@@ -1389,6 +1390,7 @@ def heartbeat_worker():
                 "process": "running",
                 "iq_connected": iq_connected,
                 "trading_enabled": bool(TRADING_ENABLED),
+                "worker_paused": bool(WORKER_PAUSED),
                 "account_mode": "PRACTICE",
                 "market_mode": "OTC",
                 "amount": float(BASE_AMOUNT),
@@ -1405,6 +1407,23 @@ def heartbeat_worker():
                     timeout=4,
                 )
                 if response.status_code == 200:
+                    try:
+                        panel_reply = response.json()
+                        command = panel_reply.get("command") if isinstance(panel_reply, dict) else None
+                        if isinstance(command, dict):
+                            action = command.get("action")
+                            global TRADING_ENABLED, WORKER_PAUSED
+                            if action == "pause":
+                                WORKER_PAUSED = True
+                            elif action == "resume":
+                                WORKER_PAUSED = False
+                            elif action == "trading_on":
+                                TRADING_ENABLED = True
+                            elif action == "trading_off":
+                                TRADING_ENABLED = False
+                            logging.warning("PANEL_COMMAND_APPLIED | action=%s | paused=%s | trading_enabled=%s", action, WORKER_PAUSED, TRADING_ENABLED)
+                    except (ValueError, TypeError):
+                        logging.warning("PANEL_COMMAND_INVALID | respuesta_no_json=true")
                     logging.info("PANEL_HEARTBEAT | enviado=true | iq_connected=%s", iq_connected)
                 else:
                     logging.warning("PANEL_HEARTBEAT | rechazado | http=%s", response.status_code)
@@ -2691,6 +2710,9 @@ def live_entry_open_confirmation(pair, direction, now=None):
 
 
 def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_price=None, features=None):
+    if WORKER_PAUSED:
+        logging.info("MODO PAUSA: señal %s %s descartada; Worker pausado desde el panel.", par, direccion.upper())
+        return False
     if not TRADING_ENABLED:
         logging.info("MODO OBSERVACION: senal %s %s descartada para ejecucion; TRADING_ENABLED=false.", par, direccion.upper())
         tg(f"🧪 SEÑAL EN OBSERVACIÓN | {par} | {direccion.upper()}\nNo se envió ninguna orden. El aprendizaje sombra continúa.")
@@ -2895,6 +2917,9 @@ def run():
 
     while True:
         try:
+            if WORKER_PAUSED:
+                time.sleep(0.5)
+                continue
             global LAST_EVOLUTION_CHECK
             if False and EVOLUTION_ENABLED and db_conn is not None and time.time() - LAST_EVOLUTION_CHECK >= EVOLUTION_INTERVAL:
                 LAST_EVOLUTION_CHECK = time.time()
