@@ -156,6 +156,8 @@ BATCH_EXECUTION_PERIOD = None
 PROCESS_STARTED_AT = time.monotonic()
 LAST_AI_FEATURES = {}
 LAST_AI_CANDLE = None
+PANEL_MARKET_STATE = {}
+PANEL_MARKET_STATE_LOCK = threading.RLock()
 STATS_LAST_CHECK_MINUTE = None
 STATS_LAST_REPORTED_DATE = None
 PROCESSED_SIGNAL_KEYS = set()
@@ -1585,6 +1587,11 @@ def schedule_daily_stats_check():
     ).start()
 
 
+def get_panel_market_state():
+    with PANEL_MARKET_STATE_LOCK:
+        return {pair: dict(value) for pair, value in PANEL_MARKET_STATE.items()}
+
+
 def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
     global TRADING_ENABLED, WORKER_PAUSED
@@ -1609,6 +1616,7 @@ def heartbeat_worker():
                 "pair_count": len(PARES),
                 "pairs": list(PARES)[:30],
                 "recent_trades": get_recent_panel_trades(8),
+                "market_data": get_panel_market_state(),
             }
             try:
                 response = requests.post(
@@ -3277,6 +3285,29 @@ def run():
                                 "score_adjustment": 0.0,
                                 "use": "shadow_observation_only",
                             }
+                        # Telemetría visual; no interviene en decisiones de trading.
+                        try:
+                            rows = df.tail(24)[["from", "open", "high", "low", "close"]].to_dict("records")
+                            snapshot = {
+                                "updated_at": int(time.time()),
+                                "csi_metrics": diag.get("csi_metrics") or {},
+                                "candles": [
+                                    {"from": int(row["from"]), "open": float(row["open"]),
+                                     "high": float(row["high"]), "low": float(row["low"]),
+                                     "close": float(row["close"])} for row in rows
+                                ],
+                                "last_analysis": {
+                                    "direction": diag.get("candidate_direction"),
+                                    "score": diag.get("score"),
+                                    "structure": diag.get("market_structure"),
+                                    "reasons": (diag.get("reasons") or [])[:4],
+                                },
+                            }
+                            with PANEL_MARKET_STATE_LOCK:
+                                PANEL_MARKET_STATE[str(pair)] = snapshot
+                        except Exception:
+                            logging.exception("PANEL_MARKET_TELEMETRY_FAILED | par=%s", pair)
+
                         if diag.get("candidate_logic") in {"RUPTURA_ALCISTA", "RUPTURA_BAJISTA"}:
                             logging.info(
                                 "BREAKOUT_EXHAUSTION_FILTER | par=%s | dirección=%s | bloqueada=%s | "
