@@ -85,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/config":
             self._json(200, {
                 "editable": False,
-                "message": "Configuración en modo lectura; los comandos operativos siguen deshabilitados.",
+                "message": "Configuración en modo lectura; los controles INICIAR y DETENER se gestionan por comandos autenticados.",
                 "worker_config": None
             })
 
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/worker/heartbeat":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if length < 1 or length > 4096:
+                if length < 1 or length > 16384:
                     self._json(400, {"error": "invalid_payload_size"})
                     return
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
