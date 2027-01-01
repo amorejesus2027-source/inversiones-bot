@@ -25,8 +25,7 @@ small{display:block;margin-top:14px;color:#8fa0b7}
   <p id="detail" class="muted">El panel todavía no tiene un canal de comunicación con el Worker.</p>
   <div class="notice">Control remoto protegido. Los comandos se aplican cuando el Worker confirma el siguiente heartbeat; si pierde conexión, no se envían órdenes nuevas.</div>
   <div class="grid">
-    <button id="pause">Pausar bot</button><button id="resume">Reanudar bot</button>
-    <button id="trading-off">Desactivar compras</button><button id="trading-on">Activar compras</button>
+    <button id="stop">DETENER bot</button><button id="start">INICIAR bot</button>
   </div>
   <p id="control-result" class="muted" aria-live="polite">Los controles requieren conexión autenticada con el Worker.</p>
 </section>
@@ -65,10 +64,8 @@ document.getElementById("connect").addEventListener("click", async () => {
     if (!response.ok) throw new Error(data.error || "Error de acceso");
     document.getElementById("state").textContent = data.worker_connected ? "Worker conectado" : "Worker no conectado";
     const worker = data.worker || null;
-    document.getElementById("pause").disabled = !data.worker_connected;
-    document.getElementById("resume").disabled = !data.worker_connected;
-    document.getElementById("trading-off").disabled = !data.worker_connected;
-    document.getElementById("trading-on").disabled = !data.worker_connected;
+    document.getElementById("start").disabled = !data.worker_connected;
+    document.getElementById("stop").disabled = !data.worker_connected;
     document.getElementById("detail").textContent = worker
       ? data.message + " IQ Option: " + (worker.iq_connected ? "conectado" : "desconectado") +
         ". Bot: " + (worker.worker_paused ? "pausado" : "en ejecución") + ". Compras: " + (worker.trading_enabled ? "habilitadas" : "deshabilitadas") + "."
@@ -89,7 +86,7 @@ document.getElementById("connect").addEventListener("click", async () => {
 });
 async function sendControl(action) {
   if (!accessToken) { result.textContent = "Primero consulta el estado con tu token."; return; }
-  const label = {pause:"Pausar bot",resume:"Reanudar bot",trading_on:"Activar compras",trading_off:"Desactivar compras"}[action];
+  const label = {start:"INICIAR bot y habilitar operaciones",stop:"DETENER bot y bloquear nuevas operaciones"}[action];
   if (!confirm("¿Confirmas: " + label + "?")) return;
   const output = document.getElementById("control-result");
   output.textContent = "Enviando comando autenticado…";
@@ -97,10 +94,10 @@ async function sendControl(action) {
     const response = await fetch("/api/control", {method:"POST",headers:{"Authorization":"Bearer " + accessToken,"Content-Type":"application/json"},body:JSON.stringify({action})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.message || data.error || "No se pudo enviar");
-    output.textContent = "Comando aceptado por el panel. Se aplicará cuando el Worker reciba el siguiente heartbeat; vuelve a consultar el estado para verificarlo.";
+    output.textContent = "Comando recibido por el panel. Esperando confirmación del Worker; consulta el estado para verificar el cambio.";
   } catch (error) { output.textContent = "Comando no aplicado: " + error.message; }
 }
-for (const [id,action] of [["pause","pause"],["resume","resume"],["trading-on","trading_on"],["trading-off","trading_off"]]) {
+for (const [id,action] of [["start","start"],["stop","stop"]]) {
   document.getElementById(id).addEventListener("click", () => sendControl(action));
 }
 </script>
