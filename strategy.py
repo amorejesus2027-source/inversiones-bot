@@ -1,10 +1,12 @@
-"""Estrategia M2 basada en estructura de velas, EMA100 y divergencias CCI20.
+"""Estrategia M2 de presión, debilidad y reversión.
 
-La dirección sale de apertura/cierre, mechas y posición del cierre. CALL requiere
-precio por encima de EMA100 y divergencia bajista CCI20; PUT requiere precio por
-debajo de EMA100 y divergencia alcista CCI20. La puntuación es heurística.
+La entrada se basa en presión direccional reciente (3 de las 5 velas previas),
+pérdida de fuerza y confirmación de giro en la última vela cerrada. EMA100 y
+CCI20 quedan como métricas informativas; ya no son filtros obligatorios.
 """
+
 MIN_CANDLES = 110
+STRATEGY_MODE = "PRESION_DEBILIDAD_REVERSAL_M2"
 
 
 def _num(row, key):
@@ -42,49 +44,6 @@ def _ema(values, period=100):
     return current
 
 
-def _cci_series(candles, period=20):
-    """CCI(20) con precio típico y desviación media."""
-    typical = [(c["high"] + c["low"] + c["close"]) / 3.0 for c in candles]
-    output = [None] * len(typical)
-    for index in range(period - 1, len(typical)):
-        window = typical[index - period + 1:index + 1]
-        mean = sum(window) / period
-        deviation = sum(abs(value - mean) for value in window) / period
-        output[index] = (typical[index] - mean) / (0.015 * deviation) if deviation > 0 else 0.0
-    return output
-
-
-def _find_cci_divergences(candles, cci_values, lookback=40):
-    """Detecta divergencia y convergencia comparando pivotes de precio y CCI20."""
-    start = max(1, len(candles) - lookback)
-    end = len(candles) - 1
-    highs, lows = [], []
-    for index in range(start, end):
-        if cci_values[index] is None:
-            continue
-        prev_c, cur_c, next_c = candles[index - 1], candles[index], candles[index + 1]
-        if cur_c["high"] > prev_c["high"] and cur_c["high"] >= next_c["high"]:
-            highs.append((index, cur_c["high"], cci_values[index]))
-        if cur_c["low"] < prev_c["low"] and cur_c["low"] <= next_c["low"]:
-            lows.append((index, cur_c["low"], cci_values[index]))
-    bearish_divergence = bullish_divergence = False
-    bearish_convergence = bullish_convergence = False
-    if len(highs) >= 2:
-        old, new = highs[-2], highs[-1]
-        bearish_divergence = new[1] > old[1] and new[2] < old[2]
-        bearish_convergence = new[1] < old[1] and new[2] < old[2]
-    if len(lows) >= 2:
-        old, new = lows[-2], lows[-1]
-        bullish_divergence = new[1] < old[1] and new[2] > old[2]
-        bullish_convergence = new[1] > old[1] and new[2] > old[2]
-    return {
-        "bearish_divergence": bool(bearish_divergence),
-        "bullish_divergence": bool(bullish_divergence),
-        "bearish_convergence": bool(bearish_convergence),
-        "bullish_convergence": bool(bullish_convergence),
-        "indicator": "CCI20", "high_pivots": len(highs), "low_pivots": len(lows),
-    }
-
 def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecutive_losses=4):
     values = [str(v).lower() for v in (outcomes or []) if str(v).lower() in {"win", "loss"}]
     wins = sum(v == "win" for v in values)
@@ -106,48 +65,55 @@ def history_guard_decision(outcomes, min_samples=6, max_win_rate=0.35, consecuti
 def _analyze(df, config=None, intrabar_observation=None):
     result = {
         "signal": None, "reasons": [], "candidates": [],
-        "strategy_mode": "VELAS_EMA100_CCI20",
-        "strategy": "VELAS_EMA100_CCI20",
+        "strategy_mode": STRATEGY_MODE, "strategy": STRATEGY_MODE,
         "weakness_confirmed": False, "reversal_confirmed": False,
         "trend_confirmed": False, "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
         "intrabar_confirmed": True,
     }
-    if df is None or len(df) < MIN_CANDLES:
+    count = 0 if df is None else len(df)
+    if count < MIN_CANDLES:
         result["reasons"].append(
-            f"Se requieren {MIN_CANDLES} velas M2 cerradas para EMA100 y CCI20; recibidas: {0 if df is None else len(df)}."
+            f"Se requieren {MIN_CANDLES} velas M2 cerradas; recibidas: {count}."
         )
         return result
 
     candles = [_candle(row) for _, row in df.iterrows()]
-    if any(c["range"] <= 0 for c in candles[-3:]):
-        result["reasons"].append("OHLC incompleto o rango cero en las últimas velas.")
+    if any(c["range"] <= 0 for c in candles[-6:]):
+        result["reasons"].append("OHLC incompleto o rango cero en las últimas 6 velas.")
         return result
+
+    # Las cinco velas anteriores describen la presión; la última confirma el giro.
+    pressure = candles[-6:-1]
+    reversal = candles[-1]
+    down_count = sum(c["direction"] < 0 for c in pressure)
+    up_count = sum(c["direction"] > 0 for c in pressure)
+    down_move = pressure[0]["close"] - pressure[-1]["close"]
+    up_move = pressure[-1]["close"] - pressure[0]["close"]
+    prior_bodies = [c["body"] for c in pressure if c["direction"] != 0]
+    avg_pressure_body = sum(prior_bodies) / len(prior_bodies) if prior_bodies else 0.0
+
+    # Debilidad: el cuerpo de la vela de giro no necesita una mecha extrema.
+    # Se admite rechazo, recuperación del cierre previo o cuerpo de giro firme.
+    bullish_rejection = reversal["lower_ratio"] >= 0.20
+    bearish_rejection = reversal["upper_ratio"] >= 0.20
+    bullish_close_reclaim = reversal["close"] > pressure[-1]["close"]
+    bearish_close_reclaim = reversal["close"] < pressure[-1]["close"]
+    reversal_body_ok = reversal["body_ratio"] >= 0.25
+
+    call_pressure = down_count >= 3 and down_move > 0
+    put_pressure = up_count >= 3 and up_move > 0
+    call_weakness = bullish_rejection or bullish_close_reclaim
+    put_weakness = bearish_rejection or bearish_close_reclaim
+    call_confirmed = call_pressure and reversal["direction"] > 0 and call_weakness and (reversal_body_ok or bullish_rejection or bullish_close_reclaim)
+    put_confirmed = put_pressure and reversal["direction"] < 0 and put_weakness and (reversal_body_ok or bearish_rejection or bearish_close_reclaim)
 
     closes = [c["close"] for c in candles]
     ema100 = _ema(closes[-min(len(closes), 300):], 100)
-    last = candles[-1]
-    previous = candles[-2]
-    recent = candles[-3:]
-    # Exige una mecha de rechazo estrictamente superior al 76% del rango total.
-    cci_values = _cci_series(candles, 20)
-    cci20 = cci_values[-1]
-    divergences = _find_cci_divergences(candles, cci_values, lookback=40)
-    bullish_structure = bool(
-        last["direction"] > 0
-        and last["lower_ratio"] > 0.76
-        and last["close_location"] >= 0.55
-        and last["close"] >= previous["close"]
-    )
-    bearish_structure = bool(
-        last["direction"] < 0
-        and last["upper_ratio"] > 0.76
-        and last["close_location"] <= 0.45
-        and last["close"] <= previous["close"]
-    )
-
+    last = reversal
+    direction = "call" if call_confirmed else ("put" if put_confirmed else None)
     result.update({
-        "ema100": round(ema100, 8), "cci20": round(cci20, 2) if cci20 is not None else None,
+        "ema100": round(ema100, 8),
         "last_candle": {
             "open": last["open"], "high": last["high"], "low": last["low"],
             "close": last["close"], "body": round(last["body"], 8),
@@ -159,57 +125,61 @@ def _analyze(df, config=None, intrabar_observation=None):
             "close_location": round(last["close_location"], 4),
             "direction": "ALCISTA" if last["direction"] > 0 else ("BAJISTA" if last["direction"] < 0 else "DOJI"),
         },
-        "market_structure": "ALCISTA" if bullish_structure else ("BAJISTA" if bearish_structure else "NEUTRA"),
+        "market_structure": "REVERSIÓN ALCISTA" if call_confirmed else ("REVERSIÓN BAJISTA" if put_confirmed else "PRESIÓN SIN GIRO CONFIRMADO"),
         "ema_filter": "above" if last["close"] > ema100 else ("below" if last["close"] < ema100 else "equal"),
-        "divergences": divergences,
+        "pressure_metrics": {
+            "lookback_candles": 5, "bearish_candles": down_count,
+            "bullish_candles": up_count, "bearish_move": round(down_move, 8),
+            "bullish_move": round(up_move, 8),
+            "average_pressure_body": round(avg_pressure_body, 8),
+            "reversal_body_ratio": round(last["body_ratio"], 4),
+            "bullish_rejection": bullish_rejection,
+            "bearish_rejection": bearish_rejection,
+            "bullish_close_reclaim": bullish_close_reclaim,
+            "bearish_close_reclaim": bearish_close_reclaim,
+        },
+        "divergences": {
+            "indicator": "CCI20_INFORMATIVO",
+            "bearish_divergence": False, "bullish_divergence": False,
+            "bearish_convergence": False, "bullish_convergence": False,
+        },
     })
 
-    if bullish_structure and last["close"] > ema100:
-        direction = "call"
-        if not divergences["bearish_divergence"]:
-            result["reasons"].append(
-                f"CALL bloqueada: no se confirma divergencia bajista CCI20; "
-                f"divergencia={divergences['bearish_divergence']}."
-            )
-            return result
-        reason = (
-            f"Estructura alcista con mecha inferior >76%; cierre sobre EMA100; "
-            f"divergencia bajista CCI20 confirmada."
-        )
-    elif bearish_structure and last["close"] < ema100:
-        direction = "put"
-        if not divergences["bullish_divergence"]:
-            result["reasons"].append(
-                f"PUT bloqueada: no se confirma divergencia alcista CCI20; "
-                f"divergencia={divergences['bullish_divergence']}."
-            )
-            return result
-        reason = (
-            f"Estructura bajista con mecha superior >76%; cierre bajo EMA100; "
-            f"divergencia alcista CCI20 confirmada."
-        )
-    else:
-        if bullish_structure and last["close"] <= ema100:
-            result["reasons"].append("Estructura alcista, pero el precio no está por encima de EMA100: CALL bloqueada.")
-        elif bearish_structure and last["close"] >= ema100:
-            result["reasons"].append("Estructura bajista, pero el precio no está por debajo de EMA100: PUT bloqueada.")
+    if not direction:
+        reasons = []
+        if down_count < 3 and up_count < 3:
+            reasons.append(f"Sin presión clara: bajistas={down_count}/5, alcistas={up_count}/5.")
+        elif down_count >= 3 and last["direction"] <= 0:
+            reasons.append("Presión bajista detectada, pero falta vela alcista de reversión.")
+        elif up_count >= 3 and last["direction"] >= 0:
+            reasons.append("Presión alcista detectada, pero falta vela bajista de reversión.")
+        elif down_count >= 3 and not call_weakness:
+            reasons.append("Presión bajista detectada, pero no hay señal suficiente de debilidad.")
+        elif up_count >= 3 and not put_weakness:
+            reasons.append("Presión alcista detectada, pero no hay señal suficiente de debilidad.")
         else:
-            result["reasons"].append("La vela no confirma una estructura alcista o bajista suficiente por apertura, cierre y mechas.")
+            reasons.append("La presión y el giro no coinciden; entrada descartada.")
+        result["reasons"] = reasons
+        result["candidate_direction"] = "call" if down_count >= 3 else ("put" if up_count >= 3 else None)
+        result["weakness_confirmed"] = bool(call_weakness if down_count >= 3 else put_weakness if up_count >= 3 else False)
         return result
 
-    # Score descriptivo: cuerpo y rechazo de mecha, sin indicadores adicionales.
-    dominant_wick = last["lower_ratio"] if direction == "call" else last["upper_ratio"]
-    score = min(100.0, 55.0 + last["body_ratio"] * 25.0 + dominant_wick * 20.0)
+    rejection = last["lower_ratio"] if direction == "call" else last["upper_ratio"]
+    pressure_count = down_count if direction == "call" else up_count
+    score = min(95.0, 65.0 + pressure_count * 3.0 + min(12.0, rejection * 20.0) + last["body_ratio"] * 8.0)
+    reason = (
+        f"Reversión {direction.upper()} confirmada: presión previa de {pressure_count}/5 velas, "
+        f"debilidad/rechazo detectado y cierre de giro confirmado. EMA100/CCI20 no son filtros obligatorios."
+    )
     candidate = {
-        "logic": "VELAS_EMA100_CCI20",
-        "direction": direction, "score": round(score, 1),
-        "reason": reason, "weakness_score": round(dominant_wick * 100.0, 1),
+        "logic": STRATEGY_MODE, "direction": direction,
+        "score": round(score, 1), "reason": reason,
+        "weakness_score": round(max(rejection, 1.0 if (bullish_close_reclaim if direction == "call" else bearish_close_reclaim)) * 100.0, 1),
     }
     result.update({
-        "signal": (direction, round(score, 1), "VELAS_EMA100_CCI20"),
+        "signal": (direction, round(score, 1), STRATEGY_MODE),
         "candidates": [candidate], "candidate_direction": direction,
-        "candidate_logic": "VELAS_EMA100_CCI20",
-        "selected_logic": "VELAS_EMA100_CCI20",
+        "candidate_logic": STRATEGY_MODE, "selected_logic": STRATEGY_MODE,
         "score": round(score, 1), "force_pct": round(score, 1),
         "confidence": round(score, 1), "reason": reason, "reasons": [reason],
         "weakness_confirmed": True, "reversal_confirmed": True,
@@ -221,15 +191,10 @@ def _analyze(df, config=None, intrabar_observation=None):
             "body_ratio": last["body_ratio"], "close_location": last["close_location"],
             "market_structure": result["market_structure"],
             "lower_wick_ratio": last["lower_ratio"], "upper_wick_ratio": last["upper_ratio"],
-            "bearish_divergence": divergences["bearish_divergence"],
-            "bullish_divergence": divergences["bullish_divergence"],
-            "cci_bearish_divergence": divergences["bearish_divergence"],
-            "cci_bullish_divergence": divergences["bullish_divergence"],
-            "cci_bearish_convergence": divergences["bearish_convergence"],
-            "cci_bullish_convergence": divergences["bullish_convergence"],
-            "ema100": ema100, "cci20": cci20,
+            "pressure_metrics": result["pressure_metrics"],
+            "ema100": ema100,
         },
-        "market_report": {"ema_100": ema100, "cci_20": cci20, "cci_divergences": divergences},
+        "market_report": {"ema_100": ema100, "pressure_metrics": result["pressure_metrics"]},
     })
     return result
 
