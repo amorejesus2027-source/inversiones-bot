@@ -37,17 +37,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/api/status", "/api/config"):
             self._json(404, {"error": "not_found"})
             return
-        if not self._authorized():
-            self._json(401, {"error": "unauthorized"})
-            return
         if self.path == "/api/status":
             self._json(200, {
                 "web_api": "online",
                 "worker_connected": False,
                 "control_enabled": False,
-                "message": "El panel web aún no está conectado al Worker de trading."
+                "message": "El panel web está disponible; el Worker de trading aún no está conectado."
             })
-        else:
+            return
+        if not self._authorized():
+            self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/api/config":
             self._json(200, {
                 "editable": False,
                 "message": "Configuración en modo lectura hasta implementar un canal autenticado con el Worker.",
@@ -69,6 +70,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if not TOKEN:
-    raise RuntimeError("Define CONTROL_API_TOKEN antes de iniciar el panel.")
+    print("CONTROL_API_TOKEN no configurado: endpoints privados permanecen bloqueados.", flush=True)
 
 ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
