@@ -50,11 +50,18 @@ class Handler(BaseHTTPRequestHandler):
                 "worker_connected": age is not None and age <= 90
             })
             return
-        if self.path not in ("/api/status", "/api/config"):
+        if self.path not in ("/api/status", "/api/config", "/api/trades"):
             self._json(404, {"error": "not_found"})
             return
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
+            return
+        if self.path == "/api/trades":
+            with WORKER_LOCK:
+                age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                trades = list((WORKER_STATE or {}).get("recent_trades", []))
+            self._json(200, {"worker_connected": age is not None and age <= 90,
+                             "trades": trades if age is not None and age <= 90 else []})
             return
         if self.path == "/api/status":
             with WORKER_LOCK:
@@ -96,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "pair_count", "pairs")
+                           "expiry_minutes", "pair_count", "pairs", "recent_trades")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
