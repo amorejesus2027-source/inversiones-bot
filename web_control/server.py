@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
                 "editable": age is not None and age <= 90,
                 "worker_connected": age is not None and age <= 90,
                 "message": "Configuración editable; los cambios esperan confirmación del Worker." if age is not None and age <= 90 else "Worker sin conexión reciente.",
-                "worker_config": {key: state.get(key) for key in ("market_mode", "amount", "expiry_minutes", "pairs")}
+                "worker_config": {key: state.get(key) for key in ("market_mode", "amount", "expiry_minutes", "configured_pairs")}
             })
 
     def do_POST(self):
@@ -107,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "pair_count", "pairs", "recent_trades", "market_data")
+                           "expiry_minutes", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
