@@ -30,6 +30,16 @@ small{display:block;margin-top:14px;color:#8fa0b7}
   <p id="control-result" class="muted" aria-live="polite">Los controles requieren conexión autenticada con el Worker.</p>
 </section>
 <section class="card">
+  <h2>Últimas operaciones</h2>
+  <p class="muted">Datos del ledger del Worker. Los resultados solo aparecen cuando IQ Option confirma el cierre.</p>
+  <div style="overflow-x:auto">
+    <table style="width:100%;border-collapse:collapse;font-size:.9rem">
+      <thead><tr><th>Hora</th><th>Par</th><th>Dirección</th><th>Estado</th><th>Resultado</th></tr></thead>
+      <tbody id="trades-body"><tr><td colspan="5" class="muted">Esperando datos del Worker.</td></tr></tbody>
+    </table>
+  </div>
+</section>
+<section class="card">
   <h2>Acceso privado</h2>
   <label for="token">Token de acceso del panel</label>
   <input id="token" type="password" autocomplete="off" placeholder="Introduce el token configurado en Railway">
@@ -77,6 +87,17 @@ document.getElementById("connect").addEventListener("click", async () => {
     document.getElementById("cfg-expiry").value = worker && worker.expiry_minutes ? String(worker.expiry_minutes) + " minutos" : "N/D";
     document.getElementById("cfg-count").value = worker ? String(worker.pair_count ?? 0) : "Sin conexión";
     document.getElementById("cfg-pairs").value = worker && Array.isArray(worker.pairs) ? worker.pairs.join(", ") : "Sin datos";
+    if (worker && Array.isArray(worker.recent_trades)) {
+      const rows = worker.recent_trades;
+      document.getElementById("trades-body").innerHTML = rows.length ? rows.map(t => {
+        const when = t.created_at ? new Date(Number(t.created_at) * 1000).toLocaleTimeString("es-CO", {hour:"2-digit",minute:"2-digit"}) : "—";
+        const status = t.outcome ? (t.outcome === "win" ? "Ganada" : t.outcome === "loss" ? "Perdida" : "Empate") : (t.status === "accepted" ? "Aceptada · pendiente" : t.status === "rejected" ? "Rechazada" : (t.status || "Pendiente"));
+        const result = t.result_profit == null ? "Sin confirmar" : ((Number(t.result_profit) > 0 ? "+" : "") + Number(t.result_profit).toFixed(2) + " USD");
+        return "<tr><td>" + when + "</td><td>" + (t.pair || "—") + "</td><td>" + (t.direction || "—") + "</td><td>" + status + "</td><td>" + result + "</td></tr>";
+      }).join("") : '<tr><td colspan="5" class="muted">Todavía no hay operaciones registradas.</td></tr>';
+    } else {
+      document.getElementById("trades-body").innerHTML = '<tr><td colspan="5" class="muted">Worker desconectado o sin datos recientes.</td></tr>';
+    }
     result.textContent = "API web: " + data.web_api +
       ". Worker: " + (data.worker_connected ? "conectado" : "no conectado") +
       ". Control habilitado: " + (data.control_enabled ? "sí" : "no") + ".";
