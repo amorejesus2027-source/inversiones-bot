@@ -152,12 +152,21 @@ class Handler(BaseHTTPRequestHandler):
                             confirmed = state.get("trading_enabled") is False
                         elif action == "clear_history":
                             maintenance = state.get("maintenance_result") or {}
-                            confirmed = (
-                                maintenance.get("action") == "clear_history"
-                                and maintenance.get("status") == "confirmed"
-                                and maintenance.get("operations_executed") == 0
-                                and maintenance.get("cleared") is True
-                            )
+                            if maintenance.get("action") == "clear_history" and maintenance.get("status") == "rejected":
+                                LAST_COMMAND_RESULT = {
+                                    "action": action, "status": "rejected",
+                                    "reason": maintenance.get("reason"),
+                                    "at": maintenance.get("at"),
+                                }
+                                PENDING_COMMAND = None
+                                command = None
+                            else:
+                                confirmed = (
+                                    maintenance.get("action") == "clear_history"
+                                    and maintenance.get("status") == "confirmed"
+                                    and maintenance.get("operations_executed") == 0
+                                    and maintenance.get("cleared") is True
+                                )
                         elif action == "configure":
                             cfg = command.get("config") or {}
                             confirmed = (
