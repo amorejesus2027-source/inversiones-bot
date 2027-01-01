@@ -1429,6 +1429,8 @@ def settle_pending_trades():
                 "LIQUIDACION_INTENTO | fila=%s | id=%s | par=%s | dirección=%s",
                 row_id, order_id, pair, str(direction).upper()
             )
+            # Inicializar para evitar UnboundLocalError cuando betinfo no responde.
+            profit = None
             raw_result = None
             response = None
             api = getattr(iq, "api", None)
