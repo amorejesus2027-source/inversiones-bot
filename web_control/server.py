@@ -109,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "max_operations", "operations_executed", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data")
+                           "expiry_minutes", "max_operations", "operations_executed", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data", "ai_learning")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
