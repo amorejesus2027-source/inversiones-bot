@@ -92,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                 "editable": age is not None and age <= 90,
                 "worker_connected": age is not None and age <= 90,
                 "message": "Configuración editable; los cambios esperan confirmación del Worker." if age is not None and age <= 90 else "Worker sin conexión reciente.",
-                "worker_config": {key: state.get(key) for key in ("market_mode", "amount", "expiry_minutes", "configured_pairs")}
+                "worker_config": {key: state.get(key) for key in ("market_mode", "amount", "expiry_minutes", "configured_pairs", "max_operations", "operations_executed")}
             })
 
     def do_POST(self):
@@ -109,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data")
+                           "expiry_minutes", "max_operations", "operations_executed", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
@@ -147,6 +147,8 @@ class Handler(BaseHTTPRequestHandler):
                                 and state.get("amount") == cfg.get("amount")
                                 and state.get("expiry_minutes") == cfg.get("expiry_minutes")
                                 and state.get("configured_pairs") == cfg.get("pairs")
+                                and state.get("max_operations") == cfg.get("max_operations")
+                                and state.get("operations_executed") == 0
                             )
                         if confirmed:
                             LAST_COMMAND_RESULT = {
@@ -173,6 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                 market = str(payload.get("market_mode", "")).upper()
                 amount = float(payload.get("amount", 0))
                 expiry = int(payload.get("expiry_minutes", 0))
+                max_operations = int(payload.get("max_operations", 0))
                 pairs = payload.get("pairs")
                 if market not in {"OTC", "REAL"}:
                     self._json(400, {"error": "invalid_market_mode"})
@@ -182,6 +185,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if expiry not in {1, 2, 3, 5}:
                     self._json(400, {"error": "invalid_expiry"})
+                    return
+                if max_operations < 0 or max_operations > 1000:
+                    self._json(400, {"error": "invalid_max_operations", "message": "El límite debe estar entre 0 y 1000."})
                     return
                 if not isinstance(pairs, list) or len(pairs) > 30 or any(
                     not isinstance(pair, str) or not pair.strip() or len(pair.strip()) > 20
@@ -197,6 +203,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 config = {"market_mode": market, "amount": amount,
                           "expiry_minutes": expiry, "pairs": pairs,
+                          "max_operations": max_operations,
                           "account_mode": "PRACTICE"}
                 with COMMAND_LOCK:
                     if PENDING_COMMAND is not None:
