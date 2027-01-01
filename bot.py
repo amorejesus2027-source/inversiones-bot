@@ -1830,7 +1830,7 @@ def heartbeat_worker():
             "HEARTBEAT | proceso vivo | iq_connected=%s | hora_local_epoch=%s",
             iq_connected, int(time.time())
         )
-        time.sleep(20)
+        time.sleep(5)
 
 
 def get_daily_statistics(report_date):
@@ -3288,13 +3288,16 @@ def run():
     global SEÑAL, ULTIMA_VELA, ULTIMA_VELA_ANALIZADA, PAIR_ROTATION_INDEX
 
     start_telegram()
+
+    # Publicar el estado del proceso al panel desde el arranque, sin esperar
+    # a que IQ Option complete el login o la inicialización de la base local.
+    threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
+    logging.info("PANEL_HEARTBEAT_START | iniciado_antes_de_iq_connect=true")
+
     connect()
     init_database()
     if REDIS_URL:
         redis_connect()
-
-    # El panel debe recibir estado y comandos incluso si IQ tarda en precalentar activos.
-    threading.Thread(target=heartbeat_worker, name="heartbeat", daemon=True).start()
 
     # Resolver el universo OTC antes del primer límite M2. Así el ciclo de
     # apertura reutiliza un catálogo caliente y no espera la consulta de activos.
