@@ -67,6 +67,8 @@ def _analyze(df, config=None, intrabar_observation=None):
         "signal": None, "reasons": [], "candidates": [],
         "strategy_mode": STRATEGY_MODE, "strategy": STRATEGY_MODE,
         "weakness_confirmed": False, "reversal_confirmed": False,
+        "execution_ready": False, "execution_direction": None,
+        "execution_block_reason": "no_confirmed_pressure_reversal",
         "trend_confirmed": False, "continuity_confirmed": False,
         "intrabar_observation": intrabar_observation or {},
         "intrabar_confirmed": True,
@@ -160,6 +162,7 @@ def _analyze(df, config=None, intrabar_observation=None):
         else:
             reasons.append("La presión y el giro no coinciden; entrada descartada.")
         result["reasons"] = reasons
+        result["execution_block_reason"] = reasons[0] if reasons else "no_confirmed_pressure_reversal"
         result["candidate_direction"] = "call" if down_count >= 3 else ("put" if up_count >= 3 else None)
         result["weakness_confirmed"] = bool(call_weakness if down_count >= 3 else put_weakness if up_count >= 3 else False)
         return result
@@ -183,6 +186,8 @@ def _analyze(df, config=None, intrabar_observation=None):
         "score": round(score, 1), "force_pct": round(score, 1),
         "confidence": round(score, 1), "reason": reason, "reasons": [reason],
         "weakness_confirmed": True, "reversal_confirmed": True,
+        "execution_ready": True, "execution_direction": direction,
+        "execution_block_reason": "",
         "trend_confirmed": True, "continuity_confirmed": True,
         "intrabar_confirmed": True,
         "entry_structure": {
