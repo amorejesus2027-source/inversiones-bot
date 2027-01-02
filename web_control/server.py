@@ -207,9 +207,30 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global PENDING_COMMAND, WORKER_STATE, WORKER_LAST_SEEN, LAST_COMMAND_RESULT
-        if self.path == "/api/academy/request":
+        if self.path == "/api/academy/owner-access":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 2048:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                email = str(payload.get("email", "")).strip().lower()
+                if not ACADEMY_OWNER_EMAIL or not hmac.compare_digest(email, ACADEMY_OWNER_EMAIL):
+                    self._json(403, {"error": "email_not_authorized"})
+                    return
+                page = (ROOT / "guide_content.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+            except Exception as exc:
+                print("Error abriendo academia del propietario: " + str(exc), flush=True)
+                self._json(400, {"error": "invalid_request"})
+            return
+        if self.path == "/api/academy/request":
+            try:                length = int(self.headers.get("Content-Length", "0"))
                 if length < 1 or length > 4096:
                     self._json(400, {"error": "invalid_payload_size"})
                     return
