@@ -66,6 +66,20 @@ class Handler(BaseHTTPRequestHandler):
         return bool(TOKEN) and supplied == "Bearer " + TOKEN
 
     def do_GET(self):
+        if self.path.startswith("/api/academy/owner-content?"):
+            from urllib.parse import urlparse, parse_qs
+            email = parse_qs(urlparse(self.path).query).get("email", [""])[0].strip().lower()
+            if not ACADEMY_OWNER_EMAIL or not hmac.compare_digest(email, ACADEMY_OWNER_EMAIL):
+                self._json(403, {"error": "email_not_authorized"})
+                return
+            page = (ROOT / "guide_content.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if self.path == "/api/academy/validate-token":
             supplied = self.headers.get("X-Academy-Token", "")
             valid = bool(ACADEMY_ACCESS_TOKEN) and hmac.compare_digest(supplied, ACADEMY_ACCESS_TOKEN)
