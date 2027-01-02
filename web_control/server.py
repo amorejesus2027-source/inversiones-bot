@@ -20,7 +20,7 @@ TOKEN = os.environ.get("CONTROL_API_TOKEN", "")
 ACADEMY_ACCESS_TOKEN = os.environ.get("ACADEMY_ACCESS_TOKEN", "")
 ACADEMY_OWNER_EMAIL = os.environ.get("ACADEMY_OWNER_EMAIL", "").strip().lower()
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-REFERRAL_URL = "https://iqoption.net/lp/regframe-01-light-nosocials/en/?aff=840202&aff_model=revenue"
+REFERRAL_URL = "https://affiliate.iqoption.net/redir/?aff=840202&aff_model=revenue&afftrack=academia_webcontrol"
 
 def db_connect():
     if not DATABASE_URL:
