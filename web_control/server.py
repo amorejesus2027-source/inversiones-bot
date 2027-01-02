@@ -342,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 allowed = ("process", "iq_connected", "trading_enabled", "worker_paused",
                            "account_mode", "market_mode", "amount", "timeframe_seconds",
-                           "expiry_minutes", "max_operations", "operations_executed", "maintenance_result", "last_broker_ack", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data", "ai_learning")
+                           "expiry_minutes", "active_strategy", "max_operations", "operations_executed", "maintenance_result", "last_broker_ack", "pair_count", "pairs", "configured_pairs", "recent_trades", "market_data", "ai_learning")
                 state = {key: payload[key] for key in allowed if key in payload}
                 if state.get("process") != "running":
                     self._json(400, {"error": "invalid_process_state"})
@@ -358,6 +358,16 @@ class Handler(BaseHTTPRequestHandler):
                     WORKER_LAST_SEEN = time.time()
                 with COMMAND_LOCK:
                     command = PENDING_COMMAND
+                    if isinstance(command, dict) and time.time() - float(command.get("issued_at", 0) or 0) > 60:
+                        LAST_COMMAND_RESULT = {
+                            "action": command.get("action"),
+                            "command_id": command.get("command_id"),
+                            "status": "expired",
+                            "reason": "worker_confirmation_timeout",
+                            "at": int(time.time()),
+                        }
+                        PENDING_COMMAND = None
+                        command = None
                     if isinstance(command, dict):
                         action = command.get("action")
                         confirmed = False
@@ -422,7 +432,6 @@ class Handler(BaseHTTPRequestHandler):
                                 and state.get("expiry_minutes") == cfg.get("expiry_minutes")
                                 and state.get("configured_pairs") == cfg.get("pairs")
                                 and state.get("max_operations") == cfg.get("max_operations")
-                                and state.get("operations_executed") == 0
                             )
                         if confirmed:
                             LAST_COMMAND_RESULT = {
