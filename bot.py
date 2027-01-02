@@ -88,7 +88,15 @@ TELEGRAM_API = (
 # Importe fijo solicitado por el usuario: 35 USD por operación en PRACTICE.
 # No existe progresión ni martingala; el importe se mantiene fijo.
 BASE_AMOUNT = 35.0
+ACTIVE_STRATEGY_FILE = os.path.join(os.path.dirname(LOCAL_DB_PATH), "active_strategy.json")
 ACTIVE_STRATEGY = os.getenv("ACTIVE_STRATEGY", "REVERSIÓN").strip().upper()
+try:
+    with open(ACTIVE_STRATEGY_FILE, "r", encoding="utf-8") as _strategy_file:
+        _saved_strategy = str(json.load(_strategy_file).get("strategy", "")).strip().upper()
+    if _saved_strategy in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}:
+        ACTIVE_STRATEGY = _saved_strategy
+except (OSError, ValueError, TypeError, AttributeError):
+    pass
 if ACTIVE_STRATEGY not in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}:
     ACTIVE_STRATEGY = "REVERSIÓN"
 MARKET_MODE = "OTC"  # Mercado configurable desde el panel; la cuenta permanece PRACTICE.
@@ -1862,8 +1870,16 @@ def heartbeat_worker():
                             elif action == "select_strategy":
                                 selected = str(command.get("strategy") or "").strip().upper()
                                 if selected in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}:
-                                    ACTIVE_STRATEGY = selected
-                                    logging.warning("PANEL_STRATEGY_APPLIED | strategy=%s | timeframe=M2", ACTIVE_STRATEGY)
+                                    try:
+                                        os.makedirs(os.path.dirname(ACTIVE_STRATEGY_FILE), exist_ok=True)
+                                        _strategy_tmp = ACTIVE_STRATEGY_FILE + ".tmp"
+                                        with open(_strategy_tmp, "w", encoding="utf-8") as _strategy_file:
+                                            json.dump({"strategy": selected, "updated_at": int(time.time())}, _strategy_file)
+                                        os.replace(_strategy_tmp, ACTIVE_STRATEGY_FILE)
+                                        ACTIVE_STRATEGY = selected
+                                        logging.warning("PANEL_STRATEGY_APPLIED | strategy=%s | timeframe=M2 | persisted=true", ACTIVE_STRATEGY)
+                                    except OSError:
+                                        logging.exception("PANEL_STRATEGY_PERSIST_FAILED | strategy=%s", selected)
                                 else:
                                     logging.error("PANEL_STRATEGY_REJECTED | invalid_strategy=%s", selected)
                             elif action == "clear_history":
