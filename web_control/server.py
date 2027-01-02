@@ -424,6 +424,17 @@ class Handler(BaseHTTPRequestHandler):
                             command = None
                         elif action == "start":
                             confirmed = state.get("trading_enabled") is True and state.get("worker_paused") is False
+                        elif action == "select_strategy":
+                            confirmed = state.get("active_strategy") == command.get("strategy")
+                            if confirmed:
+                                LAST_COMMAND_RESULT = {
+                                    "action": action, "strategy": command.get("strategy"),
+                                    "command_id": command.get("command_id"),
+                                    "status": "confirmed", "at": int(time.time()),
+                                    "deployment_id": command.get("deployment_id"),
+                                }
+                                PENDING_COMMAND = None
+                                command = None
                         elif action == "stop":
                             confirmed = state.get("trading_enabled") is False and state.get("worker_paused") is True
                         elif action == "pause":
@@ -601,6 +612,58 @@ class Handler(BaseHTTPRequestHandler):
                 print("PANEL_CLEAR_HISTORY_QUEUED | command_id=" + command_id, flush=True)
                 self._json(202, {"accepted": True, "queued": True, "command_id": command_id,
                                  "message": "Limpieza solicitada; se confirmará cuando el Worker responda."})
+            except (ValueError, UnicodeDecodeError, TypeError):
+                self._json(400, {"error": "invalid_json"})
+            return
+        if self.path == "/api/strategy":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 1024:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                strategy = str(payload.get("strategy") or "").strip().upper() if isinstance(payload, dict) else ""
+                allowed = {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}
+                if strategy not in allowed:
+                    self._json(400, {"error": "invalid_strategy", "message": "Estrategia no válida."})
+                    return
+                with WORKER_LOCK:
+                    age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
+                    current_state = dict(WORKER_STATE) if WORKER_STATE else {}
+                if age is None or age > 90:
+                    self._json(503, {"error": "worker_offline", "message": "Worker sin heartbeat reciente."})
+                    return
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending", "message": "Hay otro comando esperando confirmación."})
+                        return
+                # Deploy first. If Railway token is absent or API rejects the request,
+                # do not switch the live strategy in the current Worker.
+                try:
+                    deployment = trigger_worker_railway_deployment()
+                except Exception as exc:
+                    self._json(503, {"error": "railway_deploy_not_triggered", "message": str(exc)[:500]})
+                    return
+                command_id = secrets.token_hex(12)
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending", "message": "Otro comando se adelantó; no se cambió la estrategia."})
+                        return
+                    PENDING_COMMAND = {
+                        "action": "select_strategy", "strategy": strategy,
+                        "command_id": command_id, "deployment_id": deployment.get("id"),
+                        "issued_at": int(time.time()),
+                    }
+                    LAST_COMMAND_RESULT = {
+                        "action": "select_strategy", "strategy": strategy,
+                        "command_id": command_id, "deployment_id": deployment.get("id"),
+                        "status": "queued", "issued_at": int(time.time()),
+                    }
+                print("PANEL_STRATEGY_DEPLOY_QUEUED | strategy=" + strategy + " | deployment_id=" + deployment["id"], flush=True)
+                self._json(202, {"accepted": True, "queued": True, "strategy": strategy,
+                                 "deployment_id": deployment.get("id"),
+                                 "deployment_status": deployment.get("status"),
+                                 "command_id": command_id})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
             return
