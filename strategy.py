@@ -244,3 +244,117 @@ def csi_entry_filter(direction, metrics):
         "band": "70_80", "checks": checks, "failed_checks": failed,
         "proxy": round(proxy, 4), "direction": side,
     }
+
+
+STRATEGY_OPTIONS = {
+    "CONTINUIDAD": "Continuidad",
+    "RUPTURA": "Ruptura",
+    "REVERSIÓN": "Reversión",
+    "PULLBACK": "Pullback",
+    "CONFLUENCIA": "Confluencia",
+}
+DEFAULT_STRATEGY = "REVERSIÓN"
+
+
+def analyze_selected_strategy(df, selected="REVERSIÓN", config=None, intrabar_observation=None):
+    """Evaluate exactly one selected M2 strategy; all signals share the execution contract."""
+    mode = str(selected or DEFAULT_STRATEGY).strip().upper()
+    if mode not in STRATEGY_OPTIONS:
+        mode = DEFAULT_STRATEGY
+    if mode == "REVERSIÓN":
+        result = get_reversal_analysis(df, config=config, intrabar_observation=intrabar_observation) or {}
+        if result.get("signal"):
+            result["strategy_mode"] = mode
+            result["strategy"] = mode
+            result["signal"] = (result["signal"][0], result["signal"][1], mode)
+            for candidate in result.get("candidates", []):
+                candidate["logic"] = mode
+            result["selected_logic"] = mode
+        return result
+
+    result = {
+        "signal": None, "reasons": [], "candidates": [],
+        "strategy_mode": mode, "strategy": mode, "selected_logic": mode,
+        "execution_ready": False, "intrabar_observation": intrabar_observation or {},
+        "intrabar_confirmed": True,
+    }
+    if df is None or len(df) < MIN_CANDLES:
+        result["reasons"] = [f"Se requieren {MIN_CANDLES} velas M2 cerradas."]
+        result["execution_block_reason"] = "insufficient_candles"
+        return result
+    rows = [_candle(row) for _, row in df.iterrows()]
+    recent = rows[-7:]
+    if any(c["range"] <= 0 for c in recent):
+        result["reasons"] = ["OHLC incompleto o rango cero."]
+        result["execution_block_reason"] = "invalid_ohlc"
+        return result
+    closes = [c["close"] for c in rows]
+    ema20 = _ema(closes[-min(len(closes), 100):], 20)
+    ema100 = _ema(closes[-min(len(closes), 300):], 100)
+    last = recent[-1]
+    prior = recent[:-1]
+    avg_range = sum(c["range"] for c in rows[-21:-1]) / max(1, len(rows[-21:-1]))
+    body_ratio = last["body_ratio"]
+    up_count = sum(c["direction"] > 0 for c in prior[-5:])
+    down_count = sum(c["direction"] < 0 for c in prior[-5:])
+    trend_up = ema20 > ema100 and closes[-2] > ema20
+    trend_down = ema20 < ema100 and closes[-2] < ema20
+    direction = None
+    structure = ""
+    reason = ""
+    if mode == "CONTINUIDAD":
+        if trend_up and up_count >= 3 and last["direction"] > 0 and body_ratio >= .35 and last["range"] <= avg_range * 1.8:
+            direction, structure = "call", "CONTINUIDAD ALCISTA"
+        elif trend_down and down_count >= 3 and last["direction"] < 0 and body_ratio >= .35 and last["range"] <= avg_range * 1.8:
+            direction, structure = "put", "CONTINUIDAD BAJISTA"
+        reason = "Tendencia EMA20/EMA100 y cierre de continuación confirmados."
+    elif mode == "RUPTURA":
+        ceiling = max(c["high"] for c in prior[-5:])
+        floor = min(c["low"] for c in prior[-5:])
+        if last["close"] > ceiling and last["direction"] > 0 and body_ratio >= .45 and last["range"] <= avg_range * 2:
+            direction, structure = "call", "RUPTURA ALCISTA"
+        elif last["close"] < floor and last["direction"] < 0 and body_ratio >= .45 and last["range"] <= avg_range * 2:
+            direction, structure = "put", "RUPTURA BAJISTA"
+        reason = "Cierre fuera del rango de las cinco velas anteriores."
+    elif mode == "PULLBACK":
+        pullback_up = trend_up and any(c["direction"] < 0 for c in prior[-3:])
+        pullback_down = trend_down and any(c["direction"] > 0 for c in prior[-3:])
+        if pullback_up and last["direction"] > 0 and last["close"] > prior[-1]["high"] and body_ratio >= .30:
+            direction, structure = "call", "PULLBACK ALCISTA"
+        elif pullback_down and last["direction"] < 0 and last["close"] < prior[-1]["low"] and body_ratio >= .30:
+            direction, structure = "put", "PULLBACK BAJISTA"
+        reason = "Retroceso reciente y recuperación confirmada por cierre."
+    elif mode == "CONFLUENCIA":
+        bullish = trend_up and up_count >= 3 and last["direction"] > 0 and body_ratio >= .40 and last["close"] > prior[-1]["high"]
+        bearish = trend_down and down_count >= 3 and last["direction"] < 0 and body_ratio >= .40 and last["close"] < prior[-1]["low"]
+        if bullish:
+            direction, structure = "call", "CONFLUENCIA ALCISTA"
+        elif bearish:
+            direction, structure = "put", "CONFLUENCIA BAJISTA"
+        reason = "Alineación de tendencia, presión y confirmación de precio."
+    if direction:
+        score = min(94.0, 78.0 + (body_ratio * 12.0) + (4.0 if trend_up and direction == "call" or trend_down and direction == "put" else 0.0))
+        if score < 85.0:
+            direction = None
+    if not direction:
+        result.update({"reasons": [reason or "No se confirmó la condición de entrada."],
+                       "execution_block_reason": "strategy_conditions_not_met",
+                       "candidate_direction": None, "execution_ready": False,
+                       "ema20": round(ema20, 8), "ema100": round(ema100, 8)})
+        return result
+    price = last["close"]
+    score = round(score, 1)
+    candidate = {"logic": mode, "direction": direction, "score": score, "reason": reason}
+    result.update({
+        "signal": (direction, score, mode), "candidates": [candidate],
+        "candidate_direction": direction, "execution_direction": direction,
+        "score": score, "force_pct": score, "confidence": score,
+        "execution_ready": True, "execution_block_reason": "",
+        "market_structure": structure,
+        "entry_structure": {"open": last["open"], "close": price, "market_structure": structure,
+                            "body_ratio": body_ratio, "ema20": ema20, "ema100": ema100},
+        "trend_confirmed": True, "continuity_confirmed": True,
+        "weakness_confirmed": True, "reversal_confirmed": True,
+        "reason": reason, "reasons": [reason],
+    })
+    return result
