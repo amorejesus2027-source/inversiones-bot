@@ -65,18 +65,38 @@ def trigger_worker_railway_deployment():
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw_body = response.read().decode("utf-8", "replace")
+            try:
+                result = json.loads(raw_body)
+            except json.JSONDecodeError:
+                print("WORKER_DEPLOY_API_ERROR | status=" + str(response.status) +
+                      " | respuesta_no_json=" + raw_body[:800], flush=True)
+                raise RuntimeError("Railway devolvió una respuesta no válida (HTTP " + str(response.status) + ").")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:500]
-        raise RuntimeError("Railway rechazó el despliegue: " + detail)
+        detail = exc.read().decode("utf-8", "replace")[:800]
+        # Railway's error body is logged for diagnosis; the Authorization header/token is never logged.
+        print("WORKER_DEPLOY_API_HTTP_ERROR | status=" + str(exc.code) +
+              " | detail=" + detail, flush=True)
+        raise RuntimeError("Railway rechazó el despliegue (HTTP " + str(exc.code) + "): " + detail)
+    except urllib.error.URLError as exc:
+        reason = str(getattr(exc, "reason", exc))[:300]
+        print("WORKER_DEPLOY_API_NETWORK_ERROR | reason=" + reason, flush=True)
+        raise RuntimeError("No se pudo conectar con Railway: " + reason)
     except Exception as exc:
+        print("WORKER_DEPLOY_API_EXCEPTION | type=" + type(exc).__name__ +
+              " | detail=" + str(exc)[:500], flush=True)
         raise RuntimeError("No se pudo solicitar el despliegue a Railway: " + str(exc)[:300])
     if result.get("errors"):
-        raise RuntimeError("Railway API: " + str(result["errors"])[:500])
+        detail = str(result["errors"])[:800]
+        print("WORKER_DEPLOY_API_GRAPHQL_ERROR | detail=" + detail, flush=True)
+        raise RuntimeError("Railway API: " + detail)
     deployment = ((result.get("data") or {}).get("deploymentTrigger") or {})
     if not deployment.get("id"):
+        print("WORKER_DEPLOY_API_EMPTY_RESULT | keys=" + str(list(result.keys()))[:300], flush=True)
         raise RuntimeError("Railway no devolvió un identificador de despliegue.")
+    print("WORKER_DEPLOY_API_ACCEPTED | deployment_id=" + deployment["id"] +
+          " | status=" + str(deployment.get("status", "unknown")), flush=True)
     return deployment
 
 def init_academy_db():
