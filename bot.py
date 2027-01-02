@@ -1859,6 +1859,7 @@ def heartbeat_worker():
                                 result = clear_operation_history()
                                 LAST_MAINTENANCE_RESULT = {
                                     "action": "clear_history",
+                                    "command_id": command.get("command_id"),
                                     "status": "confirmed" if result.get("ok") else "rejected",
                                     "at": int(time.time()),
                                     **result,
