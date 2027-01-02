@@ -3583,7 +3583,7 @@ def run():
                             diag["csi_history_policy"] = csi_history_policy(
                                 local_conn, pair, signal[0], diag.get("csi_metrics") or {}, min_samples=5
                             )
-                            diag["csi_execution_effect"] = "shadow_only_un calibrated_proxy"
+                            diag["csi_execution_effect"] = "shadow_only_uncalibrated_proxy"
                         # Telemetría visual; refleja la señal de estructura sin bloqueo CSI.
                         try:
                             rows = df.tail(120)[["from", "open", "high", "low", "close"]].to_dict("records")
