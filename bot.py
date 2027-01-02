@@ -48,7 +48,7 @@ if not getattr(WebsocketClient, "_bot_options_history_patch", False):
     WebsocketClient._bot_options_history_patch = True
 
 # Keep the strategy module filename exactly as strategy.py in GitHub/Railway.
-from strategy import get_reversal_analysis, history_guard_decision, csi_entry_filter
+from strategy import get_reversal_analysis, analyze_selected_strategy, history_guard_decision, csi_entry_filter
 from csi import calculate_csi_components
 from local_learning import report_condition_learning, csi_history_policy
 from learning import (init_learning, record_shadow_signal, resolve_shadow_signals, shadow_pair_stats, adaptive_trade_decision)
@@ -85,9 +85,12 @@ TELEGRAM_API = (
     if TELEGRAM_TOKEN else None
 )
 
-# Importe fijo solicitado por el usuario: 12 USD por operación en PRACTICE.
+# Importe fijo solicitado por el usuario: 35 USD por operación en PRACTICE.
 # No existe progresión ni martingala; el importe se mantiene fijo.
-BASE_AMOUNT = 12.0
+BASE_AMOUNT = 35.0
+ACTIVE_STRATEGY = os.getenv("ACTIVE_STRATEGY", "REVERSIÓN").strip().upper()
+if ACTIVE_STRATEGY not in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}:
+    ACTIVE_STRATEGY = "REVERSIÓN"
 MARKET_MODE = "OTC"  # Mercado configurable desde el panel; la cuenta permanece PRACTICE.
 CONFIGURED_PAIRS = []  # Lista vacía significa todos los pares abiertos del mercado elegido.
 # Umbral calibrado con el historial M2: score >=85 obtuvo 11W/8L y neto +$11.28.
@@ -105,9 +108,9 @@ _env_amount = os.getenv("BASE_AMOUNT")
 if _env_amount is not None:
     try:
         if float(_env_amount) != BASE_AMOUNT:
-            logging.warning("BASE_AMOUNT de Railway=%s; el código fija 12 USD por operación.", _env_amount)
+            logging.warning("BASE_AMOUNT de Railway=%s; el código fija 35 USD por operación.", _env_amount)
     except (TypeError, ValueError):
-        logging.warning("BASE_AMOUNT de Railway no es numérico; el código fija 12 USD por operación.")
+        logging.warning("BASE_AMOUNT de Railway no es numérico; el código fija 35 USD por operación.")
 EXPIRATION = 2
 TIMEFRAME = 120
 ENTRY_START = 0
@@ -1786,6 +1789,7 @@ def heartbeat_worker():
                 "account_mode": "PRACTICE",
                 "market_mode": MARKET_MODE,
                 "amount": float(BASE_AMOUNT),
+                "active_strategy": ACTIVE_STRATEGY,
                 "timeframe_seconds": int(TIMEFRAME),
                 "expiry_minutes": int(EXPIRATION),
                 "max_operations": int(MAX_OPERATIONS),
@@ -1855,6 +1859,13 @@ def heartbeat_worker():
                                     )
                                 else:
                                     logging.error("PANEL_CONFIG_REJECTED | configuración inválida; se conserva la anterior.")
+                            elif action == "select_strategy":
+                                selected = str(command.get("strategy") or "").strip().upper()
+                                if selected in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}:
+                                    ACTIVE_STRATEGY = selected
+                                    logging.warning("PANEL_STRATEGY_APPLIED | strategy=%s | timeframe=M2", ACTIVE_STRATEGY)
+                                else:
+                                    logging.error("PANEL_STRATEGY_REJECTED | invalid_strategy=%s", selected)
                             elif action == "clear_history":
                                 result = clear_operation_history()
                                 LAST_MAINTENANCE_RESULT = {
@@ -3209,12 +3220,13 @@ def ejecutar(par, direccion, signal_direction, fuerza, tipo, entry_reference_pri
 
     strategy_signal_valid = (
         features.get("execution_ready") is True
-        and strategy_mode == "PRESION_DEBILIDAD_REVERSAL_M2"
+        and strategy_mode in {"CONTINUIDAD", "RUPTURA", "REVERSIÓN", "PULLBACK", "CONFLUENCIA"}
+        and strategy_mode == ACTIVE_STRATEGY
         and candidate_direction == str(direccion).lower()
         and execution_direction == str(direccion).lower()
         and features.get("weakness_confirmed") is True
         and features.get("reversal_confirmed") is True
-        and market_structure == expected_structure
+        and market_structure.startswith(("REVERSIÓN", "CONTINUIDAD", "RUPTURA", "PULLBACK", "CONFLUENCIA"))
         and math.isfinite(price_close) and price_close > 0.0
         and math.isfinite(strategy_score) and strategy_score >= MIN_EXECUTION_SCORE
     )
@@ -3554,8 +3566,9 @@ def run():
                         intrabar_observation = get_intrabar_observation(pair, candle_from)
                         # Diagnóstico y señal salen de una sola evaluación M2.
                         # Antes se ejecutaba _analyze dos veces por cada par.
-                        analysis_result = get_reversal_analysis(
-                            df, config=evo_cfg, intrabar_observation=intrabar_observation
+                        analysis_result = analyze_selected_strategy(
+                            df, selected=ACTIVE_STRATEGY, config=evo_cfg,
+                            intrabar_observation=intrabar_observation
                         ) or {}
                         signal = analysis_result.pop("signal", None)
                         diag = analysis_result
