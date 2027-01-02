@@ -478,6 +478,9 @@ class Handler(BaseHTTPRequestHandler):
                         if confirmed:
                             LAST_COMMAND_RESULT = {
                                 "action": action, "status": "confirmed",
+                                "command_id": command.get("command_id"),
+                                "deployment_id": command.get("deployment_id"),
+                                "strategy": command.get("strategy"),
                                 "confirmed_at": int(time.time()),
                                 "trading_enabled": state.get("trading_enabled"),
                                 "worker_paused": state.get("worker_paused")
