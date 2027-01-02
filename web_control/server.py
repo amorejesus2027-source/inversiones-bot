@@ -43,6 +43,27 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(page)
             return
+        if self.path == "/guia":
+            page = (ROOT / "guide.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
+        if self.path == "/api/guide-content":
+            if not self._authorized():
+                self._json(401, {"error": "unauthorized", "message": "Token privado no autorizado."})
+                return
+            page = (ROOT / "guide_content.html").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if self.path == "/api/health":
             with WORKER_LOCK:
                 age = time.time() - WORKER_LAST_SEEN if WORKER_LAST_SEEN else None
