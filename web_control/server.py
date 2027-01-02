@@ -244,7 +244,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "invalid_request"})
             return
         if self.path == "/api/academy/request":
-            try:                length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
                 if length < 1 or length > 4096:
                     self._json(400, {"error": "invalid_payload_size"})
                     return
