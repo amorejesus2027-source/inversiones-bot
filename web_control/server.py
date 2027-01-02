@@ -37,6 +37,8 @@ def init_academy_db():
             with conn.cursor() as cur:
                 cur.execute("CREATE TABLE IF NOT EXISTS academy_access_requests (id BIGSERIAL PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, email TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reviewed_at TIMESTAMPTZ)")
                 cur.execute("CREATE INDEX IF NOT EXISTS academy_access_requests_status_idx ON academy_access_requests(status, created_at DESC)")
+                cur.execute("CREATE TABLE IF NOT EXISTS affstore_postback_events (id BIGSERIAL PRIMARY KEY, event_type TEXT NOT NULL, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), event_id TEXT, clickid TEXT, afftrack TEXT, country_code TEXT, trader_id TEXT, payload JSONB NOT NULL DEFAULT '{}'::jsonb)")
+                cur.execute("CREATE INDEX IF NOT EXISTS affstore_postback_events_type_idx ON affstore_postback_events(event_type, received_at DESC)")
         print("Base de datos de academia inicializada.", flush=True)
     except Exception as exc:
         print("No se pudo inicializar la base de datos de academia: " + str(exc), flush=True)
@@ -66,6 +68,32 @@ class Handler(BaseHTTPRequestHandler):
         return bool(TOKEN) and supplied == "Bearer " + TOKEN
 
     def do_GET(self):
+        if self.path.startswith("/api/affstore/postback/"):
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(self.path)
+            supplied = parse_qs(parsed.query).get("key", [""])[0]
+            expected = os.environ.get("AFFSTORE_POSTBACK_SECRET", "")
+            event_type = parsed.path.rsplit("/", 1)[-1].strip().lower()
+            if not expected or not hmac.compare_digest(supplied, expected):
+                self._json(401, {"received": False, "error": "unauthorized"})
+                return
+            if event_type not in {"registration", "first_deposit", "deposit"}:
+                self._json(400, {"received": False, "error": "unsupported_event"})
+                return
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            payload = {k: v[-1] for k, v in params.items() if k != "key"}
+            try:
+                with db_connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO affstore_postback_events(event_type,event_id,clickid,afftrack,country_code,trader_id,payload) VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)",
+                            (event_type, payload.get("event_id"), payload.get("clickid"), payload.get("afftrack"), payload.get("country_code"), payload.get("trader_id"), json.dumps(payload))
+                        )
+                self._json(200, {"received": True, "event": event_type})
+            except Exception as exc:
+                print("Error guardando postback Affstore: " + str(exc), flush=True)
+                self._json(503, {"received": False, "error": "storage_unavailable"})
+            return
         if self.path.startswith("/api/academy/owner-content?"):
             from urllib.parse import urlparse, parse_qs
             email = parse_qs(urlparse(self.path).query).get("email", [""])[0].strip().lower()
