@@ -385,7 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                             confirmed = state.get("trading_enabled") is False
                         elif action == "clear_history":
                             maintenance = state.get("maintenance_result") or {}
-                            if maintenance.get("action") == "clear_history" and maintenance.get("status") == "rejected":
+                            if (maintenance.get("action") == "clear_history"
+                                    and maintenance.get("command_id") == command.get("command_id")
+                                    and maintenance.get("status") == "rejected"):
                                 LAST_COMMAND_RESULT = {
                                     "action": action, "status": "rejected",
                                     "reason": maintenance.get("reason"),
@@ -396,6 +398,7 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 confirmed = (
                                     maintenance.get("action") == "clear_history"
+                                    and maintenance.get("command_id") == command.get("command_id")
                                     and maintenance.get("status") == "confirmed"
                                     and maintenance.get("operations_executed") == 0
                                     and maintenance.get("cleared") is True
@@ -541,9 +544,11 @@ class Handler(BaseHTTPRequestHandler):
                     if PENDING_COMMAND is not None:
                         self._json(409, {"error": "command_pending", "message": "Hay otro comando pendiente."})
                         return
-                    PENDING_COMMAND = {"action": "clear_history", "issued_at": int(time.time())}
-                    LAST_COMMAND_RESULT = {"action": "clear_history", "status": "queued", "issued_at": int(time.time())}
-                self._json(202, {"accepted": True, "queued": True,
+                    command_id = secrets.token_hex(12)
+                    PENDING_COMMAND = {"action": "clear_history", "command_id": command_id, "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": "clear_history", "command_id": command_id, "status": "queued", "issued_at": int(time.time())}
+                print("PANEL_CLEAR_HISTORY_QUEUED | command_id=" + command_id, flush=True)
+                self._json(202, {"accepted": True, "queued": True, "command_id": command_id,
                                  "message": "Limpieza solicitada; se confirmará cuando el Worker responda."})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
