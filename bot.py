@@ -2436,15 +2436,7 @@ def _intrabar_candle_summary(state):
         "direction_changes": direction_changes,
         "pullback_from_high_pct": round(pullback_pct, 5),
         "rebound_from_low_pct": round(rebound_pct, 5),
-        "sample_path": [
-            {
-                "elapsed_seconds": round(max(0.0, float(item[0]) - float(samples[0][0])), 2),
-                "close": round(float(item[1]), 8),
-                "high": round(float(item[2]), 8),
-                "low": round(float(item[3]), 8),
-            }
-            for item in samples
-        ],
+        # Se conserva telemetría agregada; no serializar cada tick en logs/DB.
         "use": "shadow_observation_only",
     }
 
@@ -3581,33 +3573,18 @@ def run():
                                 "score_adjustment": 0.0,
                                 "use": "shadow_observation_only",
                             }
-                        # La zona CSI proxy 70–80 requiere confirmación de DI/ADXR/actividad.
-                        # El historial por par/dirección solo bloquea con al menos 5 trades reales liquidados.
+                        # CSI clásico no está disponible en Turbo y el proxy no tiene
+                        # escala calibrada. Se calcula y registra en sombra, pero nunca
+                        # bloquea una señal hasta validar su escala con datos suficientes.
                         if signal:
-                            csi_filter = csi_entry_filter(signal[0], diag.get("csi_metrics") or {})
-                            csi_history = csi_history_policy(
+                            diag["csi_entry_filter"] = csi_entry_filter(
+                                signal[0], diag.get("csi_metrics") or {}
+                            )
+                            diag["csi_history_policy"] = csi_history_policy(
                                 local_conn, pair, signal[0], diag.get("csi_metrics") or {}, min_samples=5
                             )
-                            diag["csi_entry_filter"] = csi_filter
-                            diag["csi_history_policy"] = csi_history
-                            if not csi_filter.get("allowed") or csi_history.get("blocked"):
-                                reason = (csi_filter.get("reason") if not csi_filter.get("allowed")
-                                          else "csi_group_adverse_history")
-                                diag["execution_ready"] = False
-                                diag["execution_block_reason"] = reason
-                                diag["csi_blocked"] = True
-                                diag["reasons"] = list(diag.get("reasons") or []) + [reason]
-                                logging.info(
-                                    "CSI_ENTRY_BLOCKED | pair=%s | side=%s | filter=%s | history=%s",
-                                    pair, str(signal[0]).upper(), csi_filter, csi_history
-                                )
-                                signal = None
-                            else:
-                                logging.info(
-                                    "CSI_ENTRY_CONFIRMED | pair=%s | side=%s | filter=%s | history=%s",
-                                    pair, str(signal[0]).upper(), csi_filter, csi_history
-                                )
-                        # Telemetría visual; refleja la señal después del filtro CSI.
+                            diag["csi_execution_effect"] = "shadow_only_un calibrated_proxy"
+                        # Telemetría visual; refleja la señal de estructura sin bloqueo CSI.
                         try:
                             rows = df.tail(120)[["from", "open", "high", "low", "close"]].to_dict("records")
                             live_candle = None
