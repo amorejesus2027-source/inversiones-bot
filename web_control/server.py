@@ -5,6 +5,8 @@ import json
 import os
 import time
 import threading
+import secrets
+import hmac
 
 WORKER_STATE = None
 WORKER_LAST_SEEN = 0.0
@@ -15,6 +17,35 @@ WORKER_LOCK = threading.Lock()
 
 ROOT = Path(__file__).resolve().parent
 TOKEN = os.environ.get("CONTROL_API_TOKEN", "")
+ACADEMY_ACCESS_TOKEN = os.environ.get("ACADEMY_ACCESS_TOKEN", "")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+REFERRAL_URL = "https://iqoption.net/lp/regframe-01-light-nosocials/en/?aff=840202&aff_model=revenue"
+
+def db_connect():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL no configurado")
+    import psycopg2
+    return psycopg2.connect(DATABASE_URL, connect_timeout=5)
+
+def init_academy_db():
+    if not DATABASE_URL:
+        print("DATABASE_URL no configurado: registro de academia deshabilitado.", flush=True)
+        return
+    try:
+        with db_connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE IF NOT EXISTS academy_access_requests (id BIGSERIAL PRIMARY KEY, request_key TEXT UNIQUE NOT NULL, email TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), reviewed_at TIMESTAMPTZ)")
+                cur.execute("CREATE INDEX IF NOT EXISTS academy_access_requests_status_idx ON academy_access_requests(status, created_at DESC)")
+        print("Base de datos de academia inicializada.", flush=True)
+    except Exception as exc:
+        print("No se pudo inicializar la base de datos de academia: " + str(exc), flush=True)
+
+def academy_request_status(request_key):
+    with db_connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT status FROM academy_access_requests WHERE request_key=%s", (request_key,))
+            row = cur.fetchone()
+            return row[0] if row else None
 HOST = "0.0.0.0"
 PORT = int(os.environ.get("PORT", "8080"))
 
@@ -34,6 +65,42 @@ class Handler(BaseHTTPRequestHandler):
         return bool(TOKEN) and supplied == "Bearer " + TOKEN
 
     def do_GET(self):
+        if self.path == "/api/academy/validate-token":
+            supplied = self.headers.get("X-Academy-Token", "")
+            valid = bool(ACADEMY_ACCESS_TOKEN) and hmac.compare_digest(supplied, ACADEMY_ACCESS_TOKEN)
+            self._json(200 if valid else 401, {"valid": valid, "referral_url": REFERRAL_URL if valid else None})
+            return
+        if self.path.startswith("/api/academy/request-status?"):
+            from urllib.parse import urlparse, parse_qs
+            key = parse_qs(urlparse(self.path).query).get("id", [""])[0]
+            try:
+                status = academy_request_status(key) if key and len(key) <= 128 else None
+                if status is None:
+                    self._json(404, {"error": "request_not_found"})
+                elif status == "approved":
+                    self._json(200, {"status": status, "content_url": "/api/academy/content?id=" + key})
+                else:
+                    self._json(200, {"status": status})
+            except Exception:
+                self._json(503, {"error": "database_unavailable"})
+            return
+        if self.path.startswith("/api/academy/content?"):
+            from urllib.parse import urlparse, parse_qs
+            key = parse_qs(urlparse(self.path).query).get("id", [""])[0]
+            try:
+                if not key or academy_request_status(key) != "approved":
+                    self._json(403, {"error": "academy_access_not_approved"})
+                    return
+                page = (ROOT / "guide_content.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(page)))
+                self.end_headers()
+                self.wfile.write(page)
+            except Exception:
+                self._json(503, {"error": "database_unavailable"})
+            return
         if self.path == "/":
             page = (ROOT / "index.html").read_bytes()
             self.send_response(200)
@@ -139,6 +206,62 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global PENDING_COMMAND, WORKER_STATE, WORKER_LAST_SEEN, LAST_COMMAND_RESULT
+        if self.path == "/api/academy/request":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 4096:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                email = str(payload.get("email", "")).strip().lower()
+                supplied = str(payload.get("token", ""))
+                if not ACADEMY_ACCESS_TOKEN or not hmac.compare_digest(supplied, ACADEMY_ACCESS_TOKEN):
+                    self._json(401, {"error": "invalid_academy_token"})
+                    return
+                if len(email) > 254 or "@" not in email or email.startswith("@") or email.endswith("@"):
+                    self._json(400, {"error": "invalid_email"})
+                    return
+                key = secrets.token_urlsafe(32)
+                with db_connect() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("INSERT INTO academy_access_requests(request_key,email) VALUES (%s,%s) RETURNING id", (key,email))
+                        request_number = cur.fetchone()[0]
+                self._json(201, {"submitted": True, "request_id": key, "request_number": request_number, "status": "pending", "message": "Solicitud recibida. El acceso se habilitará después de la revisión."})
+            except Exception as exc:
+                print("Error creando solicitud de academia: " + str(exc), flush=True)
+                self._json(503, {"error": "request_unavailable"})
+            return
+        if self.path == "/api/academy/admin":
+            if not self._authorized():
+                self._json(401, {"error": "unauthorized"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 4096:
+                    self._json(400, {"error": "invalid_payload_size"})
+                    return
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                action = payload.get("action")
+                with db_connect() as conn:
+                    with conn.cursor() as cur:
+                        if action == "list":
+                            cur.execute("SELECT id,email,status,created_at FROM academy_access_requests ORDER BY created_at DESC LIMIT 100")
+                            rows = cur.fetchall()
+                            self._json(200, {"requests":[{"id":x[0],"email":x[1],"status":x[2],"created_at":x[3].isoformat()} for x in rows]})
+                            return
+                        if action in {"approve","reject"}:
+                            request_number = int(payload.get("id",0))
+                            cur.execute("UPDATE academy_access_requests SET status=%s, reviewed_at=NOW() WHERE id=%s AND status='pending' RETURNING id,email,status", ("approved" if action=="approve" else "rejected",request_number))
+                            row = cur.fetchone()
+                            if not row:
+                                self._json(404, {"error":"pending_request_not_found"})
+                            else:
+                                self._json(200, {"updated":True,"id":row[0],"email":row[1],"status":row[2]})
+                            return
+                self._json(400, {"error":"invalid_action"})
+            except Exception:
+                self._json(400, {"error":"invalid_request"})
+            return
         if not self._authorized():
             self._json(401, {"error": "unauthorized"})
             return
@@ -400,4 +523,5 @@ class Handler(BaseHTTPRequestHandler):
 if not TOKEN:
     print("CONTROL_API_TOKEN no configurado: endpoints privados permanecen bloqueados.", flush=True)
 
+init_academy_db()
 ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
