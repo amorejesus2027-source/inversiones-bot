@@ -3645,6 +3645,17 @@ def run():
                                 chart_rows.append(live_candle)
                             elif live_candle and chart_rows:
                                 chart_rows[-1] = live_candle
+                            # Estado operativo por par: una orden aceptada sin liquidar
+                            # tiene prioridad visual sobre la señal que pudo originarla.
+                            pair_trades = [
+                                trade for trade in get_recent_panel_trades(50)
+                                if str(trade.get("pair") or "").upper() == str(pair).upper()
+                                and str(trade.get("status") or "").lower() == "accepted"
+                                and trade.get("outcome") is None
+                            ]
+                            pending_trade = pair_trades[0] if pair_trades else None
+                            signal_active = bool(signal)
+                            trade_state = "order_pending" if pending_trade else ("signal_active" if signal_active else "idle")
                             snapshot = {
                                 "updated_at": time.time(),
                                 "data_source": "IQ_OPTION_WORKER_REALTIME_CANDLES",
@@ -3660,7 +3671,15 @@ def run():
                                 "last_analysis": {
                                     "direction": (signal[0] if signal else diag.get("candidate_direction")),
                                     "candidate_direction": diag.get("candidate_direction"),
-                                    "signal_active": bool(signal),
+                                    "signal_active": signal_active,
+                                    "trade_state": trade_state,
+                                    "pending_order": ({
+                                        "order_id": pending_trade.get("order_id"),
+                                        "direction": pending_trade.get("direction"),
+                                        "created_at": pending_trade.get("created_at"),
+                                        "amount": pending_trade.get("amount"),
+                                        "status": pending_trade.get("status"),
+                                    } if pending_trade else None),
                                     "signal_type": ("CALL" if signal and str(signal[0]).lower() == "call" else "PUT" if signal else "NONE"),
                                     "signal_candle_from": int(candle_from) if signal else None,
                                     "score": diag.get("score"),
