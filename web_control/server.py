@@ -18,6 +18,7 @@ WORKER_LOCK = threading.Lock()
 ROOT = Path(__file__).resolve().parent
 TOKEN = os.environ.get("CONTROL_API_TOKEN", "")
 ACADEMY_ACCESS_TOKEN = os.environ.get("ACADEMY_ACCESS_TOKEN", "")
+ACADEMY_OWNER_EMAIL = os.environ.get("ACADEMY_OWNER_EMAIL", "").strip().lower()
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 REFERRAL_URL = "https://iqoption.net/lp/regframe-01-light-nosocials/en/?aff=840202&aff_model=revenue"
 
@@ -222,11 +223,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(400, {"error": "invalid_email"})
                     return
                 key = secrets.token_urlsafe(32)
+                initial_status = "approved" if ACADEMY_OWNER_EMAIL and hmac.compare_digest(email, ACADEMY_OWNER_EMAIL) else "pending"
                 with db_connect() as conn:
                     with conn.cursor() as cur:
-                        cur.execute("INSERT INTO academy_access_requests(request_key,email) VALUES (%s,%s) RETURNING id", (key,email))
+                        cur.execute("INSERT INTO academy_access_requests(request_key,email,status) VALUES (%s,%s,%s) RETURNING id", (key,email,initial_status))
                         request_number = cur.fetchone()[0]
-                self._json(201, {"submitted": True, "request_id": key, "request_number": request_number, "status": "pending", "message": "Solicitud recibida. El acceso se habilitará después de la revisión."})
+                        if initial_status == "approved":
+                            cur.execute("UPDATE academy_access_requests SET reviewed_at=NOW() WHERE id=%s", (request_number,))
+                self._json(201, {"submitted": True, "request_id": key, "request_number": request_number, "status": initial_status, "message": "Acceso habilitado." if initial_status == "approved" else "Solicitud recibida. El acceso se habilitará después de la revisión."})
             except Exception as exc:
                 print("Error creando solicitud de academia: " + str(exc), flush=True)
                 self._json(503, {"error": "request_unavailable"})
