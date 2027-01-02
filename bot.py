@@ -3410,6 +3410,10 @@ def run():
 
     while True:
         try:
+            # Revisa liquidaciones de forma continua, incluso entre ciclos de análisis.
+            # settle_pending_trades aplica su propio intervalo de 10 s y se ejecuta
+            # en un hilo aislado para no bloquear la lectura ni la ejecución de velas.
+            schedule_settlement_check()
             if WORKER_PAUSED:
                 time.sleep(0.5)
                 continue
