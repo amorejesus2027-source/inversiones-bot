@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111f">
+<title>Academia IQ Option · Guía privada</title>
+<style>
+:root{color-scheme:dark;font-family:Inter,system-ui,sans-serif;background:#07111f;color:#e8f1ff;--muted:#91a8c2;--line:#1d3854;--cyan:#39d9ff}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -20%,#163a5b 0,transparent 48%),linear-gradient(145deg,#07111f,#08182a 55%,#07111f);padding:22px}
+main{max-width:980px;margin:6vh auto}.card{background:#0d1b2d;border:1px solid var(--line);border-radius:20px;padding:clamp(20px,4vw,38px);box-shadow:0 18px 50px #0005}.eyebrow{color:var(--cyan);font-weight:800;letter-spacing:.18em;font-size:.72rem}h1{font-size:clamp(1.6rem,4vw,2.5rem);margin:12px 0}.muted{color:var(--muted);line-height:1.6}label{display:block;margin:22px 0 8px;color:#c9d9ea}input,button{font:inherit;width:100%;padding:14px;border-radius:11px;border:1px solid #2a4968;background:#081728;color:#eef7ff}button{margin-top:12px;background:linear-gradient(110deg,#087d79,#12b88d);border-color:#28d5b0;color:#041b1b;font-weight:800;cursor:pointer}#message{min-height:1.5em;color:#ffc66b;margin-top:12px;font-size:.9rem}.links{display:flex;gap:12px;flex-wrap:wrap;margin-top:18px}.links a{color:#7cecff}.foot{margin-top:20px;color:#718ba6;font-size:.76rem}
+</style></head>
+<body><main><section class="card">
+<div class="eyebrow">ACADEMIA PRIVADA · IQ OPTION</div><h1>Guía de aprendizaje de trading</h1>
+<p class="muted">Una ruta de aprendizaje desde cero hasta conceptos avanzados. El acceso utiliza el mismo token privado de WebControl. No compartas ese token con nadie.</p>
+<label for="token">Token privado de WebControl</label><input id="token" type="password" autocomplete="current-password" placeholder="Introduce tu CONTROL_API_TOKEN">
+<button id="open">VALIDAR TOKEN Y ABRIR LA GUÍA</button><div id="message" role="status"></div>
+<div class="links"><a href="/">Volver a WebControl</a></div>
+<div class="foot">La guía es educativa. Practica primero en una cuenta demo; operar puede ocasionar pérdidas.</div>
+</section></main>
+<script>
+const token=document.getElementById("token"),button=document.getElementById("open"),message=document.getElementById("message");
+async function openGuide(){const value=token.value.trim();if(!value){message.textContent="Introduce el token privado.";return;}button.disabled=true;button.textContent="VALIDANDO…";message.textContent="Comprobando acceso…";try{const r=await fetch("/api/guide-content",{headers:{Authorization:"Bearer "+value},cache:"no-store"});if(!r.ok)throw new Error(r.status===401?"Token incorrecto o no autorizado.":"No se pudo cargar la guía.");const html=await r.text();sessionStorage.setItem("iq_guide_token",value);document.open();document.write(html);document.close();}catch(e){message.textContent=e.message;button.disabled=false;button.textContent="VALIDAR TOKEN Y ABRIR LA GUÍA";}}
+button.addEventListener("click",openGuide);token.addEventListener("keydown",e=>{if(e.key==="Enter")openGuide();});
+</script></body></html>
