@@ -3374,6 +3374,22 @@ def run():
 
     connect()
     init_database()
+    # Recalcular el informe descriptivo con todas las operaciones aceptadas y
+    # liquidadas cada vez que arranca el Worker. Las pendientes se excluyen y
+    # el informe no modifica por sí solo las reglas de ejecución.
+    if local_conn is not None:
+        try:
+            startup_learning_report = report_condition_learning(local_conn, min_samples=5)
+            logging.info(
+                "APRENDIZAJE_INICIO_ACTUALIZADO | muestras=%s | condiciones=%s | estado=%s",
+                int(startup_learning_report.get("settled_samples", 0) or 0),
+                int(startup_learning_report.get("eligible_conditions", 0) or 0),
+                str(startup_learning_report.get("status", "unavailable")),
+            )
+        except Exception:
+            logging.exception("APRENDIZAJE_INICIO_FALLIDO | se conserva el último informe disponible")
+    else:
+        logging.warning("APRENDIZAJE_INICIO_OMITIDO | ledger_sqlite=no_disponible")
     if REDIS_URL:
         redis_connect()
 
