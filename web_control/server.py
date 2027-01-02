@@ -7,6 +7,8 @@ import time
 import threading
 import secrets
 import hmac
+import urllib.request
+import urllib.error
 
 WORKER_STATE = None
 WORKER_LAST_SEEN = 0.0
@@ -27,6 +29,55 @@ def db_connect():
         raise RuntimeError("DATABASE_URL no configurado")
     import psycopg2
     return psycopg2.connect(DATABASE_URL, connect_timeout=5)
+
+def trigger_worker_railway_deployment():
+    """Trigger a fresh Railway build for the Worker when the panel starts the bot."""
+    token = os.environ.get("RAILWAY_API_TOKEN", "").strip()
+    project_id = os.environ.get("RAILWAY_PROJECT_ID", "").strip()
+    environment_id = os.environ.get("RAILWAY_ENVIRONMENT_ID", "").strip()
+    worker_service_id = os.environ.get(
+        "RAILWAY_WORKER_SERVICE_ID",
+        "619361e6-98a6-4c6a-aa85-371ffaeb1225",
+    ).strip()
+    if not token:
+        raise RuntimeError("Falta RAILWAY_API_TOKEN en las variables de WebControl.")
+    if not project_id or not environment_id or not worker_service_id:
+        raise RuntimeError("Faltan los identificadores del proyecto, entorno o Worker de Railway.")
+    query = (
+        "mutation TriggerWorkerDeploy($input: DeploymentTriggerInput!) { "
+        "deploymentTrigger(input: $input) { id status } }"
+    )
+    body = json.dumps({
+        "query": query,
+        "variables": {"input": {
+            "serviceId": worker_service_id,
+            "environmentId": environment_id,
+            "latestCommit": True,
+        }},
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        "https://backboard.railway.com/graphql/v2",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError("Railway rechazó el despliegue: " + detail)
+    except Exception as exc:
+        raise RuntimeError("No se pudo solicitar el despliegue a Railway: " + str(exc)[:300])
+    if result.get("errors"):
+        raise RuntimeError("Railway API: " + str(result["errors"])[:500])
+    deployment = ((result.get("data") or {}).get("deploymentTrigger") or {})
+    if not deployment.get("id"):
+        raise RuntimeError("Railway no devolvió un identificador de despliegue.")
+    return deployment
 
 def init_academy_db():
     if not DATABASE_URL:
@@ -580,9 +631,24 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         self._json(409, {"error": "command_pending", "message": "Hay otro comando esperando confirmación del Worker."})
                         return
-                    PENDING_COMMAND = {"action": action, "issued_at": int(time.time())}
-                    LAST_COMMAND_RESULT = {"action": action, "status": "queued", "issued_at": int(time.time())}
-                self._json(202, {"accepted": True, "queued": True, "action": action})
+                    command_id = secrets.token_hex(12)
+                    PENDING_COMMAND = {"action": action, "command_id": command_id, "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": action, "command_id": command_id, "status": "queued", "issued_at": int(time.time())}
+                deployment = None
+                if action == "start":
+                    try:
+                        deployment = trigger_worker_railway_deployment()
+                        print("PANEL_START_DEPLOY_TRIGGERED | deployment_id=" + deployment["id"], flush=True)
+                    except Exception as exc:
+                        with COMMAND_LOCK:
+                            if isinstance(PENDING_COMMAND, dict) and PENDING_COMMAND.get("command_id") == command_id:
+                                PENDING_COMMAND = None
+                            LAST_COMMAND_RESULT = {"action": action, "command_id": command_id, "status": "rejected", "reason": str(exc)[:500], "at": int(time.time())}
+                        self._json(503, {"error": "railway_deploy_not_triggered", "message": str(exc)[:500]})
+                        return
+                self._json(202, {"accepted": True, "queued": True, "action": action,
+                                 "deployment_id": deployment.get("id") if deployment else None,
+                                 "deployment_status": deployment.get("status") if deployment else None})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json"})
             return
