@@ -579,8 +579,26 @@ class Handler(BaseHTTPRequestHandler):
                     if PENDING_COMMAND is not None:
                         self._json(409, {"error": "command_pending", "message": "Hay otro comando pendiente de confirmación."})
                         return
-                    PENDING_COMMAND = {"action": "configure", "config": config, "issued_at": int(time.time())}
-                self._json(202, {"accepted": True, "queued": True, "config": config})
+                try:
+                    deployment = trigger_worker_railway_deployment()
+                except Exception as exc:
+                    self._json(503, {"error": "railway_deploy_not_triggered", "message": str(exc)[:500]})
+                    return
+                command_id = secrets.token_hex(12)
+                with COMMAND_LOCK:
+                    if PENDING_COMMAND is not None:
+                        self._json(409, {"error": "command_pending", "message": "Otro comando se adelantó; configuración no encolada."})
+                        return
+                    PENDING_COMMAND = {"action": "configure", "config": config,
+                                       "command_id": command_id, "deployment_id": deployment.get("id"),
+                                       "issued_at": int(time.time())}
+                    LAST_COMMAND_RESULT = {"action": "configure", "command_id": command_id,
+                                           "deployment_id": deployment.get("id"), "status": "queued",
+                                           "issued_at": int(time.time())}
+                print("PANEL_CONFIG_DEPLOY_QUEUED | deployment_id=" + deployment["id"], flush=True)
+                self._json(202, {"accepted": True, "queued": True, "config": config,
+                                 "command_id": command_id, "deployment_id": deployment.get("id"),
+                                 "deployment_status": deployment.get("status")})
             except (ValueError, UnicodeDecodeError, TypeError):
                 self._json(400, {"error": "invalid_json_or_values"})
             return
