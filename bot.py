@@ -1772,7 +1772,7 @@ def heartbeat_worker():
     """Pulso de vida local y al panel privado; nunca envía órdenes ni secretos de IQ."""
     global TRADING_ENABLED, WORKER_PAUSED, BASE_AMOUNT, EXPIRATION
     global MARKET_MODE, CONFIGURED_PAIRS, MAX_PARES, CANDLE_STREAM_MODE, PANEL_EXECUTION_REQUEST
-    global LAST_MAINTENANCE_RESULT
+    global LAST_MAINTENANCE_RESULT, ACTIVE_STRATEGY
     panel_url = os.getenv("CONTROL_API_URL", "").strip().rstrip("/")
     panel_token = os.getenv("CONTROL_API_TOKEN", "").strip()
     while not TG_STOP.is_set():
