@@ -169,13 +169,13 @@ function renderMarketNetwork(market){
 }
 function drawMarketNetwork(entries){
  const canvas=$("market-network");if(!canvas)return;const rect=canvas.getBoundingClientRect();if(rect.width<2||rect.height<2)return;
- const dpr=Math.min(window.devicePixelRatio||1,2);canvas.width=Math.floor(rect.width*dpr);canvas.height=Math.floor(rect.height*dpr);const ctx=canvas.getContext("2d");ctx.setTransform(dpr,0,0,dpr,0,0);
+ const dpr=Math.min(window.devicePixelRatio||1,2),pixelWidth=Math.floor(rect.width*dpr),pixelHeight=Math.floor(rect.height*dpr);if(canvas.width!==pixelWidth||canvas.height!==pixelHeight){canvas.width=pixelWidth;canvas.height=pixelHeight;}const ctx=canvas.getContext("2d");ctx.setTransform(dpr,0,0,dpr,0,0);
  const w=rect.width,h=rect.height,cx=w/2,cy=h/2,r=Math.min(w*.42,h*.43),n=entries.length;ctx.clearRect(0,0,w,h);
  if(!n){ctx.fillStyle="#7fa6bf";ctx.font="12px system-ui";ctx.textAlign="center";ctx.fillText("Conecta el Worker para visualizar sus pares",cx,cy+82);return;}
  const pts=entries.map(([name,data],i)=>{const angle=-Math.PI/2+i*2*Math.PI/n;const a=data.last_analysis||{};const active=a.signal_active===true;const dir=String(a.direction||"").toLowerCase();return {name,x:cx+Math.cos(angle)*r,y:cy+Math.sin(angle)*r,active,dir,color:active?(dir==="call"?"#23f2a1":"#ff4778"):"#ffc66b"};});
  const t=Date.now()/1000;
  ctx.lineWidth=1;
- pts.forEach((p,i)=>{const q=pts[(i+1)%pts.length];ctx.strokeStyle=p.active?p.color:"#1a5974";ctx.globalAlpha=p.active?.65:.3;ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.quadraticCurveTo(cx+(p.x+q.x-2*cx)*.12,cy+(p.y+q.y-2*cy)*.12,q.x,q.y);ctx.stroke();});
+ pts.forEach((p,i)=>{const q=pts[(i+1)%pts.length];ctx.strokeStyle=p.active?p.color:"#1a5974";ctx.globalAlpha=p.active ? 0.65 : 0.3;ctx.beginPath();ctx.moveTo(p.x,p.y);ctx.quadraticCurveTo(cx+(p.x+q.x-2*cx)*.12,cy+(p.y+q.y-2*cy)*.12,q.x,q.y);ctx.stroke();});
  pts.forEach((p,i)=>{ctx.globalAlpha=.24;ctx.strokeStyle=p.color;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(p.x,p.y);ctx.stroke();ctx.globalAlpha=1;const pulse=2+Math.sin(t*2+i)*1.5;ctx.fillStyle=p.color;ctx.shadowColor=p.color;ctx.shadowBlur=p.active?17:7;ctx.beginPath();ctx.arc(p.x,p.y,p.active?5+pulse:3.8,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;ctx.font="10px system-ui";ctx.textAlign=p.x<cx?"right":"left";ctx.fillStyle="#d5f4ff";const tx=p.x+(p.x<cx?-10:10);ctx.fillText(p.name,tx,p.y+3);if(p.active){ctx.font="bold 8px system-ui";ctx.fillStyle=p.color;ctx.fillText(p.dir.toUpperCase(),tx,p.y+14);}});
  ctx.globalAlpha=1;
 }
